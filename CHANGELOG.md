@@ -5,6 +5,36 @@ Write user-facing release notes here. Release headings use
 
 ## [Unreleased]
 
+### Changed
+
+- The whole interface is redrawn: a translucent window with the sidebar and the preview panel on it, files on a card, folders shown as icons by default, and new menus, search, settings, dialogs, notifications and first-run setup.
+- The window buttons are at the top right, drawn as the other buttons of the toolbar, and dialogs have their main button before Cancel.
+- Two new default themes, **Day** and **Night**. Atlas follows the system's light or dark mode unless you choose one.
+- **Space** opens Quick Look over the files and the arrow keys move through them; **Ctrl+I** keeps the preview at the side.
+- **F2** on several files opens one dialog that replaces, adds or numbers text in their names.
+- The converter and the disk clean-up are sheets. The conversion wheel is gone.
+- Everything moves on springs that can be interrupted, and stops moving when animations are turned off in Atlas or in the system.
+
+### Removed
+
+- Editing a file inside the preview panel, the status bar and the icon rail.
+
+### Fixed
+
+- A click beside a dialog no longer reaches the files behind it.
+- The selection stays on the same files when a large folder is read again.
+- Deleting for good, emptying the bin, and removing a tag, a profile, a connection or a network share ask first.
+- A batch rename is undone in one step.
+- A profile keeps its tags when it is renamed.
+- The disk clean-up no longer stops working once its log is full.
+- Thumbnails of folders that are closed leave the memory.
+- The colors of a source file stay on their words after an accented letter.
+- The filter always has the keyboard as soon as it opens.
+- Windows: files dragged from the Explorer are moved on the same volume instead of always copied, and folders are no longer left out.
+- Windows: the window buttons answer every time the pointer reaches them.
+- Windows: snap layouts are told where the maximize button is, so that they open under it instead of over the buttons.
+- A control no longer stays tinted, nor keeps the window drawing, once the pointer has left the window from it.
+
 ## [0.3.1] - 2026-12-16
 
 ### Added

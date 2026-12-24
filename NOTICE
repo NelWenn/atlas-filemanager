@@ -2,6 +2,9 @@ Atlas
 Copyright (c) the Atlas contributors
 Licensed under the GNU Affero General Public License v3.0 or later (see LICENSE).
 
+This is a modified version of https://github.com/neondeex/atlas-filemanager 0.3.1,
+changed since December 2026: see the unreleased section of CHANGELOG.md.
+
 This product includes third-party software, fonts and artwork that keep their
 own licenses. The complete, generated list is in legal/THIRD-PARTY-NOTICES.txt
 and legal/dependency-inventory.json. Notable components:
@@ -13,6 +16,10 @@ and legal/dependency-inventory.json. Notable components:
 - Phosphor icons ................................. MIT
 - Icons8 Liquid Glass file-type icons ............ Icons8 license (attribution
   shown in Settings > About)
+- File icons in crates/atlas-ui/assets/icons/filetypes/mac: original artwork,
+  drawn by scripts/mac-icons.py ................... AGPL-3.0-or-later
+- Dropbox, Google Drive and OneDrive marks ....... trademarks of their owners,
+  shown only to name these services
 - UnRAR (bundled extractor) ...................... UnRAR license (see
   legal/resources/UnRAR-NOTICE.txt); it is a separate program, not covered by the AGPL
 - rclone (optional cloud sidecar) ................ MIT

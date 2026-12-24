@@ -1,3 +1,6 @@
+> [!NOTE]
+> This is an unofficial fork of [neondeex/atlas-filemanager](https://github.com/neondeex/atlas-filemanager), modified since December 2026 from version 0.3.1: the interface is redrawn, see the [changelog](CHANGELOG.md#unreleased). The pictures, downloads, website and Discord below are those of the original project.
+
 <div align="center">
   <a href="https://atlasnative.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/hero-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/readme/hero-light.webp"><img src="docs/images/readme/hero-dark.webp" alt="Atlas file manager window" width="100%"></picture></a>
   <br>
@@ -82,7 +85,7 @@
 </td>
 <td width="50%" valign="top">
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/render-convert-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/readme/render-convert-light.webp"><img src="docs/images/readme/render-convert-dark.webp" alt="Offline format conversion" width="100%"></picture>
-<p><strong>Offline format conversion</strong><br>Convert images, video, audio, and documents locally from the radial wheel without uploading a single byte.</p>
+<p><strong>Offline format conversion</strong><br>Convert images, video, audio, and documents locally without uploading a single byte.</p>
 </td>
 </tr>
 <tr>
