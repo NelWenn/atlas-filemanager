@@ -720,6 +720,55 @@ const SCENES: &[Scene] = &[
             Ok(())
         }),
     },
+    // The columns beside a pressed row stay while it is held, so that it can go into them;
+    // letting go without moving opens the row instead.
+    Scene {
+        name: "miller-drag",
+        size: WIDE,
+        setup: |view, _, _, cx| {
+            mode(view, cx, ViewMode::Miller);
+            walk(view, cx, &["Projets", "Application mobile"]);
+            Ok(())
+        },
+        then: Some(|view, _, window, cx| {
+            let columns = |cx: &gpui::App| {
+                let state = &view.read(cx).state;
+                let tab = state.tab_states.get(&state.focused_tile);
+                tab.map_or(0, |tab| tab.miller.columns.len())
+            };
+            drag_files((300., 293.), (560., 163.), window, cx);
+            anyhow::ensure!(cx.has_active_drag(), "the file is not carried");
+            anyhow::ensure!(view.read(cx).rubber.is_none(), "a marquee started");
+            anyhow::ensure!(columns(cx) == 3, "the drag closed columns");
+            Ok(())
+        }),
+    },
+    Scene {
+        name: "miller-click",
+        size: WIDE,
+        setup: |view, _, _, cx| {
+            mode(view, cx, ViewMode::Miller);
+            walk(view, cx, &["Projets", "Application mobile"]);
+            Ok(())
+        },
+        then: Some(|view, root, window, cx| {
+            let shown = |cx: &gpui::App| {
+                let state = &view.read(cx).state;
+                let tab = state.tab_states.get(&state.focused_tile);
+                let columns = tab.map(|tab| tab.miller.columns.iter());
+                let folders = columns.into_iter().flatten();
+                let folders = folders.filter_map(|column| column.location.fs_dir());
+                folders.map(PathBuf::from).collect::<Vec<_>>()
+            };
+            let photos = point(px(300.), px(215.));
+            mouse_down(photos, window, cx);
+            anyhow::ensure!(shown(cx).len() == 3, "the press closed columns");
+            mouse_up(photos, window, cx);
+            let opened = [root.to_path_buf(), root.join("Photos")];
+            anyhow::ensure!(shown(cx) == opened, "the release did not open the folder");
+            Ok(())
+        }),
+    },
     Scene {
         name: "miller-rename",
         size: WIDE,
@@ -2672,6 +2721,20 @@ const SCENES: &[Scene] = &[
             });
             Ok(())
         }),
+    },
+    #[cfg(feature = "provider-host")]
+    Scene {
+        name: "add-cloud-advanced",
+        size: WIDE,
+        setup: |view, _, window, cx| {
+            use atlas_model::cloud_state::AddRemoteKind::GoogleDrive;
+            add_cloud(view, GoogleDrive, window, cx);
+            view.update(cx, |app, _| {
+                app.state.cloud.add_form.show_oauth_advanced = true
+            });
+            Ok(())
+        },
+        then: None,
     },
     #[cfg(feature = "provider-host")]
     Scene {

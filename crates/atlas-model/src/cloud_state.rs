@@ -46,6 +46,9 @@ pub struct AddRemoteForm {
     pub port: String,
     pub user: String,
     pub password: String,
+    pub oauth_client_id: String,
+    pub oauth_client_secret: String,
+    pub show_oauth_advanced: bool,
     pub access: AccessKind,
 }
 
@@ -58,6 +61,9 @@ impl Default for AddRemoteForm {
             port: String::new(),
             user: String::new(),
             password: String::new(),
+            oauth_client_id: String::new(),
+            oauth_client_secret: String::new(),
+            show_oauth_advanced: false,
             access: AccessKind::Mount,
         }
     }

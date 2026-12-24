@@ -717,14 +717,19 @@ impl App {
             ev.click_count,
             cx,
         );
-        // A plain press opens the folder beside it. On a group, it may start a drag instead.
-        let opens = ev.click_count < 2 && !shift && !ctrl && !in_group;
+        // A plain press opens the folder beside it. On a group, or where that would close
+        // columns the row may be dragged to, only the release does.
+        let opens = ev.click_count < 2 && !shift && !ctrl;
         if let Some(idx) = row.filter(|_| opens) {
-            self.process_actions([Action::MillerSelect {
-                tile: pane,
-                column,
-                idx,
-            }]);
+            let tab = self.state.tab_states.get(&pane);
+            let deepest = tab.is_some_and(|tab| column + 1 >= tab.miller.columns.len());
+            if deepest && !in_group {
+                self.process_actions([Action::MillerSelect {
+                    tile: pane,
+                    column,
+                    idx,
+                }]);
+            }
         } else {
             self.settle_columns(pane);
         }

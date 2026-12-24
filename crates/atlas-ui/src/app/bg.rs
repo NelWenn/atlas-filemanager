@@ -1510,7 +1510,7 @@ impl App {
                 }
                 BgResult::GridThumbnailReady {
                     path,
-                    rgba,
+                    bgra,
                     width,
                     height,
                 } => {
@@ -1524,7 +1524,7 @@ impl App {
                     let tabs = self.affected_tabs_for_path(&path);
                     #[cfg(windows)]
                     let recycle_icon = path == Self::shell_recycle_bin_icon_key();
-                    self.apply_grid_thumbnail(path, rgba, width, height);
+                    self.apply_grid_thumbnail(path, bgra, width, height);
                     #[cfg(windows)]
                     if recycle_icon {
                         if std::mem::take(&mut self.recycle_bin_icon_dirty) {

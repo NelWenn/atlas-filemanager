@@ -584,12 +584,8 @@ impl App {
                     .tab_states
                     .get(&pane)
                     .is_some_and(|ts| ts.selection.selected.len() > 1),
-                RubberTarget::MillerColumn(pane, column) => self
-                    .state
-                    .tab_states
-                    .get(&pane)
-                    .and_then(|ts| ts.miller.columns.get(column))
-                    .is_some_and(|col| col.selection.selected.len() > 1),
+                // Its release opens the folder, see `miller_press`.
+                RubberTarget::MillerColumn(..) => true,
                 RubberTarget::Dropzone => self.dropzone_selection.selected.len() > 1,
             };
         // Explorer-style: pressing an unselected item defers like a selected
@@ -600,7 +596,8 @@ impl App {
             && click_count == 1
             && match (target, entry_idx) {
                 (RubberTarget::Pane(pane), Some(_)) => !self.details_press_outside_name(pane, pos),
-                _ => false,
+                (RubberTarget::MillerColumn(..) | RubberTarget::Dropzone, Some(_)) => true,
+                (_, None) => false,
             };
         let selected_click = selected_click || item_drag;
         if click_count < 2
@@ -2584,14 +2581,7 @@ pub(crate) fn rubber_layer(view: Entity<App>) -> impl gpui::IntoElement {
                                         }
                                     }
                                     RubberTarget::MillerColumn(pane, column) => {
-                                        if let Some(col) = this
-                                            .state
-                                            .tab_states
-                                            .get_mut(&pane)
-                                            .and_then(|ts| ts.miller.columns.get_mut(column))
-                                        {
-                                            col.selection.select(index, &[index], false, false);
-                                        }
+                                        this.miller_select(pane, column, index);
                                     }
                                     RubberTarget::Dropzone => {
                                         if let Some(item) = this.state.sidebar_drop_zone.get(index)

@@ -253,7 +253,10 @@ pub(crate) fn window_controls(window: &Window, cx: &gpui::App) -> AnyElement {
                     match action {
                         Control::Minimize => window.minimize_window(),
                         Control::Maximize => window.zoom_window(),
-                        Control::Close => window.remove_window(),
+                        Control::Close => {
+                            crate::save_last_placement();
+                            window.remove_window();
+                        }
                     }
                 })
             })

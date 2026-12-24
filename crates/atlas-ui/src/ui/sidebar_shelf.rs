@@ -301,7 +301,7 @@ fn item(rows: &Rows, path: &Path, index: usize, selected: bool, cx: &mut App) ->
     let (thumbnail, type_icon) = {
         let app = app.read(cx);
         (
-            app.grid_thumbnail(path),
+            app.entry_thumbnail(path, &kind),
             app.icon_tex_for_entry(&kind, extension.as_deref()),
         )
     };

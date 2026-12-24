@@ -1802,22 +1802,16 @@ impl App {
     }
 
     pub(crate) fn paste_focused(&mut self) {
-        let here = self.focused_location();
-        if here.is_some_and(|here| here.is_archive()) {
+        // Columns view keeps the tab location on the root column; paste into the
+        // folder the breadcrumb shows (the deepest open column) instead.
+        let Some(location) = self.effective_pane_location(self.state.focused_tile) else {
+            return;
+        };
+        if location.is_archive() {
             self.toast_error(rust_i18n::t!("root_paste_archive_error").into());
             return;
         }
-        let dest = here.and_then(|here| {
-            if let Some(p) = here.fs_dir() {
-                return Some(p.to_path_buf());
-            }
-            #[cfg(feature = "provider-host")]
-            if matches!(here, atlas_model::location::Location::Remote { .. }) {
-                return Some(PathBuf::new());
-            }
-            None
-        });
-        if let Some(dest) = dest {
+        if let Some(dest) = crate::app::nav::paste_destination(&location) {
             self.process_actions(vec![Action::Paste { dest }]);
         }
     }
@@ -1888,6 +1882,7 @@ impl App {
                 let event = ole_clipboard::prepare_transfer_ack(&token)?;
                 let mut command = std::process::Command::new(executable);
                 command.env("ATLAS_TAB_TRANSFER_TOKEN", &token);
+                crate::pass_window_placement(&mut command);
                 command
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
@@ -1947,6 +1942,7 @@ impl App {
             cmd.current_dir(dir);
         }
 
+        crate::pass_window_placement(&mut cmd);
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());

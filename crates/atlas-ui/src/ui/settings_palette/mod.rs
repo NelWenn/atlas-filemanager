@@ -795,6 +795,24 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                 default: None,
             },
         },
+        #[cfg(windows)]
+        SettingDef {
+            id: "system-tray",
+            category: Category::General,
+            group: "",
+            icon: AtlasIcon::AppWindow,
+            title: "settings_system_tray",
+            desc: Some("sp_system_tray_desc"),
+            keywords: "tray notification area background close taskbar bandeja sistema segundo plano barra tareas cerrar zone notification arriere-plan fermer barre taches",
+            control: Control::Toggle {
+                get: |app| app.state.settings.run_in_system_tray,
+                set: |app, on| {
+                    app.state.settings.run_in_system_tray = on;
+                    atlas_win_space::tray::set_enabled(on);
+                },
+                default: Some(|s| s.run_in_system_tray),
+            },
+        },
         #[cfg(target_os = "linux")]
         SettingDef {
             id: "default-file-manager",

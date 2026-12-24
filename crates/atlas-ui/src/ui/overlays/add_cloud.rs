@@ -8,7 +8,7 @@ use crate::app::cloud::CloudAction;
 use crate::app::App;
 use crate::ui::icons::{icon, AtlasIcon};
 use crate::ui::text_input::{bordered, single_line};
-use crate::ui::{kit, rem_px};
+use crate::ui::{kit, rem_px, reveal};
 use atlas_core::cloud::AccessKind;
 use atlas_model::cloud_state::{AddRemoteField, AddRemoteForm, AddRemoteKind};
 use atlas_model::network_share::{default_share_name, server_of};
@@ -39,6 +39,8 @@ pub(crate) struct CloudAddInputs {
     port: Entity<InputState>,
     user: Entity<InputState>,
     password: Entity<InputState>,
+    client_id: Entity<InputState>,
+    client_secret: Entity<InputState>,
 }
 
 /// On Windows, SMB goes through the OS like File Explorer's "Map network
@@ -102,8 +104,13 @@ impl App {
         let user = if native_smb(kind) { &optional } else { "" };
         let user = single_line(window, cx, user, form.user);
         let password = single_line(window, cx, "", form.password);
-        password.update(cx, |input, cx| input.set_masked(true, window, cx));
+        let client_secret = single_line(window, cx, &optional, form.oauth_client_secret);
+        for secret in [&password, &client_secret] {
+            secret.update(cx, |input, cx| input.set_masked(true, window, cx));
+        }
         let inputs = CloudAddInputs {
+            client_id: single_line(window, cx, &optional, form.oauth_client_id),
+            client_secret,
             name: single_line(window, cx, optional, form.name),
             host: single_line(window, cx, host, form.host),
             port: single_line(window, cx, port, form.port),
@@ -122,6 +129,8 @@ impl App {
             form.port = value(&inputs.port);
             form.user = value(&inputs.user);
             form.password = value(&inputs.password);
+            form.oauth_client_id = value(&inputs.client_id);
+            form.oauth_client_secret = value(&inputs.client_secret);
         }
     }
 
@@ -379,7 +388,21 @@ impl App {
             cx,
         ));
         let form = if kind.is_oauth() {
-            form.child(field("cloud_field_name", &inputs.name))
+            let form = form.child(field("cloud_field_name", &inputs.name));
+            if kind == AddRemoteKind::GoogleDrive {
+                let own = v_flex()
+                    .pt(rem_px(10.0))
+                    .gap(rem_px(14.0))
+                    .child(field("cloud_field_client_id", &inputs.client_id))
+                    .child(field("cloud_field_client_secret", &inputs.client_secret))
+                    .child(kit::field_note(
+                        rust_i18n::t!("cloud_oauth_custom_hint").to_string(),
+                        cx,
+                    ));
+                form.child(self.cloud_advanced(own, cx))
+            } else {
+                form
+            }
         } else {
             let host = if native_smb(kind) {
                 field("cloud_field_share", &inputs.host)
@@ -431,6 +454,38 @@ impl App {
             )
         })
         .children(problem.map(|text| kit::field_error(text, cx)))
+    }
+
+    /// What only few people need, behind a row that opens it.
+    fn cloud_advanced(&self, content: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        let open = self.state.cloud.add_form.show_oauth_advanced;
+        let ink = kit::ink(cx);
+        let row = h_flex()
+            .id("cloud-advanced")
+            .gap(rem_px(4.0))
+            .cursor_pointer()
+            .child(reveal::chevron(
+                "cloud-advanced-chevron".into(),
+                open,
+                ink.muted,
+            ))
+            .child(kit::field_label(
+                rust_i18n::t!("cloud_oauth_advanced").to_string(),
+                cx,
+            ))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let form = &mut this.state.cloud.add_form;
+                form.show_oauth_advanced = !form.show_oauth_advanced;
+                cx.notify();
+            }));
+        v_flex()
+            .child(kit::tab_stop(row, cx))
+            .child(reveal::DisclosureBody::new(
+                "cloud-advanced-body",
+                open,
+                // Not built while closed: Tab would go through fields nobody sees.
+                div().when(open, |body| body.child(content)),
+            ))
     }
 
     /// Who will see the files: every app, or Atlas alone.
