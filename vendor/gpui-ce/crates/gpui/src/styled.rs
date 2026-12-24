@@ -27,7 +27,8 @@ pub trait Styled: Sized {
         self.style().paint_offset = Some(offset);
         self
     }
-    /// Scale glyph and SVG painting around the element center.
+    /// Scale the painting of this element and everything in it around its center.
+    /// Layout and hit testing keep the unscaled bounds.
     fn scale(mut self, scale: f32) -> Self {
         self.style().paint_scale = Some(crate::size(scale, scale));
         self

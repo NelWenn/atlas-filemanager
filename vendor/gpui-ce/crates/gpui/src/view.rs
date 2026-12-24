@@ -427,11 +427,14 @@ impl<V: View> Element for ViewElement<V> {
                     |element_state, window| {
                         let content_mask = window.content_mask();
                         let text_style = window.text_style();
+                        // Found out of date by the views around it as they were being drawn.
+                        let notified = window.invalidator.take_view(entity_id);
 
                         if let Some(mut element_state) = element_state
                             && element_state.cache_key.bounds == bounds
                             && element_state.cache_key.content_mask == content_mask
                             && element_state.cache_key.text_style == text_style
+                            && !notified
                             && !window.dirty_views.contains(&entity_id)
                             && !window.refreshing
                         {

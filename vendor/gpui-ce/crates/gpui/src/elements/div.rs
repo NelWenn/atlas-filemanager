@@ -1933,6 +1933,18 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Fade this element's last look away over `duration` once it leaves the window.
+    ///
+    /// Paint only: focus and input go to whatever is beneath at once. Repeated or
+    /// reopened elements need a stable [`.id()`](InteractiveElement::id).
+    fn fade_out(mut self, duration: Duration) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().exit_fade = Some(duration);
+        self
+    }
+
     /// Set the delay before this element's tooltip is shown.
     /// The fluent API equivalent to [`Interactivity::tooltip_show_delay`].
     fn tooltip_show_delay(mut self, delay: Duration) -> Self
@@ -2360,6 +2372,7 @@ impl Element for Div {
         if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
             scroll_handle.scroll_to_active_item();
         }
+        let scroll_handle = self.interactivity.tracked_scroll_handle.clone();
 
         self.interactivity.prepaint(
             global_id,
@@ -2395,9 +2408,10 @@ impl Element for Div {
                     }
                 }
 
+                let stretch = scroll_handle.map(|handle| handle.stretch()).unwrap_or_default();
                 window.with_image_cache(image_cache, |window| {
                     window.with_style_transition_containing_bounds(bounds, |window| {
-                        window.with_element_offset(scroll_offset, |window| {
+                        window.with_element_offset(scroll_offset + stretch, |window| {
                             prepaint_children(
                                 &mut self.children,
                                 self.prepaint_order_fn.as_deref(),
@@ -2519,6 +2533,7 @@ pub struct Interactivity {
     /// by focus, active, etc.
     pub base_style: Box<StyleRefinement>,
     pub(crate) style_transitions: Option<Box<StyleTransitions>>,
+    pub(crate) exit_fade: Option<Duration>,
     pub(crate) focus_style: Option<Box<StyleRefinement>>,
     pub(crate) in_focus_style: Option<Box<StyleRefinement>>,
     pub(crate) focus_visible_style: Option<Box<StyleRefinement>>,
@@ -2911,13 +2926,13 @@ impl Interactivity {
                     cx.background_executor().now(),
                 ) {
                     *scroll_offset = point(px(next[0]), px(next[1]));
-                    if scroll_handle_state.wheel_scroll.is_active() {
-                        // Notify only the view that owns this scroller. A window
-                        // refresh would bypass every cached view (sidebar,
-                        // inspector, other panes) and re-render the whole window
-                        // on each animation frame.
-                        window.request_animation_frame();
-                    }
+                }
+                if scroll_handle_state.wheel_scroll.is_active() {
+                    // Notify only the view that owns this scroller. A window
+                    // refresh would bypass every cached view (sidebar,
+                    // inspector, other panes) and re-render the whole window
+                    // on each animation frame.
+                    window.request_animation_frame();
                 }
             }
 
@@ -2979,116 +2994,118 @@ impl Interactivity {
                     tab_group = self.tab_index;
                 }
 
-                window.with_element_opacity(style.opacity, |window| {
-                    window.with_paint_offset(style.paint_offset, |window| {
-                        window.with_paint_scale(style.paint_scale, bounds, |window| {
-                            style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
-                                window.with_text_style(style.text_style().cloned(), |window| {
-                                    window.with_content_mask(
-                                        style.overflow_mask(bounds, window.rem_size()),
-                                        |window| {
-                                            window.with_tab_group(tab_group, |window| {
-                                                // Register the container's own focus handle *inside* its
-                                                // tab group, so that focusing the container and then
-                                                // calling `focus_next` descends into this group's first
-                                                // item. Inserting it before `with_tab_group` would give the
-                                                // container a shallower tab path than its children; with
-                                                // sibling groups every container would then sort ahead of
-                                                // every item, and `focus_next` from a container would jump
-                                                // to the first item in the whole window instead of its own.
-                                                if let Some(focus_handle) =
-                                                    &self.tracked_focus_handle
-                                                {
-                                                    window
-                                                        .next_frame
-                                                        .tab_stops
-                                                        .insert(focus_handle);
-                                                }
-                                                if let Some(hitbox) = hitbox {
-                                                    #[cfg(debug_assertions)]
-                                                    self.paint_debug_info(
-                                                        global_id, hitbox, &style, window, cx,
-                                                    );
-
-                                                    if let Some(drag) = cx.active_drag.as_ref() {
-                                                        if let Some(mouse_cursor) =
-                                                            drag.cursor_style
-                                                        {
-                                                            window.set_window_cursor_style(
-                                                                mouse_cursor,
-                                                            );
-                                                        }
-                                                    } else {
-                                                        if let Some(mouse_cursor) =
-                                                            style.mouse_cursor
-                                                        {
-                                                            window.set_cursor_style(
-                                                                mouse_cursor,
-                                                                hitbox,
-                                                            );
-                                                        }
+                window.with_exit_fade(global_id, self.exit_fade, |window| {
+                    window.with_element_opacity(style.opacity, |window| {
+                        window.with_paint_offset(style.paint_offset, |window| {
+                            window.with_paint_scale(style.paint_scale, bounds, |window| {
+                                style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
+                                    window.with_text_style(style.text_style().cloned(), |window| {
+                                        window.with_content_mask(
+                                            style.overflow_mask(bounds, window.rem_size()),
+                                            |window| {
+                                                window.with_tab_group(tab_group, |window| {
+                                                    // Register the container's own focus handle *inside* its
+                                                    // tab group, so that focusing the container and then
+                                                    // calling `focus_next` descends into this group's first
+                                                    // item. Inserting it before `with_tab_group` would give the
+                                                    // container a shallower tab path than its children; with
+                                                    // sibling groups every container would then sort ahead of
+                                                    // every item, and `focus_next` from a container would jump
+                                                    // to the first item in the whole window instead of its own.
+                                                    if let Some(focus_handle) =
+                                                        &self.tracked_focus_handle
+                                                    {
+                                                        window
+                                                            .next_frame
+                                                            .tab_stops
+                                                            .insert(focus_handle);
                                                     }
-
-                                                    if let Some(group) = self.group.clone() {
-                                                        GroupHitboxes::push(group, hitbox.id, cx);
-                                                    }
-
-                                                    if let Some(area) = self.window_control {
-                                                        window.insert_window_control_hitbox(
-                                                            area,
-                                                            hitbox.clone(),
+                                                    if let Some(hitbox) = hitbox {
+                                                        #[cfg(debug_assertions)]
+                                                        self.paint_debug_info(
+                                                            global_id, hitbox, &style, window, cx,
                                                         );
-                                                    }
 
-                                                    self.paint_mouse_listeners(
-                                                        hitbox,
-                                                        element_state.as_mut(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    self.paint_scroll_listener(
-                                                        hitbox, &style, window, cx,
-                                                    );
-                                                }
-
-                                                self.paint_keyboard_listeners(window, cx);
-
-                                                if window.a11y.is_active() {
-                                                    if let Some(global_id) = global_id {
-                                                        if !self.a11y_action_listeners.is_empty() {
-                                                            let node_id =
-                                                                global_id.accesskit_node_id();
-                                                            for (action, listener) in
-                                                                self.a11y_action_listeners.drain(..)
+                                                        if let Some(drag) = cx.active_drag.as_ref() {
+                                                            if let Some(mouse_cursor) =
+                                                                drag.cursor_style
                                                             {
-                                                                window.on_a11y_action(
-                                                                    node_id, action, listener,
+                                                                window.set_window_cursor_style(
+                                                                    mouse_cursor,
+                                                                );
+                                                            }
+                                                        } else {
+                                                            if let Some(mouse_cursor) =
+                                                                style.mouse_cursor
+                                                            {
+                                                                window.set_cursor_style(
+                                                                    mouse_cursor,
+                                                                    hitbox,
                                                                 );
                                                             }
                                                         }
+
+                                                        if let Some(group) = self.group.clone() {
+                                                            GroupHitboxes::push(group, hitbox.id, cx);
+                                                        }
+
+                                                        if let Some(area) = self.window_control {
+                                                            window.insert_window_control_hitbox(
+                                                                area,
+                                                                hitbox.clone(),
+                                                            );
+                                                        }
+
+                                                        self.paint_mouse_listeners(
+                                                            hitbox,
+                                                            element_state.as_mut(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        self.paint_scroll_listener(
+                                                            hitbox, &style, window, cx,
+                                                        );
                                                     }
-                                                }
 
-                                                f(&style, window, cx);
+                                                    self.paint_keyboard_listeners(window, cx);
 
-                                                if let Some(_hitbox) = hitbox {
-                                                    #[cfg(any(
-                                                        feature = "inspector",
-                                                        debug_assertions
-                                                    ))]
-                                                    window.insert_inspector_hitbox(
-                                                        _hitbox.id,
-                                                        _inspector_id,
-                                                        cx,
-                                                    );
-
-                                                    if let Some(group) = self.group.as_ref() {
-                                                        GroupHitboxes::pop(group, cx);
+                                                    if window.a11y.is_active() {
+                                                        if let Some(global_id) = global_id {
+                                                            if !self.a11y_action_listeners.is_empty() {
+                                                                let node_id =
+                                                                    global_id.accesskit_node_id();
+                                                                for (action, listener) in
+                                                                    self.a11y_action_listeners.drain(..)
+                                                                {
+                                                                    window.on_a11y_action(
+                                                                        node_id, action, listener,
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
                                                     }
-                                                }
-                                            })
-                                        },
-                                    );
+
+                                                    f(&style, window, cx);
+
+                                                    if let Some(_hitbox) = hitbox {
+                                                        #[cfg(any(
+                                                            feature = "inspector",
+                                                            debug_assertions
+                                                        ))]
+                                                        window.insert_inspector_hitbox(
+                                                            _hitbox.id,
+                                                            _inspector_id,
+                                                            cx,
+                                                        );
+
+                                                        if let Some(group) = self.group.as_ref() {
+                                                            GroupHitboxes::pop(group, cx);
+                                                        }
+                                                    }
+                                                })
+                                            },
+                                        );
+                                    });
                                 });
                             });
                         });
@@ -3849,33 +3866,23 @@ impl Interactivity {
                     // Line-based input (mouse wheel) on a tracked handle with smoothing
                     // enabled → ease toward a target. Pixel input (trackpad) is already
                     // smooth, and ease==0 means smoothing off → apply directly.
-                    let is_lines = matches!(event.delta, crate::ScrollDelta::Lines(_));
-                    let eased = if is_lines {
-                        if let Some(handle) = tracked_handle.as_ref() {
-                            let mut state = handle.0.borrow_mut();
-                            if state.smooth_ease > 0.0 {
-                                let boost = state.smooth_boost.max(1.0);
-                                let max = state.max_offset;
-                                state.wheel_scroll.push(
-                                    [old_scroll_offset.x.into(), old_scroll_offset.y.into()],
-                                    [(delta_x * boost).into(), (delta_y * boost).into()],
-                                    [max.x.into(), max.y.into()],
-                                    cx.background_executor().now(),
-                                );
-                                // Layout advances by elapsed time; notify kicks the first frame.
-                                cx.notify(current_view);
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
+                    let eased = tracked_handle.as_ref().is_some_and(|handle| {
+                        let state = &mut *handle.0.borrow_mut();
+                        state.smooth_ease > 0.0
+                            && state.wheel_scroll.push_wheel(
+                                event.delta,
+                                [old_scroll_offset.x.into(), old_scroll_offset.y.into()],
+                                [delta_x.into(), delta_y.into()],
+                                state.smooth_boost,
+                                [state.max_offset.x.into(), state.max_offset.y.into()],
+                                cx.background_executor().now(),
+                            )
+                    });
 
-                    if !eased {
+                    if eased {
+                        // Layout advances by elapsed time; notify kicks the first frame.
+                        cx.notify(current_view);
+                    } else {
                         if let Some(handle) = tracked_handle.as_ref() {
                             handle.0.borrow_mut().wheel_scroll.cancel();
                         }
@@ -3949,7 +3956,10 @@ impl Interactivity {
             if let Some(group_hover) = self.group_hover_style.as_ref() {
                 let is_group_hovered =
                     if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, cx) {
-                        !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
+                        let hovered =
+                            !window.last_input_was_touch() && group_hitbox_id.is_hovered(window);
+                        remember_hover(&element_state, |state| &mut state.group, hovered, window);
+                        hovered
                     } else if let Some(element_state) = element_state.as_ref() {
                         element_state
                             .hover_state
@@ -3966,7 +3976,9 @@ impl Interactivity {
 
             if let Some(hover_style) = self.hover_style.as_ref() {
                 let is_hovered = if let Some(hitbox) = hitbox {
-                    !window.last_input_was_touch() && hitbox.is_hovered(window)
+                    let hovered = !window.last_input_was_touch() && hitbox.is_hovered(window);
+                    remember_hover(&element_state, |state| &mut state.element, hovered, window);
+                    hovered
                 } else if let Some(element_state) = element_state.as_ref() {
                     element_state
                         .hover_state
@@ -4162,7 +4174,8 @@ impl Interactivity {
                 node.clear_live_atomic();
             }
         }
-        if !self.click_listeners.is_empty() {
+        // A spoken click is a press and a release, so either kind of listener hears it.
+        if !self.click_listeners.is_empty() || !self.mouse_down_listeners.is_empty() {
             node.add_action(accesskit::Action::Click);
         }
         if self.tracked_focus_handle.is_some() || self.focusable {
@@ -4221,6 +4234,22 @@ pub struct ElementHoverState {
 
     /// True if this element is hovered, false otherwise
     pub element: bool,
+}
+
+/// Layout runs before the hit test, so it styles the element from the hover remembered here. The
+/// pointer can lose or meet an element without a move, and a stale memory would have layout and
+/// paint aim a style transition at two different ends, on every frame, for ever.
+fn remember_hover(
+    element_state: &Option<&mut InteractiveElementState>,
+    field: impl Fn(&mut ElementHoverState) -> &mut bool,
+    hovered: bool,
+    window: &Window,
+) {
+    if let Some(state) = element_state.as_ref().and_then(|state| state.hover_state.as_ref())
+        && mem::replace(field(&mut state.borrow_mut()), hovered) != hovered
+    {
+        window.request_animation_frame();
+    }
 }
 
 impl ElementHoverState {
@@ -4817,16 +4846,22 @@ impl ScrollHandle {
         state.wheel_scroll.is_active()
     }
 
-    /// Canvas scroll input: line wheels ease; precise input applies directly.
+    /// Canvas scroll input: wheels ease, fractions of a notch barely; pixels apply directly.
     pub fn apply_scroll_delta(&self, delta: crate::ScrollDelta, now: std::time::Instant) {
-        let mut state = self.0.borrow_mut();
+        let state = &mut *self.0.borrow_mut();
         let pixels = delta.pixel_delta(state.line_scroll_height.unwrap_or(px(20.0)));
         let offset = *state.offset.borrow();
         let max = state.max_offset;
-        if matches!(delta, crate::ScrollDelta::Lines(_)) && state.smooth_ease > 0.0 {
-            let boost = state.smooth_boost.max(1.0);
-            state.wheel_scroll.push([offset.x.into(), offset.y.into()], [(pixels.x * boost).into(), (pixels.y * boost).into()], [max.x.into(), max.y.into()], now);
-        } else {
+        let eased = state.smooth_ease > 0.0
+            && state.wheel_scroll.push_wheel(
+                delta,
+                [offset.x.into(), offset.y.into()],
+                [pixels.x.into(), pixels.y.into()],
+                state.smooth_boost,
+                [max.x.into(), max.y.into()],
+                now,
+            );
+        if !eased {
             state.wheel_scroll.cancel();
             *state.offset.borrow_mut() = point((offset.x + pixels.x).clamp(-max.x, Pixels::ZERO),
                 (offset.y + pixels.y).clamp(-max.y, Pixels::ZERO));
@@ -4841,6 +4876,13 @@ impl ScrollHandle {
     /// Get the current scroll offset.
     pub fn offset(&self) -> Point<Pixels> {
         *self.0.borrow().offset.borrow()
+    }
+
+    /// How far from [`Self::offset`], which stays within its limits, the content is painted
+    /// while a touchpad pulls it past its end.
+    pub fn stretch(&self) -> Point<Pixels> {
+        let [x, y] = self.0.borrow().wheel_scroll.stretch();
+        point(px(x), px(y))
     }
 
     /// Get the maximum scroll offset.
@@ -5005,7 +5047,8 @@ impl ScrollHandle {
 
     /// Configure line-wheel smooth scrolling for this handle. `ease` is the fraction
     /// of remaining distance closed per 60 Hz frame (`0` = instant, `1` = instant);
-    /// `boost` multiplies each notch's travel. Trackpad (pixel) input is unaffected.
+    /// `boost` multiplies each notch's travel. Pixel input is unaffected, and fractions of
+    /// a notch are only evened out.
     pub fn set_smooth(&self, ease: f32, boost: f32) {
         let mut state = self.0.borrow_mut();
         state.smooth_ease = if ease.is_finite() {

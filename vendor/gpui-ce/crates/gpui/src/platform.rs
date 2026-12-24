@@ -923,6 +923,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_moved(&self, callback: Box<dyn FnMut()>);
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
+    /// Asks where the window controls the app draws are, for what the system opens beside them.
+    fn on_window_control_bounds(
+        &self,
+        _callback: Box<dyn FnMut() -> Vec<(WindowControlArea, Bounds<Pixels>)>>,
+    ) {
+    }
     fn on_close(&self, callback: Box<dyn FnOnce()>);
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}

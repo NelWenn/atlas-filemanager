@@ -3816,9 +3816,18 @@ unsafe extern "C" fn blurred_view_update_layer(this: &Objc2Object, _: Sel) {
     }
 }
 
+/// `CGColorRef` as Objective-C spells it, so objc2's debug signature check accepts it.
+#[repr(C)]
+struct CgColor([u8; 0]);
+
+unsafe impl objc2::RefEncode for CgColor {
+    const ENCODING_REF: objc2::Encoding =
+        objc2::Encoding::Pointer(&objc2::Encoding::Struct("CGColor", &[]));
+}
+
 unsafe fn remove_layer_background(layer: ObjcId) {
     unsafe {
-        let _: () = msg_send![layer, setBackgroundColor:NIL];
+        let _: () = msg_send![layer, setBackgroundColor: std::ptr::null::<CgColor>()];
 
         let class_name: ObjcId = msg_send![layer, className];
         if class_name.isEqualToString("CAChameleonLayer").as_bool() {

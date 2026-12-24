@@ -126,9 +126,15 @@ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
     )
 }
 
-/// This function is used to configure the dark mode for the window built-in title bar.
+thread_local! {
+    /// What the app asked for with `set_window_appearance`; `None` follows the system.
+    pub(crate) static FORCED_APPEARANCE: std::cell::Cell<Option<WindowAppearance>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Light or dark frame, shadow and backdrop: the app's choice first, else `appearance`.
 pub(crate) fn configure_dwm_dark_mode(hwnd: HWND, appearance: WindowAppearance) {
-    let dark_mode_enabled: BOOL = match appearance {
+    let dark_mode_enabled: BOOL = match FORCED_APPEARANCE.get().unwrap_or(appearance) {
         WindowAppearance::Dark | WindowAppearance::VibrantDark => true.into(),
         WindowAppearance::Light | WindowAppearance::VibrantLight => false.into(),
     };

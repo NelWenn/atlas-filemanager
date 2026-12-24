@@ -135,13 +135,15 @@ impl WindowsWindowInner {
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change_msg(handle),
             WM_NCHITTEST => self.handle_hit_test_msg(handle, lparam),
+            WM_GETTITLEBARINFOEX => self.handle_title_bar_info_msg(handle, lparam),
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(handle),
             WM_QUERYENDSESSION => Some(1),
             WM_ENDSESSION => self.handle_end_session_msg(wparam),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
+            WM_MOUSELEAVE => self.handle_mouse_leave_msg(false),
+            WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(true),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -401,14 +403,6 @@ impl WindowsWindowInner {
     }
 
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
-        self.start_tracking_mouse(handle, TME_LEAVE);
-        self.restore_cursor_after_hide();
-
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return Some(1);
-        };
-        let scale_factor = self.state.scale_factor.get();
-
         let pressed_button = match MODIFIERKEYS_FLAGS(wparam.loword() as u32) {
             flags if flags.contains(MK_LBUTTON) => Some(MouseButton::Left),
             flags if flags.contains(MK_RBUTTON) => Some(MouseButton::Right),
@@ -421,6 +415,20 @@ impl WindowsWindowInner {
             }
             _ => None,
         };
+        // Windows reports a pointer at rest again whenever something changes around it. Taken for
+        // a move, that would bring back the hover and tooltip a key press had just put away.
+        let place = Some((lparam, pressed_button));
+        let last = self.state.last_mouse_move.replace(place);
+        if last == place && self.state.hovered.get() {
+            return Some(0);
+        }
+        self.start_tracking_mouse(handle, TME_LEAVE, last.is_none());
+        self.restore_cursor_after_hide();
+
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            return Some(1);
+        };
+        let scale_factor = self.state.scale_factor.get();
         let x = lparam.signed_loword() as f32;
         let y = lparam.signed_hiword() as f32;
         let input = PlatformInput::MouseMove(MouseMoveEvent {
@@ -434,7 +442,12 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(&self) -> Option<isize> {
+    fn handle_mouse_leave_msg(&self, title_bar: bool) -> Option<isize> {
+        // Windows also says so when the pointer passes between the content and the title bar or
+        // its buttons. The pointer is still here if its latest move was in the other of the two.
+        if self.state.last_mouse_move.get().is_none() != title_bar {
+            return Some(0);
+        }
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
@@ -646,7 +659,7 @@ impl WindowsWindowInner {
                         ScrollDelta::Pixels(point(px(0.0), px(amount * (rect.bottom - rect.top) as f32 / scale_factor)))
                     }
                 }
-                else if i32::from(wparam.signed_hiword()) % WHEEL_DELTA as i32 != 0 { ScrollDelta::PreciseLines(units) }
+                else if is_fine_wheel(wparam.signed_hiword()) { ScrollDelta::PreciseLines(units) }
                 else { ScrollDelta::Lines(units) }
             },
             modifiers,
@@ -694,7 +707,7 @@ impl WindowsWindowInner {
                     let amount = -wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
                     ScrollDelta::Pixels(point(px(amount * (rect.right - rect.left) as f32 / scale_factor), px(0.0)))
                 }
-                else if i32::from(wparam.signed_hiword()) % WHEEL_DELTA as i32 != 0 { ScrollDelta::PreciseLines(units) }
+                else if is_fine_wheel(wparam.signed_hiword()) { ScrollDelta::PreciseLines(units) }
                 else { ScrollDelta::Lines(units) }
             },
             modifiers: current_modifiers(),
@@ -1022,6 +1035,46 @@ impl WindowsWindowInner {
         Some(0)
     }
 
+    /// Snap layouts open under the maximize button this describes. Without it they are placed for
+    /// a title bar of the usual height, and cover the buttons of a taller one.
+    fn handle_title_bar_info_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        if !self.hide_title_bar || lparam.0 == 0 {
+            return None;
+        }
+        let mut callback = self.state.callbacks.window_control_bounds.take()?;
+        let controls = callback();
+        self.state
+            .callbacks
+            .window_control_bounds
+            .set(Some(callback));
+
+        let result =
+            unsafe { DefWindowProcW(handle, WM_GETTITLEBARINFOEX, WPARAM::default(), lparam) };
+        // SAFETY: Windows sends this message with a pointer to this structure.
+        let info = unsafe { &mut *(lparam.0 as *mut TITLEBARINFOEX) };
+        for (area, bounds) in controls {
+            let button = match area {
+                WindowControlArea::Min => 2,
+                WindowControlArea::Max => 3,
+                WindowControlArea::Close => 5,
+                WindowControlArea::Drag => continue,
+            };
+            let bounds = bounds.to_device_pixels(self.state.scale_factor.get());
+            let mut origin = POINT {
+                x: bounds.origin.x.0,
+                y: bounds.origin.y.0,
+            };
+            unsafe { ClientToScreen(handle, &mut origin).ok().log_err() };
+            info.rgrect[button] = RECT {
+                left: origin.x,
+                top: origin.y,
+                right: origin.x + bounds.size.width.0,
+                bottom: origin.y + bounds.size.height.0,
+            };
+        }
+        Some(result.0)
+    }
+
     fn handle_hit_test_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         if self.state.is_fullscreen() {
             return None;
@@ -1105,7 +1158,8 @@ impl WindowsWindowInner {
     }
 
     fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-        self.start_tracking_mouse(handle, TME_LEAVE | TME_NONCLIENT);
+        let crossed = self.state.last_mouse_move.take().is_some();
+        self.start_tracking_mouse(handle, TME_LEAVE | TME_NONCLIENT, crossed);
         self.restore_cursor_after_hide();
 
         let mut func = self.state.callbacks.input.take()?;
@@ -1387,6 +1441,8 @@ impl WindowsWindowInner {
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
+        // Before the frame, not after: one asked for while this one is drawn would be erased.
+        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
         self.state.direct_manipulation.update();
 
         let events = self.state.direct_manipulation.drain_events();
@@ -1414,7 +1470,6 @@ impl WindowsWindowInner {
             self.state.frame_demand.request(handle);
         }
         self.update_ime_enabled(handle);
-        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 
         Some(0)
     }
@@ -1460,9 +1515,9 @@ impl WindowsWindowInner {
         }
     }
 
-    fn start_tracking_mouse(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
-        if !self.state.hovered.get() {
-            self.state.hovered.set(true);
+    fn start_tracking_mouse(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS, crossed: bool) {
+        let entered = !self.state.hovered.replace(true);
+        if entered || crossed {
             unsafe {
                 TrackMouseEvent(&mut TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1472,6 +1527,8 @@ impl WindowsWindowInner {
                 })
                 .log_err()
             };
+        }
+        if entered {
             if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
                 callback(true);
                 self.state
@@ -1849,4 +1906,21 @@ fn notify_frame_changed(handle: HWND) {
         )
         .log_err();
     }
+}
+
+/// Whether a wheel message comes from a touchpad or a free-spinning wheel, which move by
+/// fractions of a notch. One of their steps may happen to be a whole notch: the device
+/// that has just sent a fraction is still the one scrolling.
+fn is_fine_wheel(amount: i16) -> bool {
+    thread_local! {
+        static LAST_FRACTION: std::cell::Cell<Option<std::time::Instant>> =
+            const { std::cell::Cell::new(None) };
+    }
+    if i32::from(amount) % WHEEL_DELTA as i32 != 0 {
+        LAST_FRACTION.set(Some(std::time::Instant::now()));
+        return true;
+    }
+    LAST_FRACTION
+        .get()
+        .is_some_and(|last| last.elapsed() < std::time::Duration::from_millis(250))
 }

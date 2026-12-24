@@ -59,6 +59,8 @@ pub struct WindowsWindowState {
     pub last_reported_modifiers: Cell<Option<Modifiers>>,
     pub last_reported_capslock: Cell<Option<Capslock>>,
     pub hovered: Cell<bool>,
+    /// Where the pointer last was in the client area, and the button it held.
+    pub last_mouse_move: Cell<Option<(LPARAM, Option<MouseButton>)>>,
     pub direct_manipulation: DirectManipulationHandler,
 
     pub renderer: RefCell<DirectXRenderer>,
@@ -172,6 +174,7 @@ impl WindowsWindowState {
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
+            last_mouse_move: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
             click_state,
@@ -389,6 +392,8 @@ pub(crate) struct Callbacks {
     pub(crate) should_close: Cell<Option<Box<dyn FnMut() -> bool>>>,
     pub(crate) close: Cell<Option<Box<dyn FnOnce()>>>,
     pub(crate) hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
+    pub(crate) window_control_bounds:
+        Cell<Option<Box<dyn FnMut() -> Vec<(WindowControlArea, Bounds<Pixels>)>>>>,
     pub(crate) appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
 }
 
@@ -1070,6 +1075,17 @@ impl PlatformWindow for WindowsWindow {
             .state
             .callbacks
             .hit_test_window_control
+            .set(Some(callback));
+    }
+
+    fn on_window_control_bounds(
+        &self,
+        callback: Box<dyn FnMut() -> Vec<(WindowControlArea, Bounds<Pixels>)>>,
+    ) {
+        self.0
+            .state
+            .callbacks
+            .window_control_bounds
             .set(Some(callback));
     }
 

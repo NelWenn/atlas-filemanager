@@ -1743,4 +1743,73 @@ mod tests {
             "the completed hover transition must stop requesting frames"
         );
     }
+
+    struct HoverLeftBehindTestView {
+        left: Pixels,
+        presented_width: Rc<Cell<Pixels>>,
+    }
+
+    impl Render for HoverLeftBehindTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let presented_width = self.presented_width.clone();
+            div().size_full().child(
+                div()
+                    .id("target")
+                    .absolute()
+                    .left(self.left)
+                    .w(px(100.0))
+                    .h(px(50.0))
+                    .transitions(|transitions| transitions.w(Duration::from_millis(100)))
+                    .hover(|style| style.w(px(200.0)))
+                    .child(canvas(
+                        move |bounds, _, _| presented_width.set(bounds.size.width),
+                        |_, _, _, _| {},
+                    ).size_full()),
+            )
+        }
+    }
+
+    // The pointer can lose an element without a move: it leaves the window, or the element goes.
+    #[gpui::test]
+    fn hover_transition_ends_when_the_element_leaves_a_still_pointer(cx: &mut TestAppContext) {
+        let presented_width = Rc::new(Cell::new(px(0.0)));
+        let window = cx.add_window({
+            let presented_width = presented_width.clone();
+            move |_, _| HoverLeftBehindTestView {
+                left: px(0.0),
+                presented_width,
+            }
+        });
+        let any_window = AnyWindowHandle::from(window);
+        let run = |cx: &mut TestAppContext| {
+            let mut frames = 0;
+            for _ in 0..40 {
+                cx.executor().advance_clock(Duration::from_millis(16));
+                let asked = cx
+                    .update_window(any_window, |_, window, cx| window.simulate_next_frame(cx))
+                    .expect("failed to deliver a frame");
+                cx.run_until_parked();
+                frames += usize::from(asked > 0);
+            }
+            frames
+        };
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_mouse_move(point(px(10.0), px(10.0)), cx);
+        })
+        .expect("failed to hover the target");
+        run(cx);
+        assert_eq!(presented_width.get(), px(200.0));
+
+        window
+            .update(cx, |view, _, cx| {
+                view.left = px(300.0);
+                cx.notify();
+            })
+            .expect("failed to move the target away");
+        cx.run_until_parked();
+        assert!(run(cx) < 12, "the transition must stop requesting frames");
+        assert_eq!(presented_width.get(), px(100.0));
+    }
 }

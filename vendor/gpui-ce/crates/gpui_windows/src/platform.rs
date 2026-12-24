@@ -732,6 +732,16 @@ impl Platform for WindowsPlatform {
         system_appearance().log_err().unwrap_or_default()
     }
 
+    fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
+        if FORCED_APPEARANCE.replace(appearance) == appearance {
+            return;
+        }
+        let system = self.window_appearance();
+        for hwnd in self.raw_window_handles.read().iter() {
+            configure_dwm_dark_mode(hwnd.as_raw(), system);
+        }
+    }
+
     fn open_url(&self, url: &str) {
         if url.is_empty() {
             return;

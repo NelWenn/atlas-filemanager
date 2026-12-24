@@ -147,6 +147,133 @@ impl Scene {
         self.is_finished = false;
     }
 
+    /// Scale this frame's GPU primitives around `center`, leaving cached paint operations
+    /// intact, so a whole subtree (quads, shadows, images, text) grows or shrinks as one.
+    pub(crate) fn scale_since(
+        &mut self,
+        mark: [usize; 10],
+        center: Point<ScaledPixels>,
+        scale: Size<f32>,
+    ) {
+        let uniform = scale.width.min(scale.height);
+        let map_point = |p: Point<ScaledPixels>| {
+            point(
+                center.x + (p.x - center.x) * scale.width,
+                center.y + (p.y - center.y) * scale.height,
+            )
+        };
+        let map = |bounds: Bounds<ScaledPixels>| Bounds {
+            origin: map_point(bounds.origin),
+            size: Size {
+                width: bounds.size.width * scale.width,
+                height: bounds.size.height * scale.height,
+            },
+        };
+        let map_radii = |radii: Corners<ScaledPixels>| radii.map(|radius| *radius * uniform);
+        let map_mask = |mask: ContentMask<ScaledPixels>| ContentMask {
+            bounds: map(mask.bounds),
+            fade_out: mask.fade_out.map(|fade| *fade * uniform),
+        };
+        let transform = TransformationMatrix {
+            rotation_scale: [[scale.width, 0.0], [0.0, scale.height]],
+            translation: [
+                center.x.0 * (1.0 - scale.width),
+                center.y.0 * (1.0 - scale.height),
+            ],
+        };
+        for shadow in &mut self.shadows[mark[0]..] {
+            shadow.bounds = map(shadow.bounds);
+            shadow.element_bounds = map(shadow.element_bounds);
+            shadow.corner_radii = map_radii(shadow.corner_radii);
+            shadow.element_corner_radii = map_radii(shadow.element_corner_radii);
+            shadow.blur_radius = shadow.blur_radius * uniform;
+            shadow.content_mask = map_mask(shadow.content_mask);
+        }
+        // Border widths stay in device pixels so hairlines never blur mid-animation.
+        for quad in &mut self.quads[mark[1]..] {
+            quad.bounds = map(quad.bounds);
+            quad.corner_radii = map_radii(quad.corner_radii);
+            quad.content_mask = map_mask(quad.content_mask);
+        }
+        for path in &mut self.paths[mark[2]..] {
+            path.bounds = map(path.bounds);
+            path.content_mask = map_mask(path.content_mask);
+            for vertex in &mut path.vertices {
+                vertex.xy_position = map_point(vertex.xy_position);
+                vertex.content_mask = map_mask(vertex.content_mask);
+            }
+        }
+        for underline in &mut self.underlines[mark[3]..] {
+            underline.bounds = map(underline.bounds);
+            underline.content_mask = map_mask(underline.content_mask);
+        }
+        for sprite in &mut self.monochrome_sprites[mark[4]..] {
+            sprite.transformation = transform.compose(sprite.transformation);
+            sprite.content_mask = map_mask(sprite.content_mask);
+        }
+        for sprite in &mut self.subpixel_sprites[mark[5]..] {
+            sprite.transformation = transform.compose(sprite.transformation);
+            sprite.content_mask = map_mask(sprite.content_mask);
+        }
+        for sprite in &mut self.polychrome_sprites[mark[6]..] {
+            sprite.bounds = map(sprite.bounds);
+            sprite.corner_radii = map_radii(sprite.corner_radii);
+            sprite.content_mask = map_mask(sprite.content_mask);
+        }
+        for surface in &mut self.surfaces[mark[7]..] {
+            surface.bounds = map(surface.bounds);
+            surface.content_mask = map_mask(surface.content_mask);
+        }
+        for filter in &mut self.backdrop_filters[mark[8]..] {
+            filter.bounds = map(filter.bounds);
+            filter.corner_radii = map_radii(filter.corner_radii);
+            filter.content_mask = map_mask(filter.content_mask);
+        }
+        for boundary in &mut self.filter_boundaries[mark[9]..] {
+            boundary.bounds = map(boundary.bounds);
+            boundary.corner_radii = map_radii(boundary.corner_radii);
+            boundary.content_mask = map_mask(boundary.content_mask);
+        }
+        self.is_finished = false;
+    }
+
+    /// Fade this frame's GPU primitives, leaving cached paint operations intact, so a
+    /// replayed subtree can keep fading frame after frame from its original look.
+    pub(crate) fn fade_since(&mut self, mark: [usize; 10], opacity: f32) {
+        for shadow in &mut self.shadows[mark[0]..] {
+            shadow.color = shadow.color.opacity(opacity);
+        }
+        for quad in &mut self.quads[mark[1]..] {
+            quad.background = quad.background.opacity(opacity);
+            quad.border_color = quad.border_color.opacity(opacity);
+        }
+        for path in &mut self.paths[mark[2]..] {
+            path.color = path.color.opacity(opacity);
+        }
+        for underline in &mut self.underlines[mark[3]..] {
+            underline.color.a *= opacity;
+        }
+        for sprite in &mut self.monochrome_sprites[mark[4]..] {
+            sprite.color.a *= opacity;
+        }
+        for sprite in &mut self.subpixel_sprites[mark[5]..] {
+            sprite.color.a *= opacity;
+        }
+        for sprite in &mut self.polychrome_sprites[mark[6]..] {
+            sprite.opacity *= opacity;
+        }
+        for surface in &mut self.surface_opacities[mark[7]..] {
+            *surface *= opacity;
+        }
+        for filter in &mut self.backdrop_filters[mark[8]..] {
+            filter.opacity *= opacity;
+        }
+        for boundary in &mut self.filter_boundaries[mark[9]..] {
+            boundary.opacity *= opacity;
+        }
+        self.is_finished = false;
+    }
+
     pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
         self.is_finished = false;
         let order = self.primitive_bounds.insert(bounds);
@@ -1591,6 +1718,69 @@ mod tests {
         assert_eq!(next.backdrop_filters[0].content_mask.bounds, wider.bounds);
         assert_eq!(next.surfaces[0].content_mask.bounds, wider.bounds);
         assert_eq!(next.surface_opacities, vec![0.35]);
+    }
+
+    #[test]
+    fn paint_scale_moves_every_primitive_and_leaves_the_cached_scene_untouched() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad()); // Outside the scaled subtree.
+        let mark = scene.paint_clip_mark();
+        scene.insert_primitive(quad());
+        scene.insert_primitive(shadow());
+        scene.insert_primitive(polychrome_sprite(0));
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            padding: 0,
+            bounds: full_bounds(),
+            content_mask: mask(),
+            color: Default::default(),
+            tile: polychrome_sprite(0).tile,
+            transformation: TransformationMatrix::unit(),
+        });
+        let center = point(sp(50.0), sp(50.0));
+        let half = Size {
+            width: 0.5,
+            height: 0.5,
+        };
+        let before = quad().bounds;
+        scene.scale_since(mark, center, half);
+        let scaled = Bounds {
+            origin: point(
+                sp(50.0 + (before.origin.x.0 - 50.0) * 0.5),
+                sp(50.0 + (before.origin.y.0 - 50.0) * 0.5),
+            ),
+            size: Size {
+                width: sp(before.size.width.0 * 0.5),
+                height: sp(before.size.height.0 * 0.5),
+            },
+        };
+        assert_eq!(scene.quads[0].bounds, before);
+        assert_eq!(scene.quads[1].bounds, scaled);
+        assert_eq!(scene.shadows[0].element_bounds.size.width.0, full_bounds().size.width.0 * 0.5);
+        assert_eq!(
+            scene.monochrome_sprites[0].transformation.rotation_scale,
+            [[0.5, 0.0], [0.0, 0.5]]
+        );
+        let mut next = Scene::default();
+        next.replay(0..scene.len(), &scene);
+        assert_eq!(next.quads[1].bounds, before);
+    }
+
+    #[test]
+    fn a_replayed_subtree_fades_from_its_original_look_every_frame() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad());
+        scene.insert_primitive(polychrome_sprite(0));
+        let full = scene.quads[0].background;
+        for opacity in [0.8, 0.4] {
+            let mut next = Scene::default();
+            let mark = next.paint_clip_mark();
+            next.replay(0..scene.len(), &scene);
+            next.fade_since(mark, opacity);
+            assert_eq!(next.quads[0].background, full.opacity(opacity));
+            assert_eq!(next.polychrome_sprites[0].opacity, opacity);
+            scene = next;
+        }
     }
 
     #[test]

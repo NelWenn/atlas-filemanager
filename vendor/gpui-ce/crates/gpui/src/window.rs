@@ -262,6 +262,11 @@ impl WindowInvalidator {
         mem::take(&mut self.inner.borrow_mut().dirty_views)
     }
 
+    /// Whether the view has been notified since the start of this draw, which then settles it.
+    pub fn take_view(&self, entity: EntityId) -> bool {
+        self.inner.borrow_mut().dirty_views.remove(&entity)
+    }
+
     pub fn replace_views(&self, views: FxHashSet<EntityId>) {
         self.inner.borrow_mut().dirty_views = views;
     }
@@ -1224,6 +1229,16 @@ enum InputModality {
     Touch,
 }
 
+/// What an element last looked like, kept to fade it out once it leaves the window.
+struct ExitFade {
+    id: GlobalElementId,
+    duration: Duration,
+    /// Its paint operations in the scene drawn last.
+    range: Range<usize>,
+    painted: bool,
+    started: Option<Instant>,
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1255,8 +1270,8 @@ pub struct Window {
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) paint_offset_stack: Vec<Point<Pixels>>,
-    pub(crate) paint_transform_stack: Vec<TransformationMatrix>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
+    exit_fades: Vec<ExitFade>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
     /// input session can restart the IME connection).
@@ -1793,6 +1808,7 @@ impl Window {
                                     // Bypass cached view reuse so we don't replay stale
                                     // atlas tile references after a GPU device recovery.
                                     window.refresh();
+                                    window.exit_fades.clear();
                                 }
                                 let arena_clear_needed = window.draw(cx);
                                 window.present();
@@ -1894,6 +1910,10 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, _| {
                         window.hovered.set(active);
+                        if !active {
+                            // Nothing lies under a pointer that has left the window.
+                            window.mouse_position = point(px(-1.0), px(-1.0));
+                        }
                         window.refresh();
                     })
                     .log_err();
@@ -1919,6 +1939,21 @@ impl Window {
                     })
                     .log_err()
                     .unwrap_or(None)
+            })
+        });
+        platform_window.on_window_control_bounds({
+            let mut cx = cx.to_async();
+            Box::new(move || {
+                handle
+                    .update(&mut cx, |_, window, _cx| {
+                        let controls = &window.rendered_frame.window_control_hitboxes;
+                        controls
+                            .iter()
+                            .map(|(area, hitbox)| (*area, hitbox.bounds))
+                            .collect()
+                    })
+                    .log_err()
+                    .unwrap_or_default()
             })
         });
         platform_window.on_move_tab_to_new_window({
@@ -2002,9 +2037,9 @@ impl Window {
             style_transition_containing_bounds: None,
             content_mask_stack: Vec::new(),
             paint_offset_stack: Vec::new(),
-            paint_transform_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
+            exit_fades: Vec::new(),
             last_text_input_configuration: None,
             focused_text_input_active: false,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -2638,6 +2673,12 @@ impl Window {
             callback(self, cx);
         }
         count
+    }
+
+    /// Whether something asked for this window to be drawn again.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_dirty(&self) -> bool {
+        self.invalidator.is_dirty()
     }
 
     /// Spawn the future returned by the given closure on the application thread pool.
@@ -3472,6 +3513,7 @@ impl Window {
         self.paint_inspector(inspector_element, cx);
 
         self.paint_deferred_draws(cx);
+        self.paint_exit_fades(cx);
 
         if let Some(mut prompt_element) = prompt_element {
             prompt_element.paint(self, cx);
@@ -3837,6 +3879,16 @@ impl Window {
 
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
+        let scene = range.start.scene_index..range.end.scene_index;
+        let moved_to = self.next_frame.scene.len();
+        for fade in &mut self.exit_fades {
+            if !fade.painted && scene.start <= fade.range.start && fade.range.end <= scene.end {
+                fade.range = fade.range.start - scene.start + moved_to
+                    ..fade.range.end - scene.start + moved_to;
+                fade.painted = true;
+                fade.started = None;
+            }
+        }
         self.next_frame.scene.replay_with_offset(
             range.start.scene_index..range.end.scene_index,
             &self.rendered_frame.scene,
@@ -4024,7 +4076,11 @@ impl Window {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         if let Some(offset) = offset {
-            let offset = self.current_paint_offset() + offset;
+            // Whole device pixels, or the text of a cached view would stay blurred: it is
+            // replayed from wherever it was first painted.
+            let scale = self.scale_factor();
+            let snap = |side: Pixels| px((f32::from(side) * scale).round() / scale);
+            let offset = (self.current_paint_offset() + offset).map(snap);
             self.paint_offset_stack.push(offset);
             let result = f(self);
             self.paint_offset_stack.pop();
@@ -4038,6 +4094,72 @@ impl Window {
         self.paint_offset_stack.last().copied().unwrap_or_default()
     }
 
+    /// Remember what `f` paints, so it can fade out over `duration` once it is gone.
+    pub(crate) fn with_exit_fade<R>(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        duration: Option<Duration>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some((id, duration)) = id.zip(duration) else {
+            return f(self);
+        };
+        let start = self.next_frame.scene.len();
+        let result = f(self);
+        let range = start..self.next_frame.scene.len();
+        if let Some(fade) = self.exit_fades.iter_mut().find(|fade| fade.id == *id) {
+            fade.range = range;
+            fade.painted = true;
+            fade.started = None;
+        } else {
+            self.exit_fades.push(ExitFade {
+                id: id.clone(),
+                duration,
+                range,
+                painted: true,
+                started: None,
+            });
+        }
+        result
+    }
+
+    /// Paint, above everything else, the last look of the elements that just left.
+    fn paint_exit_fades(&mut self, cx: &App) {
+        if self.exit_fades.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut fades = mem::take(&mut self.exit_fades);
+        // Containers first: what left along with its container is already in its last look.
+        fades.sort_by_key(|fade| (fade.range.start, std::cmp::Reverse(fade.range.end)));
+        let mut covered = 0;
+        let mut fading = false;
+        fades.retain_mut(|fade| {
+            if mem::take(&mut fade.painted) {
+                return true;
+            }
+            let elapsed = now.duration_since(*fade.started.get_or_insert(now));
+            if fade.range.end <= covered || elapsed >= fade.duration || cx.reduce_motion() {
+                return false;
+            }
+            covered = fade.range.end;
+            fading = true;
+            let progress = elapsed.as_secs_f32() / fade.duration.as_secs_f32();
+            let scene = &mut self.next_frame.scene;
+            scene.raise_order_floor();
+            let (mark, start) = (scene.paint_clip_mark(), scene.len());
+            scene.replay(fade.range.clone(), &self.rendered_frame.scene);
+            // The first frame already gives way: the click that closed it shows at once.
+            scene.fade_since(mark, 0.85 * (1.0 - progress));
+            fade.range = start..scene.len();
+            true
+        });
+        self.exit_fades = fades;
+        if fading {
+            self.on_next_frame(|window, _| window.invalidator.set_dirty(true));
+        }
+    }
+
     pub(crate) fn with_paint_scale<R>(
         &mut self,
         scale: Option<Size<f32>>,
@@ -4049,24 +4171,11 @@ impl Window {
         }) else {
             return f(self);
         };
-        let center = bounds.center() + self.current_paint_offset();
-        let scale_factor = self.scale_factor();
-        let transform = TransformationMatrix::unit()
-            .translate(center.scale(scale_factor))
-            .scale(scale)
-            .translate(center.scale(-scale_factor));
-        let transform = self.current_paint_transform().compose(transform);
-        self.paint_transform_stack.push(transform);
+        let center = (bounds.center() + self.current_paint_offset()).scale(self.scale_factor());
+        let mark = self.next_frame.scene.paint_clip_mark();
         let result = f(self);
-        self.paint_transform_stack.pop();
+        self.next_frame.scene.scale_since(mark, center, scale);
         result
-    }
-
-    pub(crate) fn current_paint_transform(&self) -> TransformationMatrix {
-        self.paint_transform_stack
-            .last()
-            .copied()
-            .unwrap_or_default()
     }
 
     /// Request that ancestor scroll containers reveal these bounds.
@@ -4971,7 +5080,7 @@ impl Window {
                     content_mask,
                     color: color.opacity(element_opacity).into(),
                     tile,
-                    transformation: self.current_paint_transform(),
+                    transformation: TransformationMatrix::unit(),
                 });
             } else {
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
@@ -4981,7 +5090,7 @@ impl Window {
                     content_mask,
                     color: color.opacity(element_opacity).into(),
                     tile,
-                    transformation: self.current_paint_transform(),
+                    transformation: TransformationMatrix::unit(),
                 });
             }
         }
@@ -5087,7 +5196,6 @@ impl Window {
         cx: &App,
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
-        let transformation = self.current_paint_transform().compose(transformation);
 
         let element_opacity = self.element_opacity();
         let bounds = self.snap_bounds(bounds);
@@ -5295,6 +5403,8 @@ impl Window {
 
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
+        // A last look may still hold this image's texture.
+        self.exit_fades.clear();
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams {
                 image_id: data.id,
@@ -6746,6 +6856,10 @@ impl Window {
 
     /// Returns the current context stack.
     pub fn context_stack(&self) -> Vec<KeyContext> {
+        // Nothing is drawn yet while the first frame is being made.
+        if self.rendered_frame.dispatch_tree.len() == 0 {
+            return Vec::new();
+        }
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
         dispatch_tree
@@ -7946,14 +8060,14 @@ mod tests {
     };
 
     use crate::{
-        AnyWindowHandle, AppContext as _, Background, Bounds, BoxShadow, ColorExt as _, Context,
-        DispatchPhase, DragMoveEvent, Empty, ExternalDragPayload, ExternalPaths, FileDragPaths,
-        FileDropEvent, FocusHandle, ImageSource, InputEvent as _, InteractiveElement as _,
-        IntoElement, LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
-        Pixels, Point, Render, RenderImage, RequestFrameOptions, ShaderBool,
-        StatefulInteractiveElement as _, Styled, TestAppContext, TouchDragEvent, TouchEvent,
-        TouchId, TouchPhase, Window, WindowAppearance, WindowOptions, canvas, div, hsla, img,
-        linear_color_stop, linear_gradient, point, px, size, white,
+        AnyView, AnyWindowHandle, AppContext as _, Background, Bounds, BoxShadow, ColorExt as _,
+        Context, DispatchPhase, DragMoveEvent, Empty, Entity, ExternalDragPayload, ExternalPaths,
+        FileDragPaths, FileDropEvent, FocusHandle, ImageSource, InputEvent as _,
+        InteractiveElement as _, IntoElement, LongPressEvent, MouseButton, MouseDownEvent,
+        MouseMoveEvent, ParentElement, Pixels, Point, Render, RenderImage, RequestFrameOptions,
+        ShaderBool, StatefulInteractiveElement as _, StyleRefinement, Styled, TestAppContext,
+        TouchDragEvent, TouchEvent, TouchId, TouchPhase, Window, WindowAppearance, WindowOptions,
+        canvas, div, hsla, img, linear_color_stop, linear_gradient, point, px, size, white,
     };
     use image::{Frame as ImageFrame, ImageBuffer, Rgba};
     use smallvec::smallvec;
@@ -8454,6 +8568,49 @@ mod tests {
             test_window.frame_scheduled(),
             "a rendered scene awaiting presentation must wake the render loop"
         );
+    }
+
+    /// A parent that finds a cached view out of date while drawing notifies it, then embeds it.
+    /// Nothing may ask for another frame: the view has to be redrawn in this one.
+    #[gpui::test]
+    fn cached_view_notified_by_its_parent_is_redrawn_in_the_same_frame(cx: &mut TestAppContext) {
+        struct Child(Rc<Cell<usize>>);
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div()
+            }
+        }
+        struct Parent {
+            child: Entity<Child>,
+            stale: bool,
+        }
+        impl Render for Parent {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                if self.stale {
+                    self.child.update(cx, |_, cx| cx.notify());
+                }
+                AnyView::from(self.child.clone()).cached(StyleRefinement::default().size_full())
+            }
+        }
+
+        let drawn = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, cx| Parent {
+            child: cx.new(|_| Child(drawn.clone())),
+            stale: false,
+        });
+        cx.run_until_parked();
+        let first = drawn.get();
+        for (stale, redrawn) in [(false, 0), (true, 1), (false, 1)] {
+            window
+                .update(cx, |parent, _, cx| {
+                    parent.stale = stale;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(drawn.get() - first, redrawn, "stale: {stale}");
+        }
     }
 
     #[gpui::test]
