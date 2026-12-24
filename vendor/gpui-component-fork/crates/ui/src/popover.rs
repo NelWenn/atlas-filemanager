@@ -5,6 +5,7 @@ use gpui::{
     FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
     ParentElement, Pixels, Point, Render, RenderOnce, Stateful, StyleRefinement, Styled,
     Subscription, Window, anchored, deferred, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _,
 };
 use std::{cell::Cell, rc::Rc};
 
@@ -171,24 +172,15 @@ impl Popover {
         self
     }
 
+    /// The point of the trigger the popover hangs from. It opens beside its trigger and
+    /// never over it: below for the top anchors, above for the bottom ones.
     pub(crate) fn resolved_corner(anchor: Anchor, trigger_bounds: Bounds<Pixels>) -> Point<Pixels> {
         match anchor {
-            Anchor::TopLeft => trigger_bounds.origin,
-            Anchor::TopCenter => trigger_bounds.top_center(),
-            Anchor::TopRight => trigger_bounds.top_right(),
-            Anchor::BottomLeft => Point {
-                x: trigger_bounds.origin.x,
-                y: trigger_bounds.origin.y - trigger_bounds.size.height,
-            },
-            Anchor::BottomCenter => Point {
-                x: trigger_bounds.top_center().x,
-                y: trigger_bounds.origin.y - trigger_bounds.size.height,
-            },
-            Anchor::BottomRight => Point {
-                x: trigger_bounds.top_right().x,
-                y: trigger_bounds.origin.y - trigger_bounds.size.height,
-            },
-            // Fallback for LeftCenter/RightCenter – adjust as needed.
+            Anchor::TopLeft => trigger_bounds.bottom_left(),
+            Anchor::TopCenter => trigger_bounds.bottom_center(),
+            Anchor::TopRight => trigger_bounds.bottom_right(),
+            Anchor::BottomCenter => trigger_bounds.top_center(),
+            Anchor::BottomRight => trigger_bounds.top_right(),
             _ => trigger_bounds.origin,
         }
     }
@@ -352,7 +344,11 @@ impl Popover {
             .id("content")
             .occlude()
             .tab_group()
-            .when(appearance, |this| this.popover_style(cx).p_3())
+            .when(appearance, |this| {
+                this.popover_style(cx)
+                    .p_3()
+                    .fade_out(crate::animation::DROPDOWN_EXIT)
+            })
             .map(|this| match anchor {
                 Anchor::TopLeft | Anchor::TopCenter | Anchor::TopRight => this.top_1(),
                 Anchor::BottomLeft | Anchor::BottomCenter | Anchor::BottomRight => this.bottom_1(),
@@ -460,12 +456,19 @@ impl RenderOnce for Popover {
                 })
                 .refine_style(&self.style);
 
-        // Atlas fork: popovers share the dropdown reveal (fade + short drop).
-        let popover_content = popover_content.with_animation(
-            "popover-appear",
-            crate::animation::dropdown_animation(),
-            crate::animation::dropdown_appear,
-        );
+        // Atlas fork: popovers settle in like menus. A bare popover holds a menu,
+        // which brings its own reveal.
+        let popover_content = if self.appearance {
+            popover_content
+                .with_animation(
+                    "popover-appear",
+                    crate::animation::dropdown_animation(),
+                    crate::animation::dropdown_appear,
+                )
+                .into_any_element()
+        } else {
+            popover_content.into_any_element()
+        };
         el.child(Self::render_popover(
             self.anchor,
             position,
@@ -498,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn test_resolved_corner_top_positions() {
+    fn a_popover_opens_beside_its_trigger() {
         use gpui::px;
 
         let bounds = Bounds {
@@ -514,26 +517,26 @@ mod tests {
 
         let pos = Popover::resolved_corner(Anchor::TopLeft, bounds);
         assert_eq!(pos.x, px(100.));
-        assert_eq!(pos.y, px(100.));
+        assert_eq!(pos.y, px(150.));
 
         let pos = Popover::resolved_corner(Anchor::TopCenter, bounds);
         assert_eq!(pos.x, px(200.));
-        assert_eq!(pos.y, px(100.));
+        assert_eq!(pos.y, px(150.));
 
         let pos = Popover::resolved_corner(Anchor::TopRight, bounds);
         assert_eq!(pos.x, px(300.));
-        assert_eq!(pos.y, px(100.));
+        assert_eq!(pos.y, px(150.));
 
         let pos = Popover::resolved_corner(Anchor::BottomLeft, bounds);
         assert_eq!(pos.x, px(100.));
-        assert_eq!(pos.y, px(50.));
+        assert_eq!(pos.y, px(100.));
 
         let pos = Popover::resolved_corner(Anchor::BottomCenter, bounds);
         assert_eq!(pos.x, px(200.));
-        assert_eq!(pos.y, px(50.));
+        assert_eq!(pos.y, px(100.));
 
         let pos = Popover::resolved_corner(Anchor::BottomRight, bounds);
         assert_eq!(pos.x, px(300.));
-        assert_eq!(pos.y, px(50.));
+        assert_eq!(pos.y, px(100.));
     }
 }

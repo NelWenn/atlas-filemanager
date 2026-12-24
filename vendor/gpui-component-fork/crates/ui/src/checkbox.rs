@@ -3,6 +3,7 @@ use std::{rc::Rc, time::Duration};
 
 use crate::{
     ActiveTheme, Disableable, FocusableExt, IconName, Selectable, Sizable, Size, StyledExt as _,
+    styled::CONTROL_TEXT,
     icon::IconNamed, text::Text, tooltip::ComponentTooltip, v_flex,
 };
 use gpui::{
@@ -174,7 +175,7 @@ pub(crate) fn checkbox_check_icon(
         })
         .map(|this| {
             if !disabled && checked != *toggle_state.read(cx) {
-                let duration = Duration::from_secs_f64(0.25);
+                let duration = Duration::from_secs_f64(0.12);
                 cx.spawn({
                     let toggle_state = toggle_state.clone();
                     async move |cx| {
@@ -186,7 +187,7 @@ pub(crate) fn checkbox_check_icon(
 
                 this.with_animation(
                     ElementId::NamedInteger("toggle".into(), checked as u64),
-                    Animation::new(Duration::from_secs_f64(0.25)),
+                    Animation::new(Duration::from_secs_f64(0.12)),
                     move |this, delta| {
                         this.opacity(if checked { 1.0 * delta } else { 1.0 - delta })
                     },
@@ -211,14 +212,14 @@ impl RenderOnce for Checkbox {
         let border_color = if checked {
             cx.theme().primary
         } else {
-            cx.theme().input
+            cx.theme().foreground.opacity(0.26)
         };
         let color = if self.disabled {
             border_color.opacity(0.5)
         } else {
             border_color
         };
-        let radius = cx.theme().radius.min(px(4.));
+        let radius = cx.theme().radius.min(px(5.));
 
         div().child(
             self.base
@@ -232,13 +233,15 @@ impl RenderOnce for Checkbox {
                 })
                 .h_flex()
                 .gap_2()
-                .items_start()
+                .map(|this| match self.children.is_empty() {
+                    true => this.items_center(),
+                    false => this.items_start(),
+                })
                 .line_height(relative(1.))
                 .text_color(cx.theme().foreground)
                 .map(|this| match self.size {
                     Size::XSmall => this.text_xs(),
-                    Size::Small => this.text_sm(),
-                    Size::Medium => this.text_base(),
+                    Size::Small | Size::Medium => this.text_size(CONTROL_TEXT),
                     Size::Large => this.text_lg(),
                     _ => this,
                 })
@@ -262,7 +265,6 @@ impl RenderOnce for Checkbox {
                         .border_1()
                         .border_color(color)
                         .rounded(radius)
-                        .when(cx.theme().shadow && !self.disabled, |this| this.shadow_xs())
                         .map(|this| match checked {
                             false => this.bg(cx.theme().input_background()),
                             _ => this.bg(color),

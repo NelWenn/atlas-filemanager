@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use crate::{ActiveTheme, AxisExt, ElementExt, StyledExt, h_flex};
 use gpui::{
-    Along, App, AppContext as _, Axis, Background, Bounds, Context, Corners, DefiniteLength,
+    Along, App, AppContext as _, Axis, Bounds, BoxShadow, ColorExt as _, Context, Corners, DefiniteLength,
     DragMoveEvent, Empty, Entity, EntityId, EventEmitter, Hsla, InteractiveElement, IntoElement,
     IsZero, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render, RenderOnce,
     StatefulInteractiveElement as _, StyleRefinement, Styled, Window, div,
@@ -436,7 +436,6 @@ impl Slider {
         &self,
         start: DefiniteLength,
         is_start: bool,
-        bar_color: Background,
         thumb_color: Hsla,
         radius: Corners<Pixels>,
         window: &mut Window,
@@ -454,20 +453,25 @@ impl Slider {
             .id(id)
             .absolute()
             .when(axis.is_horizontal(), |this| {
-                this.top(px(-5.)).left(start).ml(-px(8.))
+                this.top(px(-7.)).left(start).ml(-px(9.))
             })
             .when(axis.is_vertical(), |this| {
-                this.bottom(start).left(px(-5.)).mb(-px(8.))
+                this.bottom(start).left(px(-7.)).mb(-px(9.))
             })
             .flex()
             .items_center()
             .justify_center()
             .flex_shrink_0()
             .corner_radii(radius)
-            .bg(bar_color.opacity(0.5))
-            .when(cx.theme().shadow, |this| this.shadow_md())
-            .size_4()
-            .p(px(1.))
+            .bg(cx.theme().foreground.opacity(0.12))
+            .when(cx.theme().shadow, |this| {
+                this.shadow(vec![
+                    BoxShadow::new(px(0.), px(1.), gpui::hsla(0., 0., 0., 0.22))
+                        .blur_radius(px(1.5)),
+                ])
+            })
+            .size(px(18.))
+            .p(px(0.5))
             .child(
                 div()
                     .flex_shrink_0()
@@ -652,10 +656,9 @@ impl RenderOnce for Slider {
                         div()
                             .id("slider-bar")
                             .relative()
-                            .when(axis.is_horizontal(), |this| this.w_full().h_1p5())
-                            .when(axis.is_vertical(), |this| this.h_full().w_1p5())
-                            .bg(bar_color.opacity(0.2))
-                            .active(|this| this.bg(bar_color.opacity(0.4)))
+                            .when(axis.is_horizontal(), |this| this.w_full().h_1())
+                            .when(axis.is_vertical(), |this| this.h_full().w_1())
+                            .bg(cx.theme().foreground.opacity(0.12))
                             .corner_radii(radius)
                             .child(
                                 div()
@@ -673,7 +676,6 @@ impl RenderOnce for Slider {
                                 this.child(self.render_thumb(
                                     gpui::DefiniteLength::Relative(relative(percentage.start)),
                                     true,
-                                    bar_color,
                                     thumb_color,
                                     radius,
                                     window,
@@ -683,7 +685,6 @@ impl RenderOnce for Slider {
                             .child(self.render_thumb(
                                 gpui::DefiniteLength::Relative(relative(percentage.end)),
                                 false,
-                                bar_color,
                                 thumb_color,
                                 radius,
                                 window,

@@ -254,23 +254,99 @@ Input:
     zh-TW: 全部取代
   Cut:
     en: Cut
+    de: Ausschneiden
+    en-US: Cut
+    es: Cortar
+    es-419: Cortar
+    es-MX: Cortar
+    fr: Couper
+    it: Taglia
+    ja: 切り取り
+    ko: 잘라내기
+    nl: Knippen
+    pl: Wytnij
+    pt-BR: Recortar
+    ru: Вырезать
+    sv: Klipp ut
+    tr: Kes
+    uk: Вирізати
+    vi: Cắt
     zh-CN: 剪切
     zh-HK: 剪切
+    zh-Hans: 剪切
+    zh-Hant: 剪下
     zh-TW: 剪下
   Copy:
     en: Copy
+    de: Kopieren
+    en-US: Copy
+    es: Copiar
+    es-419: Copiar
+    es-MX: Copiar
+    fr: Copier
+    it: Copia
+    ja: コピー
+    ko: 복사
+    nl: Kopiëren
+    pl: Kopiuj
+    pt-BR: Copiar
+    ru: Копировать
+    sv: Kopiera
+    tr: Kopyala
+    uk: Копіювати
+    vi: Sao chép
     zh-CN: 复制
     zh-HK: 複製
+    zh-Hans: 复制
+    zh-Hant: 複製
     zh-TW: 複製
   Paste:
     en: Paste
+    de: Einfügen
+    en-US: Paste
+    es: Pegar
+    es-419: Pegar
+    es-MX: Pegar
+    fr: Coller
+    it: Incolla
+    ja: 貼り付け
+    ko: 붙여넣기
+    nl: Plakken
+    pl: Wklej
+    pt-BR: Colar
+    ru: Вставить
+    sv: Klistra in
+    tr: Yapıştır
+    uk: Вставити
+    vi: Dán
     zh-CN: 粘贴
     zh-HK: 貼上
+    zh-Hans: 粘贴
+    zh-Hant: 貼上
     zh-TW: 貼上
   Select All:
     en: Select All
+    de: Alle auswählen
+    en-US: Select all
+    es: Seleccionar todo
+    es-419: Seleccionar todo
+    es-MX: Seleccionar todo
+    fr: Tout sélectionner
+    it: Seleziona tutto
+    ja: すべて選択
+    ko: 모두 선택
+    nl: Alles selecteren
+    pl: Zaznacz wszystko
+    pt-BR: Selecionar tudo
+    ru: Выделить все
+    sv: Markera allt
+    tr: Tümünü seç
+    uk: Виділити все
+    vi: Chọn tất cả
     zh-CN: 全选
     zh-HK: 全選
+    zh-Hans: 全选
+    zh-Hant: 全選
     zh-TW: 全選
   Go to Definition:
     en: Go to Definition
@@ -306,3 +382,37 @@ Pagination:
     zh-CN: 下一页
     zh-HK: 下一頁
     zh-TW: 下一頁
+Kbd:
+  shift:
+    en: Shift
+    fr: Maj
+  enter:
+    en: Enter
+    fr: Entrée
+  escape:
+    en: Esc
+    fr: Échap
+  backspace:
+    en: Backspace
+    fr: Retour arrière
+  delete:
+    en: Delete
+    fr: Suppr
+  insert:
+    en: Insert
+    fr: Inser
+  space:
+    en: Space
+    fr: Espace
+  home:
+    en: Home
+    fr: Début
+  end:
+    en: End
+    fr: Fin
+  pageup:
+    en: Page Up
+    fr: Pg préc
+  pagedown:
+    en: Page Down
+    fr: Pg suiv

@@ -2138,8 +2138,10 @@ impl InputState {
     }
 
     /// Returns the true to let InputElement to render cursor, when Input is focused and current BlinkCursor is visible.
+    /// A selection stands for the caret, which would cover the character after it.
     pub(crate) fn show_cursor(&self, window: &Window, cx: &App) -> bool {
-        (self.focus_handle.is_focused(window) || self.is_context_menu_open(cx))
+        self.selected_range.is_empty()
+            && (self.focus_handle.is_focused(window) || self.is_context_menu_open(cx))
             && !self.disabled
             && self.blink_cursor.read(cx).visible()
             && window.is_window_active()

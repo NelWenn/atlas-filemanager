@@ -1,9 +1,18 @@
 use gpui::{
-    Action, AsKeystroke, FocusHandle, Half, IntoElement, KeyContext, Keystroke, ParentElement as _,
+    ColorExt as _,
+    Action, AsKeystroke, FocusHandle, IntoElement, KeyContext, Keystroke, ParentElement as _,
     RenderOnce, StyleRefinement, Styled, Window, div, prelude::FluentBuilder as _, relative,
 };
 
 use crate::ActiveTheme;
+use rust_i18n::t;
+use std::borrow::Cow;
+
+/// What a PC keyboard writes on a key, which depends on the language (Atlas fork).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn pc_name(key: &str) -> Cow<'static, str> {
+    t!(format!("Kbd.{key}"))
+}
 
 /// A tag for displaying keyboard keybindings.
 #[derive(IntoElement, Clone, Debug)]
@@ -93,6 +102,8 @@ impl Kbd {
         #[cfg(not(target_os = "macos"))]
         const SEPARATOR: &str = "+";
 
+        #[cfg(not(target_os = "macos"))]
+        let shift = pc_name("shift");
         let mut parts = vec![];
 
         // The key map order in macOS is: ⌃⌥⇧⌘
@@ -119,7 +130,7 @@ impl Kbd {
             parts.push("⇧");
 
             #[cfg(not(target_os = "macos"))]
-            parts.push("Shift");
+            parts.push(&shift);
         }
 
         if key.modifiers.platform {
@@ -144,7 +155,7 @@ impl Kbd {
             #[cfg(target_os = "macos")]
             "shift" => keys.push('⇧'),
             #[cfg(not(target_os = "macos"))]
-            "shift" => keys.push_str("Shift"),
+            "shift" => keys.push_str(&shift),
             #[cfg(target_os = "macos")]
             "cmd" => keys.push('⌘'),
             #[cfg(not(target_os = "macos"))]
@@ -153,38 +164,23 @@ impl Kbd {
             "space" => keys.push_str("Space"),
             #[cfg(target_os = "macos")]
             "backspace" => keys.push('⌫'),
-            #[cfg(not(target_os = "macos"))]
-            "backspace" => keys.push_str("Backspace"),
             #[cfg(target_os = "macos")]
             "delete" => keys.push('⌫'),
-            #[cfg(not(target_os = "macos"))]
-            "delete" => keys.push_str("Delete"),
             #[cfg(target_os = "macos")]
             "escape" => keys.push('⎋'),
-            #[cfg(not(target_os = "macos"))]
-            "escape" => keys.push_str("Esc"),
             #[cfg(target_os = "macos")]
             "enter" => keys.push('⏎'),
-            #[cfg(not(target_os = "macos"))]
-            "enter" => keys.push_str("Enter"),
+            #[cfg(target_os = "macos")]
             "pagedown" => keys.push_str("Page Down"),
+            #[cfg(target_os = "macos")]
             "pageup" => keys.push_str("Page Up"),
-            #[cfg(target_os = "macos")]
+            #[cfg(not(target_os = "macos"))]
+            "enter" | "escape" | "backspace" | "delete" | "insert" | "space" | "home" | "end"
+            | "pageup" | "pagedown" => keys.push_str(&pc_name(key_str)),
             "left" => keys.push('←'),
-            #[cfg(not(target_os = "macos"))]
-            "left" => keys.push_str("Left"),
-            #[cfg(target_os = "macos")]
             "right" => keys.push('→'),
-            #[cfg(not(target_os = "macos"))]
-            "right" => keys.push_str("Right"),
-            #[cfg(target_os = "macos")]
             "up" => keys.push('↑'),
-            #[cfg(not(target_os = "macos"))]
-            "up" => keys.push_str("Up"),
-            #[cfg(target_os = "macos")]
             "down" => keys.push('↓'),
-            #[cfg(not(target_os = "macos"))]
-            "down" => keys.push_str("Down"),
             _ => {
                 if key_str.len() == 1 {
                     keys.push_str(&key_str.to_uppercase());
@@ -222,17 +218,17 @@ impl RenderOnce for Kbd {
 
         div()
             .text_color(cx.theme().muted_foreground)
-            .bg(cx.theme().muted)
+            .bg(cx.theme().foreground.opacity(0.06))
             .when(self.outline, |this| {
                 this.border_1()
                     .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
+                    .bg(gpui::transparent_black())
             })
             .py_0p5()
             .px_1()
             .min_w_5()
             .text_center()
-            .rounded(cx.theme().radius.half())
+            .rounded(gpui::px(5.))
             .line_height(relative(1.))
             .text_xs()
             .whitespace_normal()
@@ -245,6 +241,12 @@ impl RenderOnce for Kbd {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keys_go_by_what_the_keyboard_says() {
+        assert_eq!(super::pc_name("escape"), "Esc");
+        assert_eq!(rust_i18n::t!("Kbd.escape", locale = "fr"), "Échap");
+    }
+
     #[test]
     fn test_format() {
         use super::Kbd;

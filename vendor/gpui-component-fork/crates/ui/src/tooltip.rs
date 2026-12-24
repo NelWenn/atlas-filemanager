@@ -1,7 +1,8 @@
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
-    Action, AnyElement, AnyView, App, AppContext, Bounds, Context, Display, Element, ElementId,
+    Action, AnyElement, AnyView, App, AppContext, Bounds, BoxShadow, Context, Display, Element,
+    ElementId,
     GlobalElementId, Half, InspectorElementId, IntoElement, LayoutId, MouseButton, ParentElement,
     Pixels, Point, Position, Render, SharedString, Size, StatefulInteractiveElement, Style,
     StyleRefinement, Styled, Task, Window, deferred, div, point, prelude::FluentBuilder, px,
@@ -116,17 +117,23 @@ impl Render for Tooltip {
             h_flex()
                 .font_family(cx.theme().font_family.clone())
                 .m_3()
+                // What is behind only shows as a blur (Atlas fork).
                 .bg(cx.theme().popover)
+                .backdrop_blur(px(24.))
                 .text_color(cx.theme().popover_foreground)
-                .bg(cx.theme().popover)
                 .border_1()
                 .border_color(cx.theme().border)
-                .shadow_md()
-                .rounded(px(6.))
+                .shadow(vec![
+                    BoxShadow::new(px(0.), px(3.), gpui::hsla(0., 0., 0., 0.14))
+                        .blur_radius(px(5.)),
+                ])
+                .rounded(px(7.))
+                .rounded_smoothing_ios()
                 .justify_between()
-                .py_0p5()
+                .max_w(gpui::rems(18.75))
+                .py(px(4.))
                 .px_2()
-                .text_sm()
+                .text_xs()
                 .gap_3()
                 .refine_style(&self.style)
                 .map(|this| {
@@ -441,8 +448,9 @@ impl TooltipOverlay {
             self.pending_bounds = Some(content.trigger_bounds);
             self._show_task = Some(cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(gpui::tooltip_show_delay()).await;
-                let _ = this.update_in(cx, |this, _, cx| {
-                    if this.epoch != epoch {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    // The name of a button would lie over the menu it has just opened.
+                    if this.epoch != epoch || crate::menu::in_popup_menu(window) {
                         return;
                     }
 

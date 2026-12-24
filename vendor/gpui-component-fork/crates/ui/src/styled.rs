@@ -52,6 +52,22 @@ macro_rules! font_weight {
     };
 }
 
+/// Text of buttons, fields and menus: 13 px at the default zoom (Atlas fork).
+pub const CONTROL_TEXT: gpui::Rems = gpui::Rems(0.8125);
+
+/// One close contact shadow and one wide ambient shadow (Atlas fork). Radii are
+/// Gaussian sigmas: half of what a design tool calls the blur.
+pub fn floating_shadow(dark: bool) -> Vec<BoxShadow> {
+    let strength = if dark { 2. } else { 1. };
+    vec![
+        BoxShadow::new(px(0.), px(2.), gpui::hsla(0., 0., 0., 0.08 * strength))
+            .blur_radius(px(3.)),
+        BoxShadow::new(px(0.), px(14.), gpui::hsla(0., 0., 0., 0.2 * strength))
+            .blur_radius(px(20.))
+            .spread_radius(px(-6.)),
+    ]
+}
+
 /// Extends [`gpui::Styled`] with specific styling methods.
 #[cfg_attr(
     any(feature = "inspector", debug_assertions),
@@ -177,15 +193,13 @@ pub trait StyledExt: Styled + Sized {
             .text_color(theme.popover_foreground)
             .border_1()
             .border_color(theme.border)
-            .shadow_lg()
-            .rounded(theme.radius);
+            .shadow(floating_shadow(theme.is_dark()))
+            .rounded(px(12.))
+            .rounded_smoothing_ios();
         // Translucent themes need local frosting: the OS backdrop only blurs
         // what is behind the window, not the rows underneath a floating menu.
         if theme.popover.alpha < 1.0 {
-            surface
-                .backdrop_blur(px(16.))
-                .rounded(px(10.))
-                .rounded_smoothing_ios()
+            surface.backdrop_blur(px(32.))
         } else {
             surface
         }
@@ -448,8 +462,7 @@ impl<T: Styled> StyleSized<T> for T {
     fn input_text_size(self, size: Size) -> Self {
         match size {
             Size::XSmall => self.text_xs(),
-            Size::Small => self.text_sm(),
-            Size::Medium => self.text_sm(),
+            Size::Small | Size::Medium => self.text_size(CONTROL_TEXT),
             Size::Large => self.text_base(),
             Size::Size(size) => self.text_size(size * 0.875),
         }
@@ -484,7 +497,7 @@ impl<T: Styled> StyleSized<T> for T {
     fn input_h(self, size: Size) -> Self {
         match size {
             Size::Large => self.h_11(),
-            Size::Medium => self.h_8(),
+            Size::Medium => self.h(gpui::rems(1.875)),
             Size::Small => self.h_6(),
             Size::XSmall => self.h_5(),
             _ => self.h_6(),
@@ -542,8 +555,7 @@ impl<T: Styled> StyleSized<T> for T {
     fn button_text_size(self, size: Size) -> Self {
         match size {
             Size::XSmall => self.text_xs(),
-            Size::Small => self.text_sm(),
-            _ => self.text_base(),
+            _ => self.text_size(CONTROL_TEXT),
         }
     }
 }

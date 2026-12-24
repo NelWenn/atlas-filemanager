@@ -3,18 +3,24 @@ use crate::actions::{SelectLeft, SelectRight};
 use crate::menu::menu_item::MenuItemElement;
 use crate::scroll::ScrollableElement;
 use crate::{ActiveTheme, ElementExt, Icon, IconName, Sizable as _, h_flex, v_flex};
-use crate::{Side, Size, StyledExt, kbd::Kbd};
+use crate::{Side, Size, StyledExt, kbd::Kbd, styled::CONTROL_TEXT};
 use gpui::{
     Action, Anchor, AnyElement, App, AppContext, Bounds, Context, DismissEvent, Edges, Entity,
     EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
     ParentElement, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     WeakEntity, Window, anchored, div, prelude::FluentBuilder, px, rems,
 };
-use gpui::{AnimationExt as _, ClickEvent, Half, MouseDownEvent, OwnedMenuItem, Point, Subscription};
+use gpui::{AnimationExt as _, ClickEvent, MouseDownEvent, OwnedMenuItem, Point, Subscription};
 
 use std::rc::Rc;
 
 const CONTEXT: &str = "PopupMenu";
+
+/// A menu has the keyboard: until it closes, the arrows, Enter and Escape are its own.
+pub fn in_popup_menu(window: &Window) -> bool {
+    let mut contexts = window.context_stack().into_iter();
+    contexts.any(|context| context.contains(CONTEXT))
+}
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
@@ -781,6 +787,9 @@ impl PopupMenu {
                         }
                         self.dismiss(&Cancel, window, cx)
                     }
+                    Some(PopupMenuItem::Submenu { .. }) => {
+                        self._select_submenu(window, cx);
+                    }
                     _ => {}
                 }
             }
@@ -830,62 +839,31 @@ impl PopupMenu {
 
     fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        let Some(ix) = self.selected_index else {
-            self.set_selected_index(0, cx);
-            return;
-        };
-
-        if let Some((next_ix, _)) = self
-            .menu_items
-            .iter()
-            .enumerate()
-            .find(|(i, item)| *i > ix && item.is_clickable())
-        {
-            self.set_selected_index(next_ix, cx);
-            return;
-        }
-
-        self.set_selected_index(0, cx);
+        self.select_next(cx);
     }
 
+    fn select_next(&mut self, cx: &mut Context<Self>) {
+        let after = self.selected_index.map_or(0, |ix| ix + 1);
+        let items: Vec<_> = self.clickable_menu_items().map(|(ix, _)| ix).collect();
+        let next = items.iter().find(|ix| **ix >= after).or(items.first());
+        if let Some(ix) = next {
+            self.set_selected_index(*ix, cx);
+        }
+    }
+
+    // Right goes into the submenu and left out of it, on whichever side it opened.
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
-        let handled = if matches!(self.submenu_anchor.0, Anchor::TopLeft | Anchor::BottomLeft) {
-            self._unselect_submenu(window, cx)
-        } else {
-            self._select_submenu(window, cx)
-        };
-
-        if self.parent_side(cx).is_left() {
+        if self.parent_menu.is_some() {
             self._focus_parent_menu(window, cx);
-        }
-
-        if handled {
-            return;
-        }
-
-        // For parent AppMenuBar to handle.
-        if self.parent_menu.is_none() {
+        } else {
+            // For parent AppMenuBar to handle.
             cx.propagate();
         }
     }
 
     fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
-        let handled = if matches!(self.submenu_anchor.0, Anchor::TopLeft | Anchor::BottomLeft) {
-            self._select_submenu(window, cx)
-        } else {
-            self._unselect_submenu(window, cx)
-        };
-
-        if self.parent_side(cx).is_right() {
-            self._focus_parent_menu(window, cx);
-        }
-
-        if handled {
-            return;
-        }
-
-        // For parent AppMenuBar to handle.
-        if self.parent_menu.is_none() {
+        if !self._select_submenu(window, cx) && self.parent_menu.is_none() {
+            // For parent AppMenuBar to handle.
             cx.propagate();
         }
     }
@@ -894,22 +872,11 @@ impl PopupMenu {
         if let Some(active_submenu) = self.active_submenu() {
             // Focus the submenu, so that can be handle the action.
             active_submenu.update(cx, |view, cx| {
-                view.set_selected_index(0, cx);
+                view.selected_index = None;
+                view.select_next(cx);
                 view.focus_handle.focus(window, cx);
             });
             cx.notify();
-            return true;
-        }
-
-        return false;
-    }
-
-    fn _unselect_submenu(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
-        if let Some(active_submenu) = self.active_submenu() {
-            active_submenu.update(cx, |view, cx| {
-                view.selected_index = None;
-                cx.notify();
-            });
             return true;
         }
 
@@ -931,28 +898,7 @@ impl PopupMenu {
         });
     }
 
-    fn parent_side(&self, cx: &App) -> Side {
-        let Some(parent) = self.parent_menu.as_ref() else {
-            return Side::Left;
-        };
-
-        let Some(parent) = parent.upgrade() else {
-            return Side::Left;
-        };
-
-        match parent.read(cx).submenu_anchor.0 {
-            Anchor::TopLeft | Anchor::BottomLeft => Side::Left,
-            Anchor::TopRight | Anchor::BottomRight => Side::Right,
-            // Center anchors are not used for submenu positioning, but we must cover them.
-            _ => Side::Left,
-        }
-    }
-
     fn dismiss(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_submenu().is_some() {
-            return;
-        }
-
         cx.emit(DismissEvent);
 
         // Focus back to the previous focused handle.
@@ -977,6 +923,11 @@ impl PopupMenu {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The click may be in the submenu, which will tell.
+        if self.active_submenu().is_some() {
+            return;
+        }
+
         // Do not dismiss, if click inside the parent menu
         if let Some(parent) = self.parent_menu.as_ref() {
             if let Some(parent) = parent.upgrade() {
@@ -1042,7 +993,7 @@ impl PopupMenu {
             Icon::empty()
         };
 
-        Some(icon.xsmall())
+        Some(icon.with_size(px(15.)))
     }
 
     #[inline]
@@ -1057,7 +1008,7 @@ impl PopupMenu {
         let (anchor, left) = if max_width + bounds.origin.x > window.bounds().size.width {
             (Anchor::TopRight, -px(10.))
         } else {
-            // The item is inset by 4px from these bounds. Leave a small gap
+            // The item is inset by 5px from these bounds. Leave a small gap
             // between surfaces instead of overlapping their frosted edges.
             (Anchor::TopLeft, bounds.size.width + px(4.))
         };
@@ -1081,26 +1032,26 @@ impl PopupMenu {
         let has_left_icon = options.has_left_icon;
         let is_left_check = options.check_side.is_left() && item.is_checked();
         let right_check_icon = if options.check_side.is_right() && item.is_checked() {
-            Some(Icon::new(IconName::Check).xsmall())
+            Some(Icon::new(IconName::Check).with_size(px(15.)))
         } else {
             None
         };
 
         let selected = self.selected_index == Some(ix);
-        const EDGE_PADDING: Pixels = px(4.);
-        const INNER_PADDING: Pixels = px(8.);
+        const EDGE_PADDING: Pixels = px(5.);
+        const INNER_PADDING: Pixels = px(9.);
 
         let is_submenu = matches!(item, PopupMenuItem::Submenu { .. });
         let group_name = format!("{}:item-{}", cx.entity().entity_id(), ix);
 
         let (item_height, radius) = match self.size {
-            Size::Small => (px(20.), options.radius.half()),
-            _ => (px(26.), options.radius),
+            Size::Small => (rems(1.375), options.radius),
+            _ => (rems(1.75), options.radius),
         };
 
         let this = MenuItemElement::new(ix, &group_name)
             .relative()
-            .text_sm()
+            .text_size(CONTROL_TEXT)
             .py_0()
             .px(INNER_PADDING)
             .rounded(radius)
@@ -1121,16 +1072,22 @@ impl PopupMenu {
             PopupMenuItem::Separator => this
                 .h_auto()
                 .p_0()
-                .my_0p5()
-                .mx_neg_1()
-                .border_b(px(2.))
+                .my(px(5.))
+                .mx(INNER_PADDING)
+                .rounded_none()
+                .border_b_1()
                 .border_color(cx.theme().border)
                 .disabled(true),
-            PopupMenuItem::Label(label) => this.disabled(true).cursor_default().child(
+            PopupMenuItem::Label(label) => this
+                .disabled(true)
+                .cursor_default()
+                .h(rems(1.5))
+                .text_xs()
+                .child(
                 h_flex()
                     .cursor_default()
                     .items_center()
-                    .gap_x_1()
+                    .gap_x_2()
                     .children(Self::render_icon(has_left_icon, false, None, window, cx))
                     .child(div().flex_1().child(label.clone())),
             ),
@@ -1151,7 +1108,7 @@ impl PopupMenu {
                         .flex_1()
                         .min_h(item_height)
                         .items_center()
-                        .gap_x_1()
+                        .gap_x_2()
                         .children(Self::render_icon(
                             has_left_icon,
                             is_left_check,
@@ -1181,7 +1138,7 @@ impl PopupMenu {
                 })
                 .disabled(*disabled)
                 .h(item_height)
-                .gap_x_1()
+                .gap_x_2()
                 .children(Self::render_icon(
                     has_left_icon,
                     is_left_check,
@@ -1228,7 +1185,7 @@ impl PopupMenu {
                         .min_h(item_height)
                         .size_full()
                         .items_center()
-                        .gap_x_1()
+                        .gap_x_2()
                         .children(Self::render_icon(
                             has_left_icon,
                             false,
@@ -1246,7 +1203,9 @@ impl PopupMenu {
                                 .child(
                                     Icon::new(IconName::ChevronRight)
                                         .xsmall()
-                                        .text_color(cx.theme().muted_foreground),
+                                        .when(!selected, |icon| {
+                                            icon.text_color(cx.theme().muted_foreground)
+                                        }),
                                 ),
                         ),
                 )
@@ -1309,7 +1268,7 @@ impl Render for PopupMenu {
         let options = RenderOptions {
             has_left_icon,
             check_side: self.check_side,
-            radius: cx.theme().radius.min(px(8.)),
+            radius: cx.theme().radius.min(px(7.)),
         };
 
         v_flex()
@@ -1324,15 +1283,15 @@ impl Render for PopupMenu {
             .on_action(cx.listener(Self::dismiss))
             .on_mouse_down_out(cx.listener(Self::on_mouse_down_out))
             .popover_style(cx)
+            .fade_out(crate::animation::DROPDOWN_EXIT)
             .text_color(cx.theme().popover_foreground)
             .relative()
             .occlude()
             .child(
                 v_flex()
                     .id("items")
-                    .p_1()
-                    .gap_y_0p5()
-                    .min_w(rems(8.))
+                    .p(px(5.))
+                    .min_w(rems(11.))
                     .when_some(self.min_width, |this, min_width| this.min_w(min_width))
                     .max_w(max_width)
                     .when(self.scrollable, |this| {

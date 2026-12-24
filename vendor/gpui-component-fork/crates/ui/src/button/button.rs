@@ -12,7 +12,7 @@ use gpui::{
     AnyElement, App, ClickEvent, Corners, Div, Edges, ElementId, Hsla, InteractiveElement,
     Interactivity, IntoElement, MouseButton, ParentElement, Pixels, RenderOnce, SharedString,
     Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled, Window, div,
-    prelude::FluentBuilder as _, px, relative, transparent_white,
+    prelude::FluentBuilder as _, px, relative, rems, transparent_white,
 };
 
 #[derive(Default, Clone, Copy)]
@@ -172,11 +172,6 @@ impl ButtonVariant {
     #[inline]
     fn no_padding(&self) -> bool {
         self.is_link() || self.is_text()
-    }
-
-    #[inline]
-    fn is_default(&self) -> bool {
-        matches!(self, Self::Default)
     }
 }
 
@@ -461,7 +456,15 @@ impl RenderOnce for Button {
             ButtonRounded::None => Pixels::ZERO,
         };
 
+        let name = self
+            .label
+            .clone()
+            .or_else(|| self.tooltip.as_ref().map(|(tooltip, _)| tooltip.clone()));
+
         self.base
+            .role(gpui::Role::Button)
+            .aria_disabled(is_disabled)
+            .when_some(name, |this, name| this.aria_label(name))
             .when(!self.disabled, |this| {
                 this.track_focus(
                     &focus_handle
@@ -474,7 +477,7 @@ impl RenderOnce for Button {
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .cursor_default()
+            .transitions(|t| t.bg(gpui::millis(120)))
             .when(self.variant.is_link(), |this| this.cursor_pointer())
             .when(cx.theme().shadow && normal_style.shadow, |this| {
                 this.shadow_xs()
@@ -485,21 +488,23 @@ impl RenderOnce for Button {
                     match self.size {
                         Size::Size(px) => this.size(px),
                         Size::XSmall => this.size_5(),
-                        Size::Small => this.size_6(),
-                        Size::Large | Size::Medium => this.size_8(),
+                        Size::Small => this.size(rems(1.625)),
+                        Size::Large | Size::Medium => this.size(rems(1.875)),
                     }
                 } else {
                     // Normal Button
                     match self.size {
                         Size::Size(size) => this.px(size * 0.2),
-                        Size::XSmall => this.h_5().px_1().when(self.compact, |this| this.min_w_5()),
+                        Size::XSmall => {
+                            this.h_5().px_1p5().when(self.compact, |this| this.min_w_5())
+                        }
                         Size::Small => this
-                            .h_6()
-                            .px_3()
+                            .h(rems(1.625))
+                            .px_2p5()
                             .when(self.compact, |this| this.min_w_6().px_1p5()),
                         _ => this
-                            .h_8()
-                            .px_4()
+                            .h(rems(1.875))
+                            .px_3p5()
                             .when(self.compact, |this| this.min_w_8().px_2()),
                     }
                 }
@@ -516,7 +521,8 @@ impl RenderOnce for Button {
             .when(self.border_corners.bottom_right, |this| {
                 this.rounded_br(rounding)
             })
-            .when(self.variant.is_default() || self.outline, |this| {
+            .rounded_smoothing_ios()
+            .when(self.outline, |this| {
                 this.when(self.border_edges.left, |this| this.border_l_1())
                     .when(self.border_edges.right, |this| this.border_r_1())
                     .when(self.border_edges.top, |this| this.border_t_1())
@@ -643,6 +649,14 @@ impl RenderOnce for Button {
     }
 }
 
+/// Translucent neutral, so a button sits right on any surface (Atlas fork).
+fn neutral_fill(cx: &App, light: f32, dark: f32) -> Hsla {
+    let theme = cx.theme();
+    theme
+        .foreground
+        .opacity(if theme.is_dark() { dark } else { light })
+}
+
 struct ButtonVariantStyle {
     bg: Hsla,
     border: Hsla,
@@ -658,10 +672,9 @@ impl ButtonVariant {
         }
 
         match self {
-            Self::Default => cx.theme().input_background(),
+            Self::Default | Self::Secondary => neutral_fill(cx, 0.06, 0.1),
             Self::Primary => cx.theme().button_primary,
-            Self::Secondary => cx.theme().secondary,
-            Self::Danger => cx.theme().danger.mix_oklab(cx.theme().transparent, 0.2),
+            Self::Danger => cx.theme().danger.opacity(0.12),
             Self::Warning => cx.theme().warning.mix_oklab(cx.theme().transparent, 0.2),
             Self::Success => cx.theme().success.mix_oklab(cx.theme().transparent, 0.2),
             Self::Info => cx.theme().info.mix_oklab(cx.theme().transparent, 0.2),
@@ -744,7 +757,6 @@ impl ButtonVariant {
 
     fn shadow(&self, outline: bool, _: &App) -> bool {
         match self {
-            Self::Default => true,
             Self::Primary | Self::Secondary | Self::Danger => outline,
             Self::Custom(c) => c.shadow,
             _ => false,
@@ -769,7 +781,7 @@ impl ButtonVariant {
 
     fn hovered(&self, outline: bool, cx: &mut App) -> ButtonVariantStyle {
         let bg = match self {
-            Self::Default => cx.theme().input.mix_oklab(cx.theme().transparent, 0.5),
+            Self::Default | Self::Secondary => neutral_fill(cx, 0.09, 0.15),
             Self::Primary => {
                 if outline {
                     cx.theme()
@@ -779,14 +791,7 @@ impl ButtonVariant {
                     cx.theme().button_primary_hover
                 }
             }
-            Self::Secondary => cx.theme().secondary_hover,
-            Self::Danger => {
-                if outline {
-                    cx.theme().danger.mix_oklab(cx.theme().transparent, 0.2)
-                } else {
-                    cx.theme().danger.mix_oklab(cx.theme().transparent, 0.3)
-                }
-            }
+            Self::Danger => cx.theme().danger.opacity(0.18),
             Self::Warning => {
                 if outline {
                     cx.theme().warning.mix_oklab(cx.theme().transparent, 0.2)
@@ -815,13 +820,7 @@ impl ButtonVariant {
                     colors.color.mix_oklab(cx.theme().transparent, 0.3)
                 }
             }
-            Self::Ghost => {
-                if cx.theme().mode.is_dark() {
-                    cx.theme().secondary.lighten(0.1).opacity(0.8)
-                } else {
-                    cx.theme().secondary.darken(0.1).opacity(0.8)
-                }
-            }
+            Self::Ghost => neutral_fill(cx, 0.055, 0.08),
             Self::Link => cx.theme().transparent,
             Self::Text => cx.theme().transparent,
         };
@@ -846,7 +845,7 @@ impl ButtonVariant {
 
     fn active(&self, outline: bool, cx: &mut App) -> ButtonVariantStyle {
         let bg = match self {
-            Self::Default => cx.theme().input.mix_oklab(cx.theme().transparent, 0.7),
+            Self::Default | Self::Secondary => neutral_fill(cx, 0.14, 0.21),
             Self::Primary => {
                 if outline {
                     cx.theme()
@@ -856,15 +855,8 @@ impl ButtonVariant {
                     cx.theme().button_primary_active
                 }
             }
-            Self::Secondary => cx.theme().secondary_active,
-            Self::Ghost => {
-                if cx.theme().mode.is_dark() {
-                    cx.theme().secondary.lighten(0.2).opacity(0.8)
-                } else {
-                    cx.theme().secondary.darken(0.2).opacity(0.8)
-                }
-            }
-            Self::Danger => cx.theme().danger.mix_oklab(cx.theme().transparent, 0.4),
+            Self::Ghost => neutral_fill(cx, 0.11, 0.14),
+            Self::Danger => cx.theme().danger.opacity(0.26),
             Self::Warning => cx.theme().warning.mix_oklab(cx.theme().transparent, 0.4),
             Self::Success => cx.theme().success.mix_oklab(cx.theme().transparent, 0.4),
             Self::Info => cx.theme().info.mix_oklab(cx.theme().transparent, 0.4),
@@ -892,9 +884,8 @@ impl ButtonVariant {
 
     fn selected(&self, outline: bool, cx: &mut App) -> ButtonVariantStyle {
         let bg = match self {
-            Self::Default => cx.theme().input.mix_oklab(cx.theme().transparent, 0.7),
+            Self::Default | Self::Secondary | Self::Ghost => neutral_fill(cx, 0.11, 0.14),
             Self::Primary => cx.theme().button_primary_active,
-            Self::Secondary | Self::Ghost => cx.theme().secondary_active,
             Self::Danger => cx.theme().danger_active,
             Self::Warning => cx.theme().warning_active,
             Self::Success => cx.theme().success_active,
@@ -924,13 +915,13 @@ impl ButtonVariant {
 
     fn disabled(&self, outline: bool, cx: &mut App) -> ButtonVariantStyle {
         let bg = match self {
-            Self::Default | Self::Link | Self::Ghost | Self::Text => cx.theme().transparent,
+            Self::Link | Self::Ghost | Self::Text => cx.theme().transparent,
+            Self::Default | Self::Secondary => neutral_fill(cx, 0.035, 0.05),
             Self::Primary => cx.theme().button_primary.opacity(0.15),
             Self::Danger => cx.theme().danger.opacity(0.15),
             Self::Warning => cx.theme().warning.opacity(0.15),
             Self::Success => cx.theme().success.opacity(0.15),
             Self::Info => cx.theme().info.opacity(0.15),
-            Self::Secondary => cx.theme().secondary.opacity(1.5),
             Self::Custom(style) => style.color.opacity(0.15),
         };
         let fg = cx.theme().muted_foreground.opacity(0.5);
@@ -938,11 +929,6 @@ impl ButtonVariant {
             (
                 cx.theme().input_background().opacity(0.5),
                 cx.theme().border.opacity(0.5),
-            )
-        } else if let Self::Default = self {
-            (
-                cx.theme().input_background().opacity(0.5),
-                cx.theme().input.opacity(0.5),
             )
         } else {
             (bg, bg)

@@ -3,7 +3,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Context, DefiniteLength, Edges, EdgesRefinement, Entity, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Rems, RenderOnce,
+    ColorExt as _, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Rems, RenderOnce,
     StyleRefinement, Styled, TextAlign, Window, div, px, relative,
 };
 
@@ -13,7 +13,7 @@ use crate::menu::PopupMenu;
 use crate::spinner::Spinner;
 use crate::{ActiveTheme, Colorize, v_flex};
 use crate::{IconName, Size};
-use crate::{Selectable, StyledExt, h_flex};
+use crate::{Selectable, h_flex};
 use crate::{Sizable, StyleSized};
 
 use super::{InputState, element::EditorScrollbar};
@@ -390,12 +390,15 @@ impl RenderOnce for Input {
                 this.bg(bg)
                     .when(self.disabled, |this| this.opacity(0.5))
                     .rounded(cx.theme().radius)
+                    .rounded_smoothing_ios()
+                    .ring(px(0.))
+                    .ring_color(cx.theme().accent.opacity(0.32))
+                    .transitions(|t| t.ring(gpui::millis(120)))
                     .when(self.bordered, |this| {
                         this.border_color(cx.theme().input)
                             .border_1()
-                            .when(cx.theme().shadow, |this| this.shadow_xs())
                             .when(focused && self.focus_bordered, |this| {
-                                this.focused_border(cx)
+                                this.border_color(cx.theme().accent).ring(px(3.))
                             })
                     })
             })

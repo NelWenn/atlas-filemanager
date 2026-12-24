@@ -28,14 +28,18 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32) -> impl Fn(f32) -> f32 {
 
 // ── Dropdown reveal (Atlas fork) ────────────────────────────────────────────
 
+/// Menus and popovers let go in a blink, but never by vanishing.
+pub const DROPDOWN_EXIT: Duration = Duration::from_millis(130);
+
 /// Timeline shared by popovers and popup/context menus.
 pub fn dropdown_animation() -> Animation {
-    Animation::new(Duration::from_millis(170)).with_easing(ease_out_cubic)
+    Animation::new(Duration::from_millis(130)).with_easing(ease_out_cubic)
 }
 
-/// Fade in while dropping 6px into place.
+/// Settle into place. The very first frame is already visible, so a menu never
+/// feels like it waits for its own animation.
 pub fn dropdown_appear<E: Styled>(this: E, t: f32) -> E {
-    this.opacity(t).paint_offset(point(px(0.), px(-6. * (1. - t))))
+    this.opacity(0.4 + 0.6 * t).scale(0.97 + 0.03 * t)
 }
 
 // ── Easing presets ──────────────────────────────────────────────────────────
