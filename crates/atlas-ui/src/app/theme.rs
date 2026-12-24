@@ -6,9 +6,10 @@
 
 use crate::app::App;
 use atlas_model::profiles::DEFAULT_THEME;
-use gpui::{App as GpuiApp, SharedString, Window, WindowBackgroundAppearance};
+use atlas_model::settings::Appearance;
+use gpui::{App as GpuiApp, SharedString, Window, WindowAppearance, WindowBackgroundAppearance};
 use gpui_component::scroll::ScrollbarShow;
-use gpui_component::{Theme, ThemeColor, ThemeMode, ThemeRegistry};
+use gpui_component::{ActiveTheme as _, Theme, ThemeColor, ThemeMode, ThemeRegistry};
 
 /// Retired presets stay out of every picker, including copies in custom theme files.
 pub(crate) fn theme_is_available(name: &str) -> bool {
@@ -30,9 +31,41 @@ const RETIRED_THEME_REPLACEMENT: &str = "Atlas Light Glass";
 fn migrated_theme_name(name: &str) -> &str {
     match name {
         "Default Dark" => "Atlas Graphite Glass",
+        "macOS Light" => "Atlas Day",
+        "macOS Dark" => "Atlas Night",
         name if !theme_is_available(name) => RETIRED_THEME_REPLACEMENT,
         name => name,
     }
+}
+
+/// Bundled themes that exist as a (light, dark) pair and so can follow the system.
+const THEME_PAIRS: &[(&str, &str)] = &[
+    ("Atlas Day", "Atlas Night"),
+    ("Atlas Light", "Atlas Graphite"),
+    ("Atlas Light Glass", "Atlas Graphite Glass"),
+    ("Atlas Rosé", "Atlas Rosé Pine"),
+    ("Atlas Rosé Glass", "Atlas Rosé Pine Glass"),
+];
+
+/// The pair Atlas comes with.
+pub(crate) fn is_default_pair(name: &str) -> bool {
+    let (light, dark) = THEME_PAIRS[0];
+    name == light || name == dark
+}
+
+/// The half of `name`'s pair for that mode; a theme without a pair is returned as is.
+pub(crate) fn paired_theme(name: &str, dark: bool) -> &str {
+    THEME_PAIRS
+        .iter()
+        .find(|(light, night)| *light == name || *night == name)
+        .map_or(name, |(light, night)| if dark { night } else { light })
+}
+
+pub(crate) fn is_dark(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
 }
 
 fn persisted_theme_name<'a>(
@@ -71,22 +104,6 @@ const DARK_PANE_SPAN: f32 = 0.24;
 const LIGHT_PANE_BASE: f32 = 0.18;
 const LIGHT_PANE_SPAN: f32 = 0.40;
 const PANE_CURVE: f32 = 1.5;
-
-/// The lowest and highest canvas alpha the Glass opacity setting can produce,
-/// so floating controls can follow the same density within their own range.
-pub(crate) fn glass_canvas_range(dark: bool) -> (f32, f32) {
-    if dark {
-        (
-            DARK_CANVAS_BASE + 0.2 * DARK_CANVAS_SCALE,
-            DARK_CANVAS_BASE + DARK_CANVAS_SCALE,
-        )
-    } else {
-        (
-            LIGHT_CANVAS_BASE + 0.2 * LIGHT_CANVAS_SCALE,
-            LIGHT_CANVAS_BASE + LIGHT_CANVAS_SCALE,
-        )
-    }
-}
 
 fn apply_frosted_material(colors: &mut ThemeColor, mode: ThemeMode, opacity: f32) {
     let opacity = if opacity.is_finite() {
@@ -148,7 +165,7 @@ fn apply_frosted_material(colors: &mut ThemeColor, mode: ThemeMode, opacity: f32
 /// still drives the canvas and the pane cards, weighted so the low end opens
 /// the cards up noticeably while 100% keeps the theme's opaque cards. Chrome
 /// and control colours stay exactly as the theme defines them.
-fn apply_translucent_solid_material(colors: &mut ThemeColor, opacity: f32) {
+fn apply_translucent_solid_material(colors: &mut ThemeColor, opacity: f32, opaque_cards: bool) {
     let opacity = if opacity.is_finite() {
         opacity.clamp(0.20, 1.0)
     } else {
@@ -156,6 +173,9 @@ fn apply_translucent_solid_material(colors: &mut ThemeColor, opacity: f32) {
     };
     let canvas = (SOLID_CANVAS_BASE + SOLID_CANVAS_SCALE * opacity).min(colors.background.alpha);
     colors.background = material_color(colors.background, canvas);
+    if opaque_cards {
+        return;
+    }
     let pane = SOLID_PANE_BASE + SOLID_PANE_SPAN * opacity.powf(PANE_CURVE);
     for c in [
         &mut colors.list,
@@ -247,9 +267,33 @@ impl App {
     /// next render apply it. Cheap and cx-free so it can run inside `process_actions`.
     pub(crate) fn set_theme(&mut self, name: String) {
         self.theme_preview_before = None;
+        // Picking the other half of a pair by hand is a choice of mode: pin it, or the
+        // next frame would swap it back.
+        if paired_theme(&name, self.wants_dark()) != name {
+            self.state.settings.appearance = if self.wants_dark() {
+                Appearance::Light
+            } else {
+                Appearance::Dark
+            };
+        }
         self.state.profiles.active_mut().theme = name;
         self.theme_dirty = true;
         self.save();
+    }
+
+    pub(crate) fn set_appearance(&mut self, appearance: Appearance) {
+        self.state.settings.appearance = appearance;
+        self.theme_dirty = true;
+        self.save();
+    }
+
+    /// The mode paired themes should be shown in.
+    pub(crate) fn wants_dark(&self) -> bool {
+        match self.state.settings.appearance {
+            Appearance::Auto => self.system_dark,
+            Appearance::Light => false,
+            Appearance::Dark => true,
+        }
     }
 
     pub(crate) fn preview_theme(&mut self, name: String) {
@@ -277,7 +321,14 @@ impl App {
     /// legacy enum values, or a custom theme file that was removed), rewriting the
     /// profile so the UI reflects what's actually shown.
     pub(crate) fn apply_active_theme(&mut self, window: &mut Window, cx: &mut GpuiApp) {
-        let wanted = migrated_theme_name(&self.state.profiles.active().theme).to_string();
+        let wanted = migrated_theme_name(&self.state.profiles.active().theme);
+        // A hovered preview shows exactly the theme under the pointer.
+        let wanted = if self.theme_preview_before.is_some() {
+            wanted
+        } else {
+            paired_theme(wanted, self.wants_dark())
+        }
+        .to_string();
         let registry = ThemeRegistry::global(cx);
         let custom_themes_loaded = registry.custom_themes_loaded();
 
@@ -306,12 +357,11 @@ impl App {
             self.save();
         }
 
-        Theme::global_mut(cx).apply_config(&config);
-        let light = !config.mode.is_dark();
-        if self.light_surfaces != light {
-            self.light_surfaces = light;
-            // Cached rows/tabs painted the other icon variant.
-            self.relist_panes(|_| true);
+        let theme = Theme::global_mut(cx);
+        theme.apply_config(&config);
+        if config.highlight.is_none() {
+            // A theme that names no colours for code would keep those of the previous one.
+            theme.highlight_theme = crate::ui::syntax_provider::code_colors(config.mode);
         }
         // X11 compositors (e.g. Muffin on Linux Mint/Cinnamon) have no native
         // backdrop blur API, so switching the live Vulkan swapchain to Inherit
@@ -341,6 +391,8 @@ impl App {
             apply_translucent_solid_material(
                 &mut Theme::global_mut(cx).colors,
                 self.state.settings.glass_opacity,
+                // Only the canvas behind the sidebar lets the desktop through.
+                is_default_pair(&resolved_name),
             );
         }
         if wants_backdrop {
@@ -378,20 +430,17 @@ impl App {
             // (the default falls back to the accent, which can vanish on a tinted row).
             t.caret = t.foreground;
             t.scrollbar = gpui::transparent_black();
-            let base = t.scrollbar_thumb;
-            t.scrollbar_thumb = gpui::hsla(
-                (base.hue.into_positive_degrees() / 360.0),
-                base.saturation,
-                base.lightness,
-                0.45,
-            );
-            let hover_base = t.scrollbar_thumb_hover;
-            t.scrollbar_thumb_hover = gpui::hsla(
-                (hover_base.hue.into_positive_degrees() / 360.0),
-                hover_base.saturation,
-                hover_base.lightness,
-                0.75,
-            );
+            t.scrollbar_thumb.alpha = 0.45;
+            t.scrollbar_thumb_hover.alpha = 0.75;
+        }
+        // The window's own frame, shadow and acrylic follow the theme, not Windows' setting.
+        // Elsewhere an override would come back as "the system's appearance".
+        if cfg!(windows) {
+            cx.set_window_appearance(Some(if cx.theme().mode.is_dark() {
+                gpui::WindowAppearance::Dark
+            } else {
+                gpui::WindowAppearance::Light
+            }));
         }
         window.refresh();
     }
@@ -399,7 +448,7 @@ impl App {
 
 #[cfg(test)]
 mod gpui_ce_tests {
-    use super::{apply_frosted_material, migrated_theme_name, theme_is_available};
+    use super::{apply_frosted_material, is_default_pair, migrated_theme_name, theme_is_available};
     use gpui_component::{Colorize, ThemeSet};
 
     #[test]
@@ -425,6 +474,28 @@ mod gpui_ce_tests {
     }
 
     #[test]
+    fn theme_pairs_are_bundled_with_matching_modes() {
+        use super::{paired_theme, THEME_PAIRS};
+        let themes: ThemeSet =
+            serde_json::from_str(include_str!("../../assets/themes/atlas-themes.json")).unwrap();
+        let dark = |name: &str| {
+            themes
+                .themes
+                .iter()
+                .find(|t| t.name.as_ref() == name)
+                .unwrap()
+                .mode
+                .is_dark()
+        };
+        for (light, night) in THEME_PAIRS {
+            assert!(!dark(light) && dark(night), "{light} / {night}");
+            assert_eq!(paired_theme(light, true), *night);
+            assert_eq!(paired_theme(night, false), *light);
+        }
+        assert_eq!(paired_theme("Atlas Nord", false), "Atlas Nord");
+    }
+
+    #[test]
     fn retired_presets_are_hidden_and_saved_names_migrate() {
         let themes: ThemeSet =
             serde_json::from_str(include_str!("../../assets/themes/atlas-themes.json")).unwrap();
@@ -446,6 +517,9 @@ mod gpui_ce_tests {
             assert!(themes.themes.iter().any(|t| t.name.as_ref() == replacement));
         }
         assert_eq!(migrated_theme_name("Default Dark"), "Atlas Graphite Glass");
+        for old_name in ["macOS Light", "macOS Dark"] {
+            assert!(is_default_pair(migrated_theme_name(old_name)));
+        }
         assert_eq!(migrated_theme_name("Custom Glass"), "Custom Glass");
     }
 
@@ -483,10 +557,6 @@ mod gpui_ce_tests {
             }
             assert!(theme.colors.tab_bar.alpha < theme.colors.sidebar.alpha);
             assert!(theme.colors.popover.alpha > 0.9);
-            assert!(
-                crate::ui::glass::layer_color(theme.colors.secondary, 0.04, 0.92).alpha
-                    < theme.colors.list.alpha
-            );
             assert_eq!(theme.colors.foreground, palette.foreground);
             assert_eq!(theme.colors.accent, palette.accent);
             assert_eq!(theme.colors.selection, palette.selection);
@@ -524,7 +594,7 @@ mod gpui_ce_tests {
         let at = |opacity: f32| {
             let mut theme = gpui_component::Theme::default();
             theme.apply_config(&config);
-            apply_translucent_solid_material(&mut theme.colors, opacity);
+            apply_translucent_solid_material(&mut theme.colors, opacity, false);
             theme.colors
         };
         let (low, mid, full) = (at(0.2), at(0.6), at(1.0));
@@ -558,7 +628,7 @@ mod gpui_ce_tests {
     }
 
     #[test]
-    fn floating_controls_stay_readable_at_every_glass_density() {
+    fn panes_follow_the_glass_slider_gently() {
         let themes: ThemeSet =
             serde_json::from_str(include_str!("../../assets/themes/atlas-themes.json")).unwrap();
         for config in themes
@@ -567,65 +637,14 @@ mod gpui_ce_tests {
             .filter(|t| t.name.ends_with(" Glass"))
         {
             let config = std::rc::Rc::new(config);
-            for opacity in [0.2, 0.4, 0.8, 1.0, f32::NAN] {
-                let mut theme = gpui_component::Theme::default();
-                theme.apply_config(&config);
-                let original = theme.colors;
-                apply_frosted_material(&mut theme.colors, config.mode, opacity);
-                let controls = crate::ui::glass::control_colors(&theme, true);
-                let (min_alpha, max_alpha) = if config.mode.is_dark() {
-                    (0.54, 0.72)
-                } else {
-                    (0.62, 0.78)
-                };
-                assert!(
-                    (min_alpha..=max_alpha).contains(&controls.surface.alpha),
-                    "{}",
-                    config.name
-                );
-                assert_eq!(
-                    crate::ui::glass::control_colors(&theme, false)
-                        .surface
-                        .alpha,
-                    1.0
-                );
-                assert_eq!(controls.foreground, original.foreground);
-                assert_eq!(controls.muted, original.muted_foreground);
-                assert!(controls.hover.alpha > theme.colors.border.alpha * 0.42);
-                assert!(controls.pressed.alpha > controls.hover.alpha);
-                if !config.mode.is_dark() {
-                    // What the eye sees: sides = canvas; panes = list over canvas.
-                    let canvas = theme.colors.background.alpha;
-                    let pane = 1.0 - (1.0 - canvas) * (1.0 - theme.colors.list.alpha);
-                    // Readability itself is proven by the contrast test; here the
-                    // light material must stay translucent yet layered.
-                    assert!(canvas < 0.85 && pane > canvas, "{}", config.name);
-                    assert_eq!(theme.colors.sidebar.alpha, canvas);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn panes_and_capsules_follow_the_glass_slider_gently() {
-        let themes: ThemeSet =
-            serde_json::from_str(include_str!("../../assets/themes/atlas-themes.json")).unwrap();
-        for config in themes
-            .themes
-            .into_iter()
-            .filter(|t| t.name.ends_with(" Glass"))
-        {
-            let config = std::rc::Rc::new(config);
-            let mut previous: Option<(f32, f32)> = None;
+            let mut previous: Option<f32> = None;
             for opacity in [0.2, 0.4, 0.6, 0.8, 1.0] {
                 let mut theme = gpui_component::Theme::default();
                 theme.apply_config(&config);
                 apply_frosted_material(&mut theme.colors, config.mode, opacity);
                 let canvas = theme.colors.background.alpha;
                 let pane = 1.0 - (1.0 - canvas) * (1.0 - theme.colors.list.alpha);
-                let capsule = crate::ui::glass::control_colors(&theme, true).surface.alpha;
-                assert!(capsule >= 0.54, "{}: capsule keeps a backing", config.name);
-                if let Some((prev_pane, prev_capsule)) = previous {
+                if let Some(prev_pane) = previous {
                     assert!(
                         pane > prev_pane,
                         "{} @{opacity}: pane must densify",
@@ -636,18 +655,8 @@ mod gpui_ce_tests {
                         "{} @{opacity}: pane step too abrupt",
                         config.name
                     );
-                    assert!(
-                        capsule > prev_capsule,
-                        "{} @{opacity}: capsule must adapt",
-                        config.name
-                    );
-                    assert!(
-                        capsule - prev_capsule < 0.06,
-                        "{} @{opacity}: capsule step too abrupt",
-                        config.name
-                    );
                 }
-                previous = Some((pane, capsule));
+                previous = Some(pane);
             }
         }
     }
@@ -723,7 +732,7 @@ mod gpui_ce_tests {
     }
 
     #[test]
-    fn light_text_stays_readable_on_content_sidebar_and_hover() {
+    fn text_stays_readable_on_content_sidebar_and_hover() {
         fn composite(color: gpui::Rgba, base: gpui::Rgba) -> gpui::Rgba {
             gpui::Rgba::new(
                 color.red * color.alpha + base.red * (1.0 - color.alpha),
@@ -744,8 +753,12 @@ mod gpui_ce_tests {
         }
         let themes: ThemeSet =
             serde_json::from_str(include_str!("../../assets/themes/atlas-themes.json")).unwrap();
-        for config in themes.themes.into_iter().filter(|t| !t.mode.is_dark()) {
+        let mut faint = Vec::new();
+        for config in themes.themes {
             let glass = config.name.ends_with(" Glass");
+            if glass && config.mode.is_dark() {
+                continue;
+            }
             let config = std::rc::Rc::new(config);
             let mut theme = gpui_component::Theme::default();
             theme.apply_config(&config);
@@ -759,7 +772,7 @@ mod gpui_ce_tests {
             } else {
                 theme.background.to_rgb()
             };
-            let controls = crate::ui::glass::control_colors(&theme, glass);
+            let ink = crate::ui::kit::Ink::of(&theme);
             // Glass panes are composited on the canvas, which is what the eye sees.
             let pane_base = if glass {
                 composite(theme.colors.background.to_rgb(), base)
@@ -768,21 +781,21 @@ mod gpui_ce_tests {
             };
             for (surface, under) in [(theme.colors.list, pane_base), (theme.sidebar, base)] {
                 let surface = composite(surface.to_rgb(), under);
-                let hovered = composite(
-                    crate::ui::glass::control_hover(theme.foreground).to_rgb(),
-                    surface,
-                );
-                let control_surface = composite(controls.surface.to_rgb(), surface);
-                let control_hovered = composite(controls.hover.to_rgb(), control_surface);
-                for background in [surface, hovered, control_surface, control_hovered] {
-                    for text in [theme.foreground, theme.muted_foreground] {
+                let hovered = composite(ink.hover.to_rgb(), surface);
+                let field = composite(ink.fill.to_rgb(), surface);
+                for background in [surface, hovered, field] {
+                    for text in [ink.fg, ink.muted] {
                         let text = composite(text.to_rgb(), background);
-                        let ratio = (luminance(background) + 0.05) / (luminance(text) + 0.05);
-                        assert!(ratio >= 4.5, "{}: text contrast {ratio}", config.name);
+                        let (text, under) = (luminance(text), luminance(background));
+                        let ratio = (text.max(under) + 0.05) / (text.min(under) + 0.05);
+                        if ratio < 4.5 {
+                            faint.push(format!("{} {ratio:.2}", config.name));
+                        }
                     }
                 }
             }
         }
+        assert!(faint.is_empty(), "too faint: {faint:#?}");
     }
 
     #[test]

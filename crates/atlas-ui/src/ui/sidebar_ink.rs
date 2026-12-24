@@ -2,10 +2,18 @@
 //! one clipped leaf shapes and paints each row instead of an icon/text subtree.
 use crate::ui::{
     icons::AtlasIcon,
-    surface::{paint_rounded, paint_theme_icon_duotone, shape_text_truncated, Slot},
+    surface::{line_width, paint_rounded, paint_theme_icon_duotone, shape_text_truncated, Slot},
 };
+use gpui::ColorExt as _;
 use gpui::{canvas, point, prelude::*, px, Corners, Hsla, IntoElement, RenderImage, TextAlign};
 use std::sync::Arc;
+
+pub(crate) const ICON: f32 = 17.0;
+pub(crate) const ICON_GAP: f32 = 9.0;
+const TRAILING_GAP: f32 = 8.0;
+const TRAILING_TEXT: f32 = 12.0;
+const DOT: f32 = 6.0;
+const METER: (f32, f32) = (34.0, 4.0);
 
 pub(crate) enum RowIcon {
     Theme(AtlasIcon, Hsla),
@@ -14,15 +22,20 @@ pub(crate) enum RowIcon {
     None,
 }
 
+/// What a row says at its right end.
+pub(crate) enum Trailing {
+    Text(String, Hsla),
+    Dot(Hsla),
+    /// Filled fraction of a small capsule.
+    Meter(f32, Hsla),
+}
+
 pub(crate) struct RowInk {
     label: String,
     leading: RowIcon,
+    trailing: Option<Trailing>,
     color: Hsla,
     windows: bool,
-    detail: Option<(String, Hsla)>,
-    subtitle: bool,
-    progress: Option<(f32, Hsla)>,
-    centered: bool,
 }
 
 impl RowInk {
@@ -30,35 +43,26 @@ impl RowInk {
         Self {
             label: label.into(),
             leading,
+            trailing: None,
             color,
             windows,
-            detail: None,
-            subtitle: false,
-            progress: None,
-            centered: false,
         }
     }
-    pub fn detail(mut self, label: String, color: Hsla, subtitle: bool) -> Self {
-        self.detail = (!label.is_empty()).then_some((label, color));
-        self.subtitle = subtitle;
+
+    pub fn trailing(mut self, trailing: impl Into<Option<Trailing>>) -> Self {
+        self.trailing = trailing.into();
         self
     }
-    pub fn progress(mut self, fraction: f32, color: Hsla) -> Self {
-        self.progress = Some((fraction.clamp(0.0, 1.0), color));
-        self
-    }
-    pub fn centered(mut self) -> Self {
-        self.centered = true;
-        self
-    }
+
     pub fn into_element(self) -> impl IntoElement {
-        let windows = self.windows;
-        let color = self.color;
-        let leading = self.leading;
+        let Self {
+            label,
+            leading,
+            trailing,
+            color,
+            windows,
+        } = self;
         let has_leading = !matches!(leading, RowIcon::None);
-        let centered = self.centered;
-        let subtitle = self.subtitle;
-        let progress = self.progress;
         canvas(
             move |bounds, window, _cx| {
                 crate::perf::count("sidebar_ink.prepaint");
@@ -68,84 +72,74 @@ impl RowInk {
                     return None;
                 }
                 let zoom = f32::from(window.rem_size()) / crate::ui::BASE_PX;
-                let font = window.text_style().font();
-                let font_size = window.text_style().font_size.to_pixels(window.rem_size());
+                let style = window.text_style();
+                let font = style.font();
+                let size = style.font_size.to_pixels(window.rem_size());
                 let width = f32::from(bounds.size.width);
-                let height = f32::from(bounds.size.height);
-                let icon_size = (if windows { 18.0 } else { 16.0 }) * zoom;
-                let prefix = if !has_leading {
-                    0.0
+                let prefix = if has_leading {
+                    (ICON + ICON_GAP) * zoom
                 } else {
-                    icon_size + (if windows { 10.0 } else { 8.0 }) * zoom
+                    0.0
                 };
-                let detail = self.detail.map(|(label, color)| {
-                    shape_text_truncated(
-                        &label,
+                let detail = match &trailing {
+                    Some(Trailing::Text(text, color)) => Some(shape_text_truncated(
+                        text,
                         &font,
-                        px(12.0 * zoom),
-                        color,
-                        if subtitle {
-                            (width - prefix).max(0.0)
-                        } else {
-                            (width * 0.48).max(0.0)
-                        },
+                        px(TRAILING_TEXT * zoom),
+                        *color,
+                        width * 0.48,
                         window,
-                    )
-                });
-                let detail_width = detail.as_ref().filter(|_| !subtitle).map_or(0.0, |line| {
-                    crate::ui::surface::line_width(line) + 8.0 * zoom
-                });
+                    )),
+                    _ => None,
+                };
+                let trailing_width = match &trailing {
+                    Some(Trailing::Dot(_)) => (DOT + TRAILING_GAP) * zoom,
+                    Some(Trailing::Meter(..)) => (METER.0 + TRAILING_GAP) * zoom,
+                    _ => detail
+                        .as_ref()
+                        .map_or(0.0, |line| line_width(line) + TRAILING_GAP * zoom),
+                };
                 let label = shape_text_truncated(
-                    &self.label,
+                    &label,
                     &font,
-                    font_size,
+                    size,
                     color,
-                    (width - prefix - detail_width).max(0.0),
+                    (width - prefix - trailing_width).max(0.0),
                     window,
                 );
-                Some((
-                    label, detail, width, height, icon_size, prefix, zoom, font_size,
-                ))
+                Some((label, detail, trailing, prefix, zoom, f32::from(size)))
             },
             move |bounds, ink, window, cx| {
-                let Some((label, detail, width, height, icon_size, prefix, zoom, font_size)) = ink
-                else {
+                let Some((label, detail, trailing, prefix, zoom, size)) = ink else {
                     return;
                 };
                 crate::perf::count("sidebar_ink.paint");
                 let _span = crate::perf::span("sidebar_ink.paint");
-                if width <= 0.0 || height <= 0.0 {
-                    return;
-                }
+                let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                let centred = |x: f32, w: f32, h: f32| {
+                    Slot::new(x, (height - h) * 0.5, w, h).to_bounds(bounds.origin)
+                };
                 window.paint_layer(bounds, |window| {
-                    let content_h =
-                        (height - if progress.is_some() { 7.0 * zoom } else { 0.0 }).max(0.0);
-                    let icon_x = if centered {
-                        (width - icon_size) * 0.5
-                    } else {
-                        0.0
-                    };
-                    let icon_y = (content_h - icon_size) * 0.5;
-                    let icon_slot = Slot::new(icon_x, icon_y, icon_size, icon_size);
+                    let icon = ICON * zoom;
                     match &leading {
-                        RowIcon::Theme(icon, color) => paint_theme_icon_duotone(
+                        RowIcon::Theme(glyph, color) => paint_theme_icon_duotone(
                             window,
                             cx,
                             bounds.origin,
-                            icon_slot,
-                            *icon,
+                            Slot::new(0.0, (height - icon) * 0.5, icon, icon),
+                            *glyph,
                             windows,
-                            icon_size,
+                            icon,
                             *color,
                         ),
                         RowIcon::Texture(texture) => {
-                            let icon_bounds = crate::ui::thumbs::contain_bounds(
+                            let at = crate::ui::thumbs::contain_bounds(
                                 texture,
-                                icon_slot.to_bounds(bounds.origin),
+                                centred(0.0, icon, icon),
                             );
                             let _ = window.paint_image(
-                                icon_bounds,
-                                icon_bounds,
+                                at,
+                                at,
                                 Corners::all(px(0.0)),
                                 texture.clone(),
                                 0,
@@ -153,74 +147,53 @@ impl RowInk {
                             );
                         }
                         RowIcon::Swatch(color) => {
-                            let diameter = 11.0 * zoom;
+                            let dot = 10.0 * zoom;
                             paint_rounded(
                                 window,
-                                Slot::new(
-                                    icon_x + (icon_size - diameter) * 0.5,
-                                    icon_y + (icon_size - diameter) * 0.5,
-                                    diameter,
-                                    diameter,
-                                )
-                                .to_bounds(bounds.origin),
-                                diameter * 0.5,
+                                centred((icon - dot) * 0.5, dot, dot),
+                                dot * 0.5,
                                 *color,
                             );
                         }
                         RowIcon::None => {}
                     }
-                    if !centered {
-                        let text_h = f32::from(font_size) * 1.25;
-                        let y = if subtitle && detail.is_some() {
-                            (content_h - text_h - 15.0 * zoom) * 0.5
-                        } else {
-                            (content_h - text_h) * 0.5
-                        };
-                        let _ = label.paint(
-                            point(bounds.left() + px(prefix), bounds.top() + px(y)),
-                            px(text_h),
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
-                        if let Some(detail) = detail {
-                            let detail_w = crate::ui::surface::line_width(&detail);
-                            let x = if subtitle {
-                                prefix
-                            } else {
-                                (width - detail_w).max(prefix)
-                            };
-                            let y = if subtitle {
-                                y + text_h
-                            } else {
-                                (content_h - 15.0 * zoom) * 0.5
-                            };
-                            let _ = detail.paint(
-                                point(bounds.left() + px(x), bounds.top() + px(y)),
-                                px(15.0 * zoom),
-                                TextAlign::Left,
-                                None,
-                                window,
-                                cx,
-                            );
+                    let line = |at: f32, size: f32| {
+                        let tall = size * 1.25;
+                        (
+                            point(
+                                bounds.left() + px(at),
+                                bounds.top() + px((height - tall) * 0.5),
+                            ),
+                            px(tall),
+                        )
+                    };
+                    let (at, tall) = line(prefix, size);
+                    let _ = label.paint(at, tall, TextAlign::Left, None, window, cx);
+                    match trailing {
+                        Some(Trailing::Dot(color)) => {
+                            let dot = DOT * zoom;
+                            paint_rounded(window, centred(width - dot, dot, dot), dot * 0.5, color);
                         }
+                        Some(Trailing::Meter(filled, color)) => {
+                            let (w, h) = (METER.0 * zoom, METER.1 * zoom);
+                            paint_rounded(
+                                window,
+                                centred(width - w, w, h),
+                                h * 0.5,
+                                color.opacity(0.22),
+                            );
+                            // Never thinner than its own round ends.
+                            let filled = (w * filled.clamp(0.0, 1.0)).max(h);
+                            paint_rounded(window, centred(width - w, filled, h), h * 0.5, color);
+                        }
+                        _ => {}
                     }
-                    if let Some((fraction, color)) = progress {
-                        let bar = Slot::new(0.0, (height - 4.0 * zoom).max(0.0), width, 4.0 * zoom);
-                        paint_rounded(
-                            window,
-                            bar.to_bounds(bounds.origin),
-                            2.0 * zoom,
-                            crate::ui::glass::track_fill(),
+                    if let Some(detail) = detail {
+                        let (at, tall) = line(
+                            (width - line_width(&detail)).max(prefix),
+                            TRAILING_TEXT * zoom,
                         );
-                        paint_rounded(
-                            window,
-                            Slot::new(bar.x, bar.y, width * fraction, bar.h)
-                                .to_bounds(bounds.origin),
-                            2.0 * zoom,
-                            color,
-                        );
+                        let _ = detail.paint(at, tall, TextAlign::Left, None, window, cx);
                     }
                 });
             },

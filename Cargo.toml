@@ -103,7 +103,6 @@ ignored = ["kamadak-exif"]
 [features]
 # Opt-in Free alpha limits; ordinary builds retain the full feature set.
 free = ["atlas-ui/free"]
-conversion-lab = ["atlas-ui/conversion-lab"]
 ui-lab = ["atlas-ui/ui-lab"]
 windows-cleanup = ["atlas-ui/windows-cleanup"]
 default = ["provider-host", "rar", "sevenz", "windows-cleanup"]

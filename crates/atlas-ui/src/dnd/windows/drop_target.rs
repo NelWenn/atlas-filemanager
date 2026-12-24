@@ -225,7 +225,6 @@ pub struct AtlasDropTarget {
     /// Last computed effect (used in DragOver to remember decision).
     last_effect: std::cell::Cell<DROPEFFECT>,
     active_data: std::cell::RefCell<Option<IDataObject>>,
-    description_target: std::cell::RefCell<Option<(crate::dnd::DropEffect, PathBuf)>>,
 }
 
 impl AtlasDropTarget {
@@ -261,7 +260,6 @@ impl AtlasDropTarget {
             helper,
             last_effect: std::cell::Cell::new(DROPEFFECT_NONE),
             active_data: Default::default(),
-            description_target: Default::default(),
         }
         .into();
 
@@ -281,52 +279,11 @@ impl AtlasDropTarget {
         )
     }
 
-    fn update_description(&self, x: f32, y: f32, ctrl: bool, shift: bool) -> DROPEFFECT {
-        let target = self
-            .zones
-            .lock()
-            .or_else(atlas_model::sync::recover)
-            .ok()
-            .and_then(|zones| {
-                let dest =
-                    zones
-                        .hover_snapshot
-                        .as_ref()?
-                        .transfer_at(x, y, &zones.paths, ctrl, shift)?;
-                let default = if zones.paths.is_empty() {
-                    crate::dnd::DropEffect::Copy
-                } else {
-                    crate::dnd::default_effect_for_paths(&zones.paths, &dest)
-                };
-                Some((
-                    crate::dnd::effect_with_modifiers(default, ctrl, shift),
-                    dest,
-                ))
-            });
-        if *self.description_target.borrow() != target {
-            let object = self.active_data.borrow().clone();
-            if let Some(object) = object.as_ref() {
-                super::drop_description::publish(
-                    object,
-                    target.as_ref().map(|t| t.0),
-                    target.as_ref().map(|t| t.1.as_path()),
-                );
-            }
-            *self.description_target.borrow_mut() = target.clone();
-        }
-        match target.map(|(effect, _)| effect) {
-            Some(crate::dnd::DropEffect::Move) => windows::Win32::System::Ole::DROPEFFECT_MOVE,
-            Some(crate::dnd::DropEffect::Copy) => DROPEFFECT_COPY,
-            None => DROPEFFECT_NONE,
-        }
-    }
-
     fn clear_description(&self) {
         let object = self.active_data.borrow_mut().take();
         if let Some(object) = object {
-            super::drop_description::publish(&object, None, None);
+            super::drop_description::allow(&object, true);
         }
-        self.description_target.borrow_mut().take();
     }
 }
 
@@ -344,7 +301,8 @@ impl IDropTarget_Impl for AtlasDropTarget_Impl {
         };
         self.clear_description();
         *self.active_data.borrow_mut() = Some(data_obj.clone());
-        super::drop_description::publish(data_obj, None, None);
+        // The badge Atlas draws under the pointer already tells where the files go.
+        super::drop_description::allow(data_obj, false);
 
         // Mark drag active so the render path starts publishing zones.
         let (x, y) = self.to_logical(pt);
@@ -385,20 +343,9 @@ impl IDropTarget_Impl for AtlasDropTarget_Impl {
         self.last_effect.set(effect);
         unsafe { *pdweffect = effect };
 
-        let visual_effect = self.update_description(
-            x,
-            y,
-            grfkeystate.0 & 0x0008 != 0,
-            grfkeystate.0 & 0x0004 != 0,
-        );
         if let Some(helper) = &self.helper {
             unsafe {
-                let _ = helper.DragEnter(
-                    self.hwnd,
-                    data_obj,
-                    &POINT { x: pt.x, y: pt.y },
-                    visual_effect,
-                );
+                let _ = helper.DragEnter(self.hwnd, data_obj, &POINT { x: pt.x, y: pt.y }, effect);
             }
         }
         Ok(())
@@ -416,15 +363,9 @@ impl IDropTarget_Impl for AtlasDropTarget_Impl {
         unsafe { *pdweffect = effect };
 
         let (x, y) = self.to_logical(pt);
-        let visual_effect = self.update_description(
-            x,
-            y,
-            grfkeystate.0 & 0x0008 != 0,
-            grfkeystate.0 & 0x0004 != 0,
-        );
         if let Some(helper) = &self.helper {
             unsafe {
-                let _ = helper.DragOver(&POINT { x: pt.x, y: pt.y }, visual_effect);
+                let _ = helper.DragOver(&POINT { x: pt.x, y: pt.y }, effect);
             }
         }
         let (x, y) = self.to_logical(pt);
@@ -451,7 +392,6 @@ impl IDropTarget_Impl for AtlasDropTarget_Impl {
             zones.drag_active = false;
             zones.cursor = None;
             zones.paths.clear();
-            zones.hover_snapshot = None;
         }
         if let Some(mut q) = self
             .action_queue
@@ -482,7 +422,6 @@ impl IDropTarget_Impl for AtlasDropTarget_Impl {
             zones.drag_active = false;
             zones.cursor = None;
             zones.paths.clear();
-            zones.hover_snapshot = None;
         }
 
         let Some(data_obj) = pdataobj.as_ref() else {
@@ -499,16 +438,23 @@ impl IDropTarget_Impl for AtlasDropTarget_Impl {
 
         let from_self = unsafe { is_atlas_source(data_obj) };
 
-        // Try virtual format first (WinRAR, 7-Zip, Outlook attachments…).
+        // Files that exist go as they are. Explorer also offers a readable copy of them: taking
+        // that one left the originals behind, and forgot whole folders.
         let paths = unsafe {
-            let virt = read_virtual_files(data_obj);
-            if !virt.is_empty() {
-                virt
+            let files = read_cf_hdrop(data_obj);
+            let copies = if files.first().is_some_and(|file| file.exists()) {
+                Vec::new()
             } else {
+                // An e-mail's attachments, the contents of an archive.
+                read_virtual_files(data_obj)
+            };
+            if copies.is_empty() {
                 // Archivers delete what they extracted once Drop returns (#86).
                 let temp = std::env::temp_dir();
                 super::archiver_drop::sweep_stale(&temp);
-                super::archiver_drop::hold(read_cf_hdrop(data_obj), &temp)
+                super::archiver_drop::hold(files, &temp)
+            } else {
+                copies
             }
         };
 

@@ -611,7 +611,6 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "image",
- "jwalk",
  "kamadak-exif",
  "libc",
  "lofty",
@@ -672,6 +671,7 @@ dependencies = [
  "chrono",
  "compact_str",
  "dirs 6.0.0",
+ "nucleo-matcher",
  "serde",
  "serde_json",
  "toml 0.8.23",
@@ -725,6 +725,7 @@ dependencies = [
  "atlas-core",
  "atlas-model",
  "atlas-win-space",
+ "chrono",
  "dirs 6.0.0",
  "flume",
  "gpui-ce",
@@ -743,6 +744,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol",
+ "sys-locale",
  "tokio",
  "tracing",
  "tracy-client",
@@ -2225,19 +2227,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9481c1c90cbf2ac953f07c8d4a58aa3945c425b7185c9154d67a65e4230da511"
 dependencies = [
  "cfg-if",
-]
-
-[[package]]
-name = "crossbeam"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1137cd7e7fc0fb5d3c5a8678be38ec56e819125d8d7907411fe24ccb943faca8"
-dependencies = [
- "crossbeam-channel",
- "crossbeam-deque",
- "crossbeam-epoch",
- "crossbeam-queue",
- "crossbeam-utils",
 ]
 
 [[package]]
@@ -4824,16 +4813,6 @@ dependencies = [
  "futures-util",
  "once_cell",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "jwalk"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2735847566356cd2179a2a38264839308f7079fa96e6bd5a42d740460e003c56"
-dependencies = [
- "crossbeam",
- "rayon",
 ]
 
 [[package]]

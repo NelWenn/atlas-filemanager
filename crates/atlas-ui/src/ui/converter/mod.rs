@@ -1,12 +1,9 @@
-//! One upstream session, disposable wheel nodes, immutable worker commands.
+//! One session per conversion, its own view, immutable worker commands.
 #[cfg(feature = "ui-lab")]
 pub(crate) mod crash_lab;
-mod geometry;
-#[cfg(feature = "conversion-lab")]
-pub(crate) mod lab;
 mod render;
-mod wheel;
-mod wheel_view;
+#[cfg(feature = "ui-lab")]
+pub(crate) mod stage;
 
 use crate::app::App;
 use atlas_core::convert::actions::{self, Action, ActionSettings};
@@ -27,20 +24,63 @@ pub(crate) enum Phase {
         cancel: Arc<AtomicBool>,
         done: usize,
         total: usize,
-        current: PathBuf,
+        /// Files a worker is on right now, then those it has dealt with.
+        active: Vec<PathBuf>,
+        finished: Vec<PathBuf>,
     },
     Finished(Report),
 }
 
-/// Which side of the ring is showing.
+/// Which side of the sheet is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Convert,
     Actions,
 }
 
-/// One Actions-ring sector: a built-in action or an extension command that
-/// opted in with `ring = true`.
+/// A line under the formats or the actions, for the pointer as for the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    Quality,
+    Edge,
+    /// The same two for an action, which has settings of its own.
+    ActionQuality,
+    ActionEdge,
+    /// Where the result goes: a folder to pick rather than values.
+    Folder,
+}
+
+impl Choice {
+    /// Its values and which one is in use. A saved one may be none of the usual ones; no
+    /// longest side at all is written 0.
+    fn values(self, settings: &Settings, action: &ActionSettings) -> (Vec<u32>, usize) {
+        let (mut values, used) = match self {
+            Self::Quality => (vec![75, 90, 100], settings.quality.into()),
+            Self::Edge => (vec![0, 1280, 1920], settings.max_edge.unwrap_or(0)),
+            Self::ActionQuality => (vec![60, 80, 90], action.quality.into()),
+            Self::ActionEdge => (vec![800, 1280, 1920, 2560, 3840], action.edge),
+            Self::Folder => return (Vec::new(), 0),
+        };
+        values.push(used);
+        values.sort_unstable();
+        values.dedup();
+        let at = values.iter().position(|value| *value == used);
+        (values, at.unwrap_or(0))
+    }
+
+    fn set(self, value: u32, settings: &mut Settings, action: &mut ActionSettings) {
+        let percent = value.min(100) as u8;
+        match self {
+            Self::Quality => settings.quality = percent,
+            Self::Edge => settings.max_edge = (value > 0).then_some(value),
+            Self::ActionQuality => action.quality = percent,
+            Self::ActionEdge => action.edge = value,
+            Self::Folder => {}
+        }
+    }
+}
+
+/// A built-in action, or an extension command that opted in with `ring = true`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RingAction {
     Native(Action),
@@ -54,41 +94,37 @@ pub(crate) enum RingAction {
 
 pub(crate) struct Session {
     sources: Vec<PathBuf>,
+    /// Whether each source is a folder, and its size. Read off the UI lane.
+    stats: Vec<(bool, u64)>,
     tools: Tools,
     catalog: Vec<convert::ConversionOption>,
     mode: Mode,
     /// The user switched sides; rescans keep their choice.
     mode_chosen: bool,
     actions: Vec<RingAction>,
-    /// Every discovered engine (the wheel's `tools` are policy-filtered).
+    /// Every discovered engine (`tools` are policy-filtered).
     action_tools: Tools,
     action_settings: ActionSettings,
-    /// Provider-installed engines admitted into the wheel.
+    /// Provider-installed engines admitted among the formats.
     extra: Vec<Tool>,
     /// Installable engines that would add formats for this selection.
     locked: Vec<Tool>,
-    /// Extension ring commands, resolved on the UI lane at discovery time.
+    /// Extension commands, resolved on the UI lane at discovery time.
     ring_extensions: Vec<RingAction>,
     phase: Phase,
     selected: usize,
-    /// Sector under the pointer: previews in the info column, never commits.
-    hovered: Option<usize>,
+    /// What Tab is on: 0 for the formats or the actions, then the lines under them.
+    stop: usize,
     settings: Settings,
-    /// Wheel center in window coordinates; captured from the pointer on the
-    /// first frame so the menu opens where the user is looking.
-    anchor: Option<gpui::Point<gpui::Pixels>>,
     minimized: bool,
-    /// Start of the opening animation.
-    opened: std::time::Instant,
-    /// The ring lives in its own entity so its animation never re-renders the window.
-    wheel: Option<gpui::Entity<wheel_view::WheelView>>,
+    /// The sheet lives in its own view so its motion never re-renders the panes.
+    host: Option<gpui::Entity<render::ConverterHost>>,
+    scroll: gpui::ScrollHandle,
     discovery: u64,
     installers: BTreeMap<Tool, ToolInstallRequest>,
     disabled_providers: BTreeMap<Tool, String>,
     package: Option<PackageJob>,
     package_error: Option<String>,
-    #[cfg(feature = "conversion-lab")]
-    wheel_bounds: Option<gpui::Bounds<gpui::Pixels>>,
     tx: flume::Sender<Event>,
     rx: flume::Receiver<Event>,
 }
@@ -102,10 +138,12 @@ enum Event {
         actions: Vec<Action>,
         extra: Vec<Tool>,
         locked: Vec<Tool>,
+        stats: Vec<(bool, u64)>,
     },
     PackageProgress(tool_package::Progress),
     PackageFinished(Result<PathBuf, String>),
     Destination(PathBuf),
+    Started(PathBuf),
     Progress {
         done: usize,
         total: usize,
@@ -130,7 +168,17 @@ impl Session {
     fn options(&self) -> &[convert::ConversionOption] {
         &self.catalog
     }
-    /// Sector count of the side that is showing.
+    /// File of a line of the list: what came out of it, once there is something.
+    fn file(&self, index: usize) -> Option<&PathBuf> {
+        match &self.phase {
+            Phase::Finished(report) => Some(match report.outcomes.get(index)? {
+                Outcome::Created { output, .. } => output,
+                Outcome::Failed { source, .. } | Outcome::Cancelled { source } => source,
+            }),
+            _ => self.sources.get(index),
+        }
+    }
+    /// Choices on the side that is showing.
     fn len(&self) -> usize {
         match self.mode {
             Mode::Convert => self.catalog.len(),
@@ -138,15 +186,107 @@ impl Session {
         }
     }
     fn set_mode(&mut self, mode: Mode) {
-        if self.mode != mode {
+        let empty = match mode {
+            Mode::Convert => self.catalog.is_empty(),
+            Mode::Actions => self.actions.is_empty(),
+        };
+        if self.mode != mode && !empty {
             self.mode = mode;
-            self.selected = 0;
-            self.hovered = None;
-            // Fresh entity: per-sector easing state belongs to the other side.
-            self.wheel = None;
+            self.choose(0);
         }
         self.mode_chosen = true;
     }
+    fn choose(&mut self, index: usize) {
+        self.selected = index;
+        self.stop = 0;
+    }
+    /// The lines that matter to what is selected, in order.
+    fn choices(&self) -> Vec<Choice> {
+        let jpeg = |path: &PathBuf| {
+            path.extension().is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg")
+            })
+        };
+        let mut choices = Vec::new();
+        match self.mode {
+            Mode::Convert => {
+                let Some(option) = self.catalog.get(self.selected) else {
+                    return choices;
+                };
+                let info = render::route_info(&self.sources[0], option, &self.tools);
+                choices.extend(info.quality.then_some(Choice::Quality));
+                choices.extend(info.edge.then_some(Choice::Edge));
+            }
+            Mode::Actions => match self.actions.get(self.selected) {
+                Some(RingAction::Native(Action::Resize)) => choices.push(Choice::ActionEdge),
+                // Quality only matters for JPEG; PNG compression is lossless.
+                Some(RingAction::Native(Action::Compress)) if self.sources.iter().any(jpeg) => {
+                    choices.push(Choice::ActionQuality);
+                }
+                Some(RingAction::Native(_)) => {}
+                // An extension asks for what it needs itself.
+                _ => return choices,
+            },
+        }
+        choices.push(Choice::Folder);
+        choices
+    }
+    /// Gives a line the value at `index` among those it offers.
+    fn change(&mut self, choice: Choice, index: usize) {
+        let (values, _) = choice.values(&self.settings, &self.action_settings);
+        if let Some(value) = values.get(index) {
+            choice.set(*value, &mut self.settings, &mut self.action_settings);
+        }
+    }
+    fn finish(&mut self, mut report: Report) {
+        // What went wrong is what the user has to read.
+        report
+            .outcomes
+            .sort_by_key(|outcome| !matches!(outcome, Outcome::Failed { .. }));
+        self.phase = Phase::Finished(report);
+    }
+}
+
+/// Formats that belong together, whatever engine makes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    Images,
+    Documents,
+    Data,
+    Audio,
+    Video,
+    Subtitles,
+    Archives,
+}
+
+fn family(extension: &str) -> Family {
+    match extension {
+        "png" | "jpg" | "webp" | "bmp" | "tiff" | "gif" | "ico" | "avif" | "heic" | "jxl"
+        | "svg" | "svgz" => Family::Images,
+        "xlsx" | "ods" | "csv" | "tsv" | "json" | "jsonl" | "toml" | "vcf" => Family::Data,
+        "mp3" | "wav" | "flac" | "m4a" | "ogg" | "opus" | "aac" | "aiff" | "au" => Family::Audio,
+        "mp4" | "webm" | "mkv" | "mov" | "avi" => Family::Video,
+        "srt" | "vtt" | "ass" | "lrc" | "smi" | "ttml" => Family::Subtitles,
+        "zip" | "7z" | "tar" | "tar.gz" => Family::Archives,
+        _ => Family::Documents,
+    }
+}
+
+/// Keeps the engine's order, best format first, with each family gathered around its
+/// first member: the order of the list is then the order on screen.
+fn by_family(mut options: Vec<convert::ConversionOption>) -> Vec<convert::ConversionOption> {
+    let mut order = Vec::new();
+    for option in &options {
+        let family = family(option.target.extension);
+        if !order.contains(&family) {
+            order.push(family);
+        }
+    }
+    options.sort_by_key(|option| {
+        let family = family(option.target.extension);
+        order.iter().position(|known| *known == family)
+    });
+    options
 }
 
 impl Drop for Session {
@@ -178,12 +318,6 @@ impl App {
         self.open_converter_for(sources);
     }
 
-    pub(crate) fn anchor_converter(&mut self, at: gpui::Point<gpui::Pixels>) {
-        if let Some(session) = self.converter.as_mut() {
-            session.anchor = Some(at);
-        }
-    }
-
     pub(crate) fn open_converter_for(&mut self, sources: Vec<PathBuf>) {
         if sources
             .iter()
@@ -203,6 +337,11 @@ impl App {
         if !self.allow_conversion_action(sources.len()) {
             return;
         }
+        // Workers name files by their absolute path.
+        let sources = sources
+            .into_iter()
+            .map(|path| std::path::absolute(&path).unwrap_or(path))
+            .collect();
         let (tx, rx) = flume::unbounded();
         let ring = &self.state.settings.ring;
         let action_settings = ActionSettings {
@@ -217,6 +356,7 @@ impl App {
         };
         self.converter = Some(Session {
             sources,
+            stats: Vec::new(),
             tools: Tools::default(),
             catalog: Vec::new(),
             mode,
@@ -229,19 +369,16 @@ impl App {
             ring_extensions: Vec::new(),
             phase: Phase::Discovering,
             selected: 0,
-            hovered: None,
+            stop: 0,
             settings: Settings::default(),
-            anchor: None,
-            opened: std::time::Instant::now(),
-            wheel: None,
+            host: None,
+            scroll: gpui::ScrollHandle::default(),
             minimized: false,
             discovery: 0,
             installers: BTreeMap::new(),
             disabled_providers: BTreeMap::new(),
             package: None,
             package_error: None,
-            #[cfg(feature = "conversion-lab")]
-            wheel_bounds: None,
             tx: tx.clone(),
             rx,
         });
@@ -314,9 +451,15 @@ impl App {
                 .into_iter()
                 .filter(|tool| *tool != Tool::Ghostscript)
                 .collect();
-            let catalog = convert::wheel_options(&scan_sources, &all, &extra);
+            let catalog = by_family(convert::wheel_options(&scan_sources, &all, &extra));
             let locked = convert::locked_engines(&scan_sources, &all, &extra, &installable);
             let actions = actions::available(&scan_sources, &all, &enabled);
+            let stats = scan_sources
+                .iter()
+                .map(|path| {
+                    std::fs::metadata(path).map_or((false, 0), |meta| (meta.is_dir(), meta.len()))
+                })
+                .collect();
             let _ = tx.send(Event::Discovered {
                 revision,
                 tools: all.clone().native_and(&extra),
@@ -325,6 +468,7 @@ impl App {
                 actions,
                 extra,
                 locked,
+                stats,
             });
             let _ = wake.send(BgResult::ConversionWake);
         });
@@ -333,7 +477,6 @@ impl App {
     pub(crate) fn drain_converter(&mut self) {
         let mut reload = false;
         let mut toast = None;
-        let mut finished_ok = false;
         if let Some(session) = self.converter.as_mut() {
             while let Ok(event) = session.rx.try_recv() {
                 match event {
@@ -345,6 +488,7 @@ impl App {
                         actions,
                         extra,
                         locked,
+                        stats,
                     } if revision == session.discovery && !session.running() => {
                         let selected = session
                             .catalog
@@ -356,6 +500,7 @@ impl App {
                         session.action_tools = action_tools;
                         session.extra = extra;
                         session.locked = locked;
+                        session.stats = stats;
                         session.actions = actions.into_iter().map(RingAction::Native).collect();
                         session
                             .actions
@@ -410,6 +555,11 @@ impl App {
                         }
                     }
                     Event::Destination(path) => session.settings.output_dir = Some(path),
+                    Event::Started(path) => {
+                        if let Phase::Running { active, .. } = &mut session.phase {
+                            active.push(path);
+                        }
+                    }
                     Event::Progress {
                         done,
                         total,
@@ -418,71 +568,39 @@ impl App {
                         if let Phase::Running {
                             done: completed,
                             total: count,
-                            current: path,
+                            active,
+                            finished,
                             ..
                         } = &mut session.phase
                         {
-                            if done >= *completed {
-                                *completed = done;
-                                *count = total;
-                                *path = current;
-                            }
+                            *completed = done.max(*completed);
+                            *count = total;
+                            active.retain(|path| *path != current);
+                            finished.push(current);
                         }
                     }
                     Event::Finished(report) => {
-                        let outputs = report.outputs();
-                        let errors = report.errors();
-                        let cancelled = report.cancelled();
-                        let acting = session.mode == Mode::Actions;
-                        if errors.is_empty() && cancelled == 0 {
-                            let msg = if outputs.len() == 1 {
-                                let name =
-                                    outputs[0].file_name().unwrap_or_default().to_string_lossy();
-                                if acting {
-                                    rust_i18n::t!("ring_toast_done_single", name = name)
-                                        .into_owned()
-                                } else {
-                                    rust_i18n::t!("convert_toast_finished_single", name = name)
-                                        .into_owned()
-                                }
-                            } else if acting {
-                                rust_i18n::t!("ring_toast_done_multi", count = outputs.len())
-                                    .into_owned()
-                            } else {
-                                rust_i18n::t!("convert_toast_finished_multi", count = outputs.len())
-                                    .into_owned()
-                            };
-                            toast = Some((atlas_model::overlay::ToastKind::Info, msg));
-                            finished_ok = true;
-                            break;
-                        } else if !errors.is_empty() {
-                            let err_str = errors[0].to_string();
-                            toast = Some((
-                                atlas_model::overlay::ToastKind::Error,
-                                rust_i18n::t!("convert_toast_failed", error = err_str).into_owned(),
-                            ));
-                            session.phase = Phase::Finished(report);
-                            session.minimized = false;
-                        } else {
-                            toast = Some((
-                                atlas_model::overlay::ToastKind::Info,
-                                rust_i18n::t!("convert_cancelled").into_owned(),
-                            ));
-                            finished_ok = true;
-                            break;
+                        let failed = !report.errors().is_empty();
+                        let stopped = report.cancelled() > 0 && !failed;
+                        // The sheet tells its own ending. Reduced, a toast does, and a
+                        // failure stays in the pill until it is looked at.
+                        if !stopped && (failed || !session.minimized) {
+                            session.finish(report);
+                            continue;
                         }
+                        toast = Some(if stopped {
+                            render::text("convert_cancelled")
+                        } else {
+                            render::ready_text(&report)
+                        });
+                        break;
                     }
                 }
             }
         }
-        if finished_ok {
+        if let Some(message) = toast {
             self.converter = None;
-        }
-        if let Some((kind, msg)) = toast {
-            match kind {
-                atlas_model::overlay::ToastKind::Error => self.toast_error(msg),
-                atlas_model::overlay::ToastKind::Info => self.toast_info(msg),
-            }
+            self.toast_info(message);
         }
         if reload {
             self.reload_ext_registry();
@@ -525,7 +643,10 @@ impl App {
                 },
             )
             .await
-            .map_err(|error| format!("{error:#}"));
+            .map_err(|error| {
+                tracing::warn!("{} not installed: {error:#}", tool.name());
+                rust_i18n::t!("convert_engine_failed", engine = tool.name()).into_owned()
+            });
             let _ = tx.send(Event::PackageFinished(result));
             let _ = wake.send(BgResult::ConversionWake);
         });
@@ -580,17 +701,29 @@ impl App {
             .collect()
     }
 
-    fn toggle_ring_mode(&mut self) {
+    fn set_converter_mode(&mut self, mode: Mode) {
         if let Some(session) = self
             .converter
             .as_mut()
             .filter(|s| matches!(s.phase, Phase::Choosing))
         {
-            let next = match session.mode {
-                Mode::Convert => Mode::Actions,
-                Mode::Actions => Mode::Convert,
-            };
-            session.set_mode(next);
+            session.set_mode(mode);
+        }
+    }
+
+    /// Shows the first result in the focused pane, selected, and closes the sheet.
+    fn reveal_conversion(&mut self) {
+        let Some(Phase::Finished(report)) = self.converter.as_ref().map(|s| &s.phase) else {
+            return;
+        };
+        let Some(output) = report.outputs().into_iter().next() else {
+            return;
+        };
+        self.converter = None;
+        if let Some(folder) = output.parent().map(std::path::Path::to_path_buf) {
+            let pane = self.state.focused_tile;
+            self.pending_select = Some((pane, output));
+            self.navigate(pane, folder);
         }
     }
 
@@ -623,22 +756,10 @@ impl App {
             cancel: cancel.clone(),
             done: 0,
             total: sources.len(),
-            current: sources[0].clone(),
+            // One file at a time, in order.
+            active: sources.iter().take(1).cloned().collect(),
+            finished: Vec::new(),
         };
-        session.minimized = true;
-        let label = render::action_label(action);
-        let msg = if sources.len() == 1 {
-            let name = sources[0].file_name().unwrap_or_default().to_string_lossy();
-            rust_i18n::t!("ring_toast_starting_single", action = label, name = name).into_owned()
-        } else {
-            rust_i18n::t!(
-                "ring_toast_starting_multi",
-                action = label,
-                count = sources.len()
-            )
-            .into_owned()
-        };
-        self.toast_info(msg);
         self.rt.spawn_blocking(move || {
             let progress_tx = tx.clone();
             let progress_wake = wake.clone();
@@ -654,6 +775,9 @@ impl App {
                         total,
                         current: current.to_path_buf(),
                     });
+                    if let Some(next) = sources.get(done) {
+                        let _ = progress_tx.send(Event::Started(next.clone()));
+                    }
                     let _ = progress_wake.send(BgResult::ConversionWake);
                 },
             );
@@ -700,48 +824,48 @@ impl App {
             cancel: cancel.clone(),
             done: 0,
             total: sources.len(),
-            current: sources[0].clone(),
+            active: Vec::new(),
+            finished: Vec::new(),
         };
-        session.minimized = true;
-
-        let count = sources.len();
-        let msg = if count == 1 {
-            let name = sources[0].file_name().unwrap_or_default().to_string_lossy();
-            rust_i18n::t!(
-                "convert_toast_starting_single",
-                name = name,
-                ext = extension
-            )
-            .into_owned()
-        } else {
-            rust_i18n::t!(
-                "convert_toast_starting_multi",
-                count = count,
-                ext = extension
-            )
-            .into_owned()
-        };
-        self.toast_info(msg);
         self.rt.spawn_blocking(move || {
-            let report = match Plan::build_wheel(&sources, extension, settings, tools, &extra) {
-                Ok(plan) => convert::execute(&plan, &cancel, |done, total, current| {
-                    let _ = tx.send(Event::Progress {
-                        done,
-                        total,
-                        current: current.to_path_buf(),
-                    });
-                    let _ = wake.send(BgResult::ConversionWake);
-                }),
-                Err(error) => Report {
-                    outcomes: vec![Outcome::Failed {
-                        source: sources[0].clone(),
-                        error: format!("{error:#}"),
-                    }],
-                },
+            let send = |event| {
+                let _ = tx.send(event);
+                let _ = wake.send(BgResult::ConversionWake);
             };
-            let _ = tx.send(Event::Finished(report));
-            let _ = wake.send(BgResult::ConversionWake);
+            let report = match Plan::build_wheel(&sources, extension, settings, tools, &extra) {
+                Ok(plan) => convert::execute_with(
+                    &plan,
+                    &cancel,
+                    |source| send(Event::Started(source.to_path_buf())),
+                    |done, total, current| {
+                        send(Event::Progress {
+                            done,
+                            total,
+                            current: current.to_path_buf(),
+                        });
+                    },
+                ),
+                Err(error) => {
+                    let failed = |source: &PathBuf| Outcome::Failed {
+                        source: source.clone(),
+                        error: format!("{error:#}"),
+                    };
+                    Report {
+                        outcomes: sources.iter().map(failed).collect(),
+                    }
+                }
+            };
+            send(Event::Finished(report));
         });
+    }
+
+    /// Nothing can be made of these files, but they still go in an archive.
+    fn zip_instead(&mut self) {
+        let Some(session) = self.converter.take() else {
+            return;
+        };
+        let sources = session.sources.clone();
+        self.process_actions(vec![crate::input::action::Action::CompressToZip(sources)]);
     }
 
     fn dismiss_converter(&mut self) {
@@ -774,5 +898,28 @@ impl App {
                 let _ = wake.send(BgResult::ConversionWake);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActionSettings, Choice, Settings};
+
+    #[test]
+    fn a_saved_value_joins_the_usual_ones() {
+        let (mut settings, mut action) = (Settings::default(), ActionSettings::default());
+        assert_eq!(
+            Choice::Edge.values(&settings, &action),
+            (vec![0, 1280, 1920], 0)
+        );
+        action.edge = 2000;
+        assert_eq!(
+            Choice::ActionEdge.values(&settings, &action),
+            (vec![800, 1280, 1920, 2000, 2560, 3840], 3)
+        );
+        Choice::Edge.set(1920, &mut settings, &mut action);
+        assert_eq!(settings.max_edge, Some(1920));
+        Choice::Edge.set(0, &mut settings, &mut action);
+        assert_eq!(settings.max_edge, None);
     }
 }

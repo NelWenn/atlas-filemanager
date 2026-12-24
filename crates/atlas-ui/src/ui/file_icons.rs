@@ -4,7 +4,7 @@ use std::sync::Arc;
 use gpui::{img, AnyElement, Hsla, IntoElement, RenderImage, Styled};
 
 use crate::app::App;
-use crate::ui::icons::{file_type_icon, is_windows_theme};
+use crate::ui::icons::{file_type_icon, is_windows_theme, FileTypeIcon};
 use atlas_model::file_entry::FileKind;
 
 #[derive(Clone)]
@@ -68,7 +68,7 @@ impl FileIcon {
                 .size(crate::ui::rem_px(size))
                 .flex_none()
                 .into_any_element(),
-            Self::IconTexture(tex) => img(tex.for_size(crate::ui::BASE_PX * size))
+            Self::IconTexture(tex) => img(tex.for_size(size))
                 .size(crate::ui::rem_px(size))
                 .flex_none()
                 .into_any_element(),
@@ -170,7 +170,7 @@ impl App {
         if let Some(multi) = self.multi_res_icon_for_entry(kind, extension) {
             return FileIcon::IconTexture(IconTexture::Multi(multi));
         }
-        FileIcon::IconTexture(IconTexture::Multi(self.liquid_glass_icon(kind, extension)))
+        FileIcon::IconTexture(IconTexture::Multi(self.type_icon(kind, extension)))
     }
 
     pub(crate) fn file_icon_for_entry(
@@ -200,6 +200,10 @@ impl App {
             if let Some(tex) = self.shell_type_icon(path) {
                 return FileIcon::IconTexture(IconTexture::Multi(tex));
             }
+        }
+        if matches!(kind, FileKind::Dir) && self.folder_items(path) == Some(0) {
+            let empty = self.type_icons.get(FileTypeIcon::EmptyFolder);
+            return FileIcon::IconTexture(IconTexture::Multi(empty));
         }
         self.file_icon_fallback(kind, extension)
     }

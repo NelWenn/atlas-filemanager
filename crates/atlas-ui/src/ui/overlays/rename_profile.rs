@@ -1,39 +1,30 @@
-//! Rename-active-profile modal — an app-own overlay (scrim + panel + native
-//! input), like `create_tag`/`batch_rename`. We use our own overlay rather than a
-//! gpui-component `Dialog` because the Atlas Frost Glass theme makes the library
-//! dialog's `theme.overlay` backdrop transparent (the modal opened but was
-//! invisible). Keyboard focus is granted by the overlay-focus arbiter's claim for
-//! `overlay.renaming_profile`.
+//! Renames a profile. Its card also serves the connections, see `rename_remote`.
 
 use crate::app::App;
 use crate::input::action::Action;
+use crate::ui::{kit, rem_px};
 use gpui::prelude::*;
-use gpui::{
-    div, px, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Window,
-};
+use gpui::{div, AnyElement, Context, Div, Entity, FocusHandle, Focusable, Window};
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::InputState;
-use gpui_component::{h_flex, v_flex, ActiveTheme};
+use gpui_component::{ActiveTheme as _, Disableable as _};
 
 impl App {
     /// Ensure the rename input exists (seeded with the active profile name) and
     /// return it. Created here so the focus arbiter can claim it the same frame.
-    pub(crate) fn rename_profile_input(
+    fn rename_profile_input(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        let idx = self
-            .renaming_profile_idx
-            .unwrap_or(self.state.profiles.active_idx);
-        let name = self
-            .state
-            .profiles
-            .profiles
-            .get(idx)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| self.state.profiles.active().name.clone());
+        let profiles = &self.state.profiles;
+        let index = self.renaming_profile_idx.unwrap_or(profiles.active_idx);
+        let profile = profiles.profiles.get(index);
+        let name = &profile.unwrap_or_else(|| profiles.active()).name;
         self.rename_profile_input
-            .get_or_insert_with(|| crate::ui::text_input::single_line(window, cx, "", name))
+            .get_or_insert_with(|| {
+                crate::ui::text_input::single_line_selected(window, cx, "", name.clone())
+            })
             .clone()
     }
 
@@ -54,16 +45,14 @@ impl App {
         self.renaming_profile_idx = None;
     }
 
-    fn submit_rename_profile(&mut self, cx: &mut Context<Self>) {
-        if let Some(input) = self.rename_profile_input.clone() {
-            let value = input.read(cx).value().to_string();
-            let action = self
-                .renaming_profile_idx
-                .map_or(Action::RenameActiveProfile(value.clone()), |index| {
-                    Action::RenameProfile { index, name: value }
-                });
-            self.process_actions(vec![action]);
-        }
+    fn submit_rename_profile(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = typed_name(self.rename_profile_input.as_ref(), cx) else {
+            return;
+        };
+        self.process_actions(vec![match self.renaming_profile_idx {
+            Some(index) => Action::RenameProfile { index, name },
+            None => Action::RenameActiveProfile(name),
+        }]);
         self.close_rename_profile();
     }
 
@@ -72,117 +61,75 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (popover, fg, muted, border, accent, accent_fg) = {
-            let t = cx.theme();
-            (
-                t.popover,
-                t.popover_foreground,
-                t.muted_foreground,
-                t.border,
-                t.accent,
-                t.accent_foreground,
-            )
-        };
-        let view = cx.entity();
-        let focus = self.overlay_focus(cx);
         let input = self.rename_profile_input(window, cx);
-
-        let cancel_view = view.clone();
-        let save_view = view.clone();
-        let panel = v_flex()
-            .w(px(360.))
-            .bg(popover)
-            .text_color(fg)
-            .border_1()
-            .border_color(border)
-            .rounded_lg()
-            .shadow_lg()
-            .occlude()
-            .p_4()
-            .gap_3()
-            .track_focus(&focus)
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
-                match ev.keystroke.key.as_str() {
-                    "escape" => {
-                        this.close_rename_profile();
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    "enter" => {
-                        this.submit_rename_profile(cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    _ => {}
-                }
-            }))
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(rust_i18n::t!("profile_rename_title").to_string()),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(rust_i18n::t!("profile_rename_label").to_string()),
-                    )
-                    .child(crate::ui::text_input::bordered(&input)),
-            )
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("rename-profile-cancel")
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(border)
-                            .cursor_pointer()
-                            .hover(|h| h.bg(border))
-                            .child(rust_i18n::t!("profile_rename_cancel").to_string())
-                            .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
-                                cancel_view.update(cx, |this, cx| {
-                                    this.close_rename_profile();
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("rename-profile-save")
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(accent)
-                            .bg(accent)
-                            .text_color(accent_fg)
-                            .cursor_pointer()
-                            .child(rust_i18n::t!("profile_rename_save").to_string())
-                            .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
-                                save_view.update(cx, |this, cx| {
-                                    this.submit_rename_profile(cx);
-                                    cx.notify();
-                                });
-                            }),
-                    ),
-            );
-
-        self.overlay_scrim_custom(
-            "scrim-rename-profile",
-            view,
-            |this| this.close_rename_profile(),
-            focus,
-            panel.into_any_element(),
+        // The round face the sidebar gives to a profile, following what is typed.
+        let initial = input.read(cx).value().chars().find(|c| c.is_alphanumeric());
+        let theme = cx.theme();
+        let color = self.profile_color();
+        let face = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(rem_px(40.0))
+            .rounded_full()
+            .bg(color.unwrap_or(theme.accent))
+            .text_color(color.map_or(theme.accent_foreground, |_| gpui::white()))
+            .text_size(rem_px(18.0))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .children(initial.map(|initial| initial.to_uppercase().to_string()));
+        let title = rust_i18n::t!("profile_rename_title").to_string();
+        self.rename_dialog(
+            kit::dialog_header(face, title, "", cx),
+            &input,
+            Self::close_rename_profile,
+            Self::submit_rename_profile,
+            window,
             cx,
         )
     }
+
+    /// A name and nothing else to fill in.
+    pub(super) fn rename_dialog(
+        &mut self,
+        header: Div,
+        input: &Entity<InputState>,
+        close: fn(&mut Self),
+        submit: fn(&mut Self, &mut Window, &mut Context<Self>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let empty = typed_name(Some(input), cx).is_none();
+        let panel = kit::dialog("rename", 340.0, cx.reduce_motion(), window, cx)
+            .child(header)
+            .child(crate::ui::text_input::bordered(input))
+            .child(
+                kit::dialog_buttons()
+                    .child(
+                        Button::new("rename-confirm")
+                            .primary()
+                            .disabled(empty)
+                            .label(rust_i18n::t!("overlay_rename_action").to_string())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                submit(this, window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("rename-cancel")
+                            .label(rust_i18n::t!("overlay_cancel").to_string())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                close(this);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        self.modal("scrim-rename", panel, close, submit, cx)
+    }
+}
+
+/// What the field holds, unless it is blank.
+pub(super) fn typed_name(input: Option<&Entity<InputState>>, cx: &gpui::App) -> Option<String> {
+    let name = input?.read(cx).value().trim().to_string();
+    (!name.is_empty()).then_some(name)
 }

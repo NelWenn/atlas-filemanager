@@ -1,13 +1,13 @@
-//! Digital Grove Details policy, sharing Atlas's proven leaf canvas renderer.
-//! The model owns preferences; header, rows, rename and input share this projection.
-//! Resize follows the pointer directly. Reordering uses retained native springs.
+//! Where the columns of the Details view are.
+//! The model owns the preferences; header, rows, rename and input share this projection.
+//! Resizing follows the pointer directly, reordering glides on springs.
 
-use crate::app::{App, ColWidths, DetailsColumn};
+use crate::app::{App, ColWidths, DetailsColumn, COLUMN_MIN};
 use crate::ui::dg::table::{fit_columns, ColumnSpec};
-use crate::ui::views::details::{DetailsColumnLayout, DetailsRowLayout, CELL_PAD, ROW_NAME_X};
+use crate::ui::views::details::{DetailsColumnLayout, DetailsRowLayout, CELL_PAD, NAME_X};
 use atlas_model::clamp::ClampLenient;
 use atlas_model::pane::TabId;
-use gpui::{AnyElement, Context, SharedString, Window};
+use gpui::{SharedString, Window};
 use std::time::Instant;
 
 fn column_index(column: DetailsColumn) -> usize {
@@ -30,48 +30,44 @@ pub(crate) fn responsive_layout(
         1.0
     };
     let preferred = preferred.projected(available);
+    let minimum = COLUMN_MIN.map(|minimum| minimum * zoom);
+    let spec = |preferred, minimum, priority| ColumnSpec {
+        preferred,
+        minimum,
+        priority,
+    };
+    // The kind goes first, then the size: the name and the date are what one looks for.
+    // Spare room stays at the end, so dragging the name's divider is always effective.
     let [name, size, modified, type_w] = fit_columns(
         available,
         [
-            ColumnSpec {
-                preferred: preferred.name,
-                minimum: 120.0 * zoom,
-                priority: 3,
-            },
-            ColumnSpec {
-                preferred: preferred.size,
-                minimum: 46.0 * zoom,
-                priority: 2,
-            },
-            ColumnSpec {
-                preferred: preferred.modified,
-                minimum: 92.0 * zoom,
-                priority: 0,
-            },
-            ColumnSpec {
-                preferred: preferred.type_w,
-                minimum: 56.0 * zoom,
-                priority: 1,
-            },
-            // A wide pane preserves the user's anchored widths, as the original did.
-            // Spare room is trailing space, so dragging Name's divider stays effective.
+            spec(preferred.name, minimum[0], 3),
+            spec(preferred.size, minimum[1], 1),
+            spec(preferred.modified, minimum[2], 2),
+            spec(preferred.type_w, minimum[3], 0),
         ],
         4,
     );
     let mut x = name;
     let mut columns = Vec::with_capacity(3);
     for &column in order {
-        let w = match column {
-            DetailsColumn::Size => size,
-            DetailsColumn::Modified => modified,
-            DetailsColumn::Type => type_w,
+        let (w, readable) = match column {
+            DetailsColumn::Size => (size, minimum[1]),
+            DetailsColumn::Modified => (modified, minimum[2]),
+            DetailsColumn::Type => (type_w, minimum[3]),
         };
         if w > 0.0 {
-            columns.push(DetailsColumnLayout { column, x, w });
+            columns.push(DetailsColumnLayout {
+                column,
+                x,
+                w,
+                // Any narrower it would cut a size or a date: it goes altogether.
+                opacity: if w > readable * 0.95 { 1.0 } else { 0.0 },
+            });
         }
         x += w;
     }
-    let name_x = ROW_NAME_X * zoom;
+    let name_x = NAME_X * zoom;
     DetailsRowLayout {
         name_x,
         name_col_w: (name - name_x - CELL_PAD * zoom).max(0.0),
@@ -96,6 +92,24 @@ pub(crate) fn presented_layout(
     let _perf = crate::perf::span("details.layout.columns");
     let prefs = app.details_prefs_for(pane);
     let mut layout = responsive_layout(available, zoom, prefs.widths, &prefs.order);
+    for column in &mut layout.columns {
+        let key = format!("details-column-{}-{:?}", pane.0, column.column);
+        column.opacity = crate::ui::kit::glide(
+            SharedString::from(key),
+            column.opacity,
+            crate::ui::motion::TABLE_SPRING,
+            app.still(),
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+    }
+    layout.columns.retain(|column| column.opacity > 0.0);
+    // Once the last one has gone, the names take the whole line.
+    if layout.columns.is_empty() {
+        layout.name_col_w += available - layout.name_right;
+        layout.name_right = available;
+    }
     let state = window.use_keyed_state(
         SharedString::from(format!("details-column-motion-{}", pane.0)),
         cx,
@@ -115,9 +129,8 @@ pub(crate) fn presented_layout(
     let mut header = layout.clone();
     let active = state.update(cx, |state, _| {
         let now = Instant::now();
-        let direct = app.state.settings.disable_animations
-            || app.col_resize.is_some()
-            || (state.available - available).abs() > 0.01;
+        let direct =
+            app.still() || app.col_resize.is_some() || (state.available - available).abs() > 0.01;
         let mut active = false;
         for i in 0..3 {
             let mut target = layout
@@ -165,17 +178,6 @@ pub(crate) fn presented_layout(
     (layout, header)
 }
 
-impl App {
-    pub(crate) fn render_details_view_dg(
-        &mut self,
-        pane_id: TabId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.render_details_canvas(pane_id, window, cx)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,7 +185,7 @@ mod tests {
     #[test]
     fn proportions_scale_with_pane_and_survive_saved_preferences() {
         let mut widths = ColWidths::default();
-        widths.resize("name", 400.0, 1300.0);
+        widths.resize("name", DetailsColumn::DEFAULT_ORDER, 400.0, 1300.0);
         let restored: ColWidths =
             serde_json::from_str(&serde_json::to_string(&widths).unwrap()).unwrap();
         let full = restored.projected(1300.0);
@@ -197,9 +199,26 @@ mod tests {
     }
 
     #[test]
+    fn a_divider_trades_space_with_the_next_column_on_screen() {
+        let order = [
+            DetailsColumn::Modified,
+            DetailsColumn::Size,
+            DetailsColumn::Type,
+        ];
+        let before = ColWidths::default();
+        let mut after = before;
+        after.resize("name", order, before.name + 30.0, 650.0);
+        assert_eq!(after.modified, before.modified - 30.0);
+        assert_eq!((after.size, after.type_w), (before.size, before.type_w));
+        // The last column has only its left neighbour to trade with.
+        after.resize("type", order, before.type_w + 10.0, 650.0);
+        assert_eq!(after.size, before.size - 10.0);
+    }
+
+    #[test]
     fn collapse_preserves_custom_order_and_primary_gutter() {
         let layout = responsive_layout(
-            222.0,
+            286.0,
             1.0,
             ColWidths::default(),
             &[
@@ -208,11 +227,13 @@ mod tests {
                 DetailsColumn::Size,
             ],
         );
-        assert_eq!(layout.name_right, 120.0);
+        // Too narrow for four: the kind has closed, the rest keep their order.
+        assert_eq!(layout.name_right, COLUMN_MIN[0]);
         assert_eq!(layout.columns.len(), 2);
-        assert_eq!(layout.columns[0].column, DetailsColumn::Type);
+        assert_eq!(layout.columns[0].column, DetailsColumn::Modified);
         assert_eq!(layout.columns[1].column, DetailsColumn::Size);
-        assert_eq!(layout.columns[1].x + layout.columns[1].w, 222.0);
+        assert_eq!(layout.columns[1].x + layout.columns[1].w, 286.0);
+        assert!(layout.columns[1].opacity < layout.columns[0].opacity);
         assert_eq!(
             responsive_layout(
                 10.0,

@@ -140,7 +140,7 @@ pub(super) fn install(
                         let app = view.read(cx);
                         let tile = app.state.focused_tile;
                         app.state.preview.paths.get(&tile) == app.state.preview.result_paths.get(&tile)
-                            && matches!(app.state.preview.results.get(&tile), Some(PreviewResult::Document { blocks, .. }) if blocks == &["Hello Word & ZIP"])
+                            && matches!(app.state.preview.results.get(&tile), Some(PreviewResult::Markdown { source, .. }) if source == r"Hello Word \& ZIP")
                     })?;
                     if ready { break; }
                 }
@@ -156,7 +156,7 @@ pub(super) fn install(
                     cx.notify();
                 });
                 window.refresh(); window.draw(cx).clear(cx);
-                ensure!(view.read(cx).state.overlay.guide_coach.is_some_and(|coach| coach.step == 1), "Extension coach did not observe opening the manager");
+                ensure!(view.read(cx).state.settings.guide_done.iter().any(|id| id == "extensions"), "Extension coach did not observe opening the manager");
                 window.render_to_image()?.save(directory.join("extension-manager.png"))?;
                 view.update(cx, |app, cx| {
                     app.state.ext.show_manager = false;

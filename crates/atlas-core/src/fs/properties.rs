@@ -23,6 +23,7 @@ pub fn read_properties(path: &Path) -> PropertyRow {
             |n| n.to_string_lossy().into_owned(),
         ),
         path: path.to_path_buf(),
+        origin: None,
         kind,
         size: meta.filter(|m| m.is_file()).map(std::fs::Metadata::len),
         created: meta.and_then(|m| m.created().ok()),

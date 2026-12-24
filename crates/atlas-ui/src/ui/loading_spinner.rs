@@ -1,40 +1,49 @@
-use gpui::{canvas, point, px, AnyElement, Hsla, IntoElement, PathBuilder, Styled};
+use gpui::{canvas, point, px, AnyElement, ColorExt as _, Hsla, IntoElement, PathBuilder, Styled};
 use std::{sync::OnceLock, time::Instant};
 
-fn angle_degrees(seconds: f64) -> f32 {
-    (seconds * 350.0).rem_euclid(360.0) as f32
+const SPOKES: u16 = 8;
+const TURNS_PER_SECOND: f64 = 1.25;
+
+/// How strongly a spoke shows. Each lights up in turn, then fades until the next one.
+fn strength(seconds: f64, spoke: u16) -> f32 {
+    let place = f64::from(spoke) / f64::from(SPOKES);
+    let since_lit = (seconds * TURNS_PER_SECOND - place).rem_euclid(1.0) as f32;
+    0.18 + 0.72 * (1.0 - since_lit).powi(2)
 }
 
-/// A monotonic clock determines orientation; no per-frame angle is accumulated.
+/// Wheel of spokes that light up clockwise. A monotonic clock says where it is, so every
+/// wheel turns in step and a stall never makes it jump back.
 pub(crate) fn loading_spinner(color: Hsla, animate: bool) -> AnyElement {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     let epoch = *EPOCH.get_or_init(Instant::now);
     canvas(
         |_, _, _| (),
-        move |bounds, _, window, _cx| {
-            let angle = if animate {
-                angle_degrees(epoch.elapsed().as_secs_f64())
+        move |bounds, (), window, _cx| {
+            let seconds = if animate {
+                epoch.elapsed().as_secs_f64()
             } else {
                 0.0
-            }
-            .to_radians();
-            let radius = f32::from(bounds.size.width.min(bounds.size.height)) * 0.38;
-            let center = bounds.center();
-            let mut arc = PathBuilder::stroke(px(1.5));
-            for segment in 0..=32 {
-                let t = angle + segment as f32 / 32.0 * std::f32::consts::TAU * 0.75;
-                let point = point(
-                    center.x + px(radius * t.cos()),
-                    center.y + px(radius * t.sin()),
-                );
-                if segment == 0 {
-                    arc.move_to(point);
-                } else {
-                    arc.line_to(point);
+            };
+            let side = bounds.size.width.min(bounds.size.height);
+            let (inner, outer, half) = (side * 0.21, side * 0.42, side * 0.052);
+            for spoke in 0..SPOKES {
+                let turn = f32::from(spoke) / f32::from(SPOKES) - 0.25;
+                let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
+                // `along` runs from the centre outwards, `across` to its side.
+                let at = |along, across| {
+                    bounds.center() + point(along * cos - across * sin, along * sin + across * cos)
+                };
+                let cap = point(half, half);
+                let mut bar = PathBuilder::fill();
+                bar.move_to(at(inner, -half));
+                bar.line_to(at(outer, -half));
+                bar.arc_to(cap, px(0.0), false, true, at(outer, half));
+                bar.line_to(at(inner, half));
+                bar.arc_to(cap, px(0.0), false, true, at(inner, -half));
+                bar.close();
+                if let Ok(path) = bar.build() {
+                    window.paint_path(path, color.opacity(strength(seconds, spoke)));
                 }
-            }
-            if let Ok(path) = arc.build() {
-                window.paint_path(path, color);
             }
             if animate {
                 window.request_animation_frame();
@@ -48,12 +57,16 @@ pub(crate) fn loading_spinner(color: Hsla, animate: bool) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn absolute_rotation_is_350_degrees_per_second_and_wraps_after_stalls() {
-        assert_eq!(angle_degrees(0.0), 0.0);
-        assert_eq!(angle_degrees(1.0), 350.0);
-        assert_eq!(angle_degrees(2.0), 340.0);
-        assert_eq!(angle_degrees(360.0), 0.0);
-        assert!((angle_degrees(10.25) - 347.5).abs() < 0.001);
+    fn spokes_light_up_in_turn_and_wrap_after_stalls() {
+        let turn = 1.0 / TURNS_PER_SECOND;
+        let step = turn / f64::from(SPOKES);
+        assert!((strength(0.0, 0) - 0.9).abs() < 0.001);
+        // The next spoke is the dimmest one just before its turn, then the brightest.
+        assert!(strength(step * 0.99, 1) < 0.2);
+        assert!((strength(step, 1) - 0.9).abs() < 0.001);
+        assert!(strength(step, 0) < strength(step, 1));
+        assert!((strength(turn * 1000.25, 5) - strength(turn * 0.25, 5)).abs() < 0.001);
     }
 }

@@ -47,6 +47,25 @@ mod exclusion_tests {
     }
 }
 
+/// What the column after an item shows: a folder, or an archive opened like one.
+fn next_column(entry: &atlas_model::file_entry::FileEntry) -> Option<Location> {
+    let path = entry.path();
+    if entry.kind() == atlas_model::file_entry::FileKind::Dir {
+        Some(match entry.archive_root() {
+            Some(archive) => Location::Archive {
+                archive,
+                inner: path,
+            },
+            None => Location::Directory(path),
+        })
+    } else {
+        atlas_core::fs::archive::is_archive_path(&path).then(|| Location::Archive {
+            archive: path,
+            inner: PathBuf::new(),
+        })
+    }
+}
+
 impl App {
     /// Read created/accessed stamps for a pane grouped by those dates. The
     /// compact entry only keeps its modification time, and a stat per file must
@@ -218,12 +237,11 @@ impl App {
     /// know about; an empty placeholder is inserted immediately to avoid re-querying
     /// the same paths every frame while the worker's answer is in flight.
     pub(crate) fn sync_selection_tags(&mut self) {
-        let unknown: Vec<PathBuf> = self
-            .state
-            .selected_paths()
-            .into_iter()
-            .filter(|p| !self.state.tag_cache.knows(p))
-            .collect();
+        self.request_tags(self.state.selected_paths());
+    }
+
+    pub(crate) fn request_tags(&mut self, mut unknown: Vec<PathBuf>) {
+        unknown.retain(|p| !self.state.tag_cache.knows(p));
         if unknown.is_empty() {
             return;
         }
@@ -366,14 +384,14 @@ impl App {
                         .and_then(|provider| provider.list(&inner).ok())
                         .unwrap_or_default();
                     atlas_core::fs::list::sort_entries(&mut entries, &col, &dir, folder_order);
-                    entries
+                    Ok(entries)
                 })
                 .await
-                .unwrap_or_default()
+                .unwrap_or_else(|_| Ok(Vec::new()))
             } else {
                 list_dir(&p, show_hidden, col, dir, folder_order)
                     .await
-                    .unwrap_or_default()
+                    .map_err(|error| error.to_string())
             };
 
             let _ = tx.send(BgResult::TreeListed {
@@ -386,31 +404,18 @@ impl App {
 
     /// Select an item in a Miller column: focus that column, truncate deeper
     /// columns, and (for a folder) open a new child column.
-    pub(crate) fn miller_select(
-        &mut self,
-        tile: TileId,
-        column: usize,
-        idx: usize,
-        shift: bool,
-        ctrl: bool,
-    ) {
-        self.activate_tab(tile);
+    pub(crate) fn miller_select(&mut self, tile: TileId, column: usize, idx: usize) {
         let entry = self
             .state
             .tab_states
             .get(&tile)
             .and_then(|ts| ts.miller.columns.get(column))
-            .and_then(|c| c.entries.get(idx))
-            .map(|e| (e.path(), e.kind().clone(), e.archive_root().clone()));
-        let Some((path, kind, archive_root)) = entry else {
+            .and_then(|c| c.entries.get(idx));
+        let Some(next_child_loc) = entry.map(next_column) else {
             return;
         };
-        let before_snapshot = (!shift && !ctrl)
-            .then(|| self.capture_miller_snapshot(tile))
-            .flatten();
-        let before_effective = (!shift && !ctrl)
-            .then(|| self.effective_pane_location(tile))
-            .flatten();
+        let before_snapshot = self.capture_miller_snapshot(tile);
+        let before_effective = self.effective_pane_location(tile);
         let before_locations: Vec<Location> = self
             .state
             .tab_states
@@ -438,30 +443,8 @@ impl App {
             if !visible.contains(&idx) {
                 return;
             }
-            col.selection.select(idx, &visible, shift, ctrl);
-            // Modifier selection must not navigate or discard deeper columns.
-            if shift || ctrl {
-                return;
-            }
+            col.selection.select(idx, &visible, false, false);
             ts.selection.scroll_to_selected = true;
-            let next_child_loc = if kind == atlas_model::file_entry::FileKind::Dir {
-                Some(if let Some(archive) = archive_root {
-                    // Dir inside an archive — navigate as virtual path.
-                    Location::Archive {
-                        archive,
-                        inner: path.clone(),
-                    }
-                } else {
-                    Location::Directory(path.clone())
-                })
-            } else if atlas_core::fs::archive::is_archive_path(&path) {
-                Some(Location::Archive {
-                    archive: path.clone(),
-                    inner: std::path::PathBuf::new(),
-                })
-            } else {
-                None
-            };
 
             let (child_to_load, keep_scroll_through) = match next_child_loc {
                 Some(child_loc)
@@ -534,6 +517,49 @@ impl App {
         self.dirty_panes.insert(tile);
     }
 
+    /// Closes the columns of a folder that is gone. When it was only renamed, it is still the
+    /// one selected: its column opens again under the new name.
+    pub(crate) fn close_lost_columns(&mut self, tile: TileId) {
+        let Some(ts) = self.state.tab_states.get_mut(&tile) else {
+            return;
+        };
+        if let Some(parent) = ts.miller.close_lost() {
+            self.settle_column(tile, parent);
+        }
+    }
+
+    /// Beside the active column stands the one folder chosen in it, like in the Finder, and
+    /// nothing when several items are chosen or none.
+    pub(crate) fn settle_columns(&mut self, tile: TileId) {
+        let tab = self.tab_data_for(tile);
+        if tab.is_some_and(|tab| tab.view_mode == atlas_model::settings::ViewMode::Miller) {
+            if let Some(ts) = self.state.tab_states.get(&tile) {
+                self.settle_column(tile, ts.miller.focused);
+            }
+        }
+    }
+
+    fn settle_column(&mut self, tile: TileId, index: usize) {
+        let Some(ts) = self.state.tab_states.get_mut(&tile) else {
+            return;
+        };
+        let Some(column) = ts.miller.columns.get(index) else {
+            return;
+        };
+        let mut chosen = column.selection.selected.iter().copied();
+        if let (Some(only), None) = (chosen.next(), chosen.next()) {
+            let wanted = column.entries.get(only).and_then(next_column);
+            let beside = ts.miller.columns.get(index + 1);
+            if beside.map(|beside| &beside.location) != wanted.as_ref() {
+                self.miller_select(tile, index, only);
+            }
+        } else {
+            ts.miller.columns.truncate(index + 1);
+            self.miller_scroll_handles
+                .retain(|(pane, column), _| *pane != tile || *column <= index);
+        }
+    }
+
     /// When the pane is in Miller view, the live selection is the focused
     /// column's — not `ts.selection` (which tracks the hidden flat listing).
     /// Returns `None` for non-Miller panes so callers fall through to the flat path.
@@ -600,8 +626,10 @@ impl App {
         {
             col.selection.navigate(next, &visible, extend, ctrl, None);
         }
-        if !extend && !ctrl {
-            self.miller_select(tile, column, next, false, false);
+        if extend || ctrl {
+            self.settle_columns(tile);
+        } else {
+            self.miller_select(tile, column, next);
         }
         if let Some(ts) = self.state.tab_states.get_mut(&tile) {
             ts.selection.scroll_to_selected = true;
@@ -637,7 +665,7 @@ impl App {
         };
         if let (Some(ci), Some(cur)) = (ci, cur) {
             if !extend && !ctrl {
-                self.miller_select(tile, ci, cur, false, false);
+                self.miller_select(tile, ci, cur);
             }
             if let Some(ts) = self.state.tab_states.get_mut(&tile) {
                 ts.selection.scroll_to_selected = true;
@@ -709,7 +737,7 @@ impl App {
                     col.selection.navigate(cursor, &visible, extend, ctrl, None);
                 }
                 if !extend && !ctrl {
-                    self.miller_select(tile, ci, cursor, false, false);
+                    self.miller_select(tile, ci, cursor);
                 }
                 if let Some(ts) = self.state.tab_states.get_mut(&tile) {
                     ts.selection.scroll_to_selected = true;
@@ -889,7 +917,7 @@ impl App {
         true
     }
 
-    /// Enter in Tree view: open file or toggle folder expand.
+    /// Enter in Tree view: open the file or go into the folder.
     pub(crate) fn tree_open_cursor(&mut self) -> bool {
         let tile = self.state.focused_tile;
         let is_tree = self
@@ -898,42 +926,18 @@ impl App {
         if !is_tree {
             return false;
         }
-        enum OpenCursor {
-            Toggle(std::path::PathBuf),
-            OpenFile(std::path::PathBuf, Option<std::path::PathBuf>),
-            None,
-        }
-        let action = {
-            let Some(ts) = self.state.tab_states.get_mut(&tile) else {
-                return true;
-            };
-            let cur = ts.selection.keyboard_cursor.unwrap_or(0);
+        let target = self.state.tab_states.get_mut(&tile).and_then(|ts| {
+            let cursor = ts.selection.keyboard_cursor.unwrap_or(0);
             let rows = ts.visible_tree_rows();
-            if let Some((entry, _, _, _)) = rows.get(cur) {
-                if entry.kind() == atlas_model::file_entry::FileKind::Dir {
-                    OpenCursor::Toggle(entry.path())
-                } else {
-                    OpenCursor::OpenFile(entry.path(), entry.archive_root())
-                }
-            } else {
-                OpenCursor::None
+            let (entry, ..) = rows.get(cursor)?;
+            Some((entry.path(), entry.kind(), entry.archive_root()))
+        });
+        match target {
+            Some((path, atlas_model::file_entry::FileKind::Dir, _)) => {
+                self.navigate_entry(tile, path);
             }
-        };
-
-        match action {
-            OpenCursor::Toggle(path) => {
-                self.mutate_tab(tile, |ts| ts.tree.toggle_expand(&path));
-                let needs_fetch = self.state.tab_states.get(&tile).is_some_and(|ts| {
-                    !ts.tree.children.contains_key(&path) && ts.tree.is_expanded(&path)
-                });
-                if needs_fetch {
-                    self.spawn_list_tree(tile, path);
-                }
-            }
-            OpenCursor::OpenFile(path, archive_root) => {
-                self.activate_file_path(tile, path, archive_root);
-            }
-            OpenCursor::None => {}
+            Some((path, _, archive_root)) => self.activate_file_path(tile, path, archive_root),
+            None => {}
         }
         true
     }
@@ -1088,10 +1092,15 @@ impl App {
         dest: PathBuf,
     ) {
         let affected = self.affected_tabs_for_path(&dest);
-        let (op_id, cancel) = self
-            .state
-            .ops
-            .start_op_labeled(items.len(), rust_i18n::t!("fs_sync_extracting").to_string());
+        let Some((_, first)) = items.first() else {
+            return;
+        };
+        let (op_id, cancel) = self.begin_op(
+            atlas_model::ops::OpKind::Extract,
+            first,
+            items.len(),
+            Some(&dest),
+        );
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let _ = tokio::task::spawn_blocking(move || {
@@ -1204,9 +1213,15 @@ impl App {
                 affected = self.affected_tabs_for_path(dest);
             }
         }
-        let (op_id, cancel) = self.state.ops.start_op_labeled(
+        let dest = match &mode {
+            ArchiveExtractMode::Directory(dest) => Some(dest.as_path()),
+            _ => archives[0].parent(),
+        };
+        let (op_id, cancel) = self.begin_op(
+            atlas_model::ops::OpKind::Extract,
+            &archives[0],
             archives.len(),
-            rust_i18n::t!("fs_sync_extracting").to_string(),
+            dest,
         );
         let tx = self.tx.clone();
         self.rt.spawn(async move {

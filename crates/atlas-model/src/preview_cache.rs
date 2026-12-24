@@ -2,7 +2,8 @@ use crate::layout_tree::TileId;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-pub const MULTI_PREVIEW_LIMIT: usize = 12;
+/// Pictures shown for several selected items: a small stack.
+pub const MULTI_PREVIEW_LIMIT: usize = 3;
 pub const DIR_PREVIEW_LIMIT: usize = 200;
 
 #[derive(Debug, Clone)]
@@ -226,6 +227,7 @@ impl PreviewState {
     pub fn clear_all(&mut self) {
         self.paths.clear();
         self.results.clear();
+        self.result_paths.clear();
         self.multi.clear();
         self.metadata.clear();
     }

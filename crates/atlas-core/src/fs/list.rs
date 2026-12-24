@@ -1,4 +1,4 @@
-use atlas_model::file_entry::{FileEntry, FileKind, SortColumn, SortDir};
+use atlas_model::file_entry::{unaccented, FileEntry, FileKind, SortColumn, SortDir};
 use atlas_model::pane::FolderOrder;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -70,15 +70,16 @@ fn natural_cmp_ascii(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     (a.len() - i).cmp(&(b.len() - j))
 }
 
-/// Unicode default case folding with unsigned natural numeric ordering. Runs
-/// larger than u64 remain correctly ordered without overflowing or allocating.
+/// Unicode default case folding with unsigned natural numeric ordering, accented letters
+/// among their plain ones. Runs larger than u64 remain correctly ordered without overflowing
+/// or allocating.
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     if a.is_ascii() && b.is_ascii() {
         return natural_cmp_ascii(a.as_bytes(), b.as_bytes());
     }
     use std::cmp::Ordering;
-    let mut a = a.case_fold().peekable();
-    let mut b = b.case_fold().peekable();
+    let mut a = unaccented(a.case_fold()).peekable();
+    let mut b = unaccented(b.case_fold()).peekable();
     loop {
         match (a.peek().copied(), b.peek().copied()) {
             (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
@@ -572,6 +573,35 @@ pub fn folder_hover_stats(path: &Path) -> Option<FolderHoverStats> {
     })
 }
 
+/// Whether a listing shows this entry.
+pub fn is_listed(entry: &std::fs::DirEntry, show_hidden: bool) -> bool {
+    if show_hidden || crate::vault::is_private_path(&entry.path()) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // The directory scan already returned these attributes: no extra disk access.
+        if entry
+            .metadata()
+            .is_ok_and(|meta| meta.file_attributes() & (0x2 | 0x4) != 0)
+        {
+            return false;
+        }
+    }
+    !entry.file_name().to_string_lossy().starts_with('.')
+}
+
+/// How many items a listing of `path` would show, without building the listing.
+pub fn count_items(path: &Path, show_hidden: bool) -> Option<u32> {
+    let count = std::fs::read_dir(path)
+        .ok()?
+        .flatten()
+        .filter(|entry| is_listed(entry, show_hidden))
+        .count();
+    Some(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
 pub fn sort_entries(
     entries: &mut [FileEntry],
     col: &SortColumn,
@@ -590,6 +620,8 @@ pub fn sort_entries(
     } else {
         Vec::new()
     };
+
+    let names: Vec<_> = entries.iter().map(FileEntry::shown_name).collect();
 
     let cmp_indices = |ai: usize, bi: usize| {
         let a = &entries[ai];
@@ -612,13 +644,13 @@ pub fn sort_entries(
         }
 
         let ord = match col {
-            SortColumn::Name => natural_cmp(&a.name, &b.name),
+            SortColumn::Name => natural_cmp(&names[ai], &names[bi]),
             SortColumn::Size => a.size().cmp(&b.size()),
             SortColumn::Modified => a.modified.cmp(&b.modified),
             SortColumn::Extension | SortColumn::Kind => exts[ai].cmp(&exts[bi]),
         }
-        .then_with(|| natural_cmp(&a.name, &b.name))
-        .then_with(|| a.name.cmp(&b.name))
+        .then_with(|| natural_cmp(&names[ai], &names[bi]))
+        .then_with(|| names[ai].cmp(&names[bi]))
         // Branch view flattens many directories, hence identical names are common.
         // So to make the order deterministic we also sort by the full path.
         .then_with(|| a.path().cmp(&b.path()));
@@ -654,6 +686,47 @@ pub fn sort_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usual_folders_are_sorted_under_the_name_shown_on_screen() {
+        let home = Path::new("/of-someone");
+        atlas_model::file_entry::name_places([
+            (home.join("Downloads"), "Téléchargements".to_string()),
+            (home.join("Desktop"), "Bureau".to_string()),
+        ]);
+        let mut entries: Vec<_> = ["Desktop", "Downloads", "Avril", "Été", "Projets"]
+            .map(|name| {
+                FileEntry::from(atlas_model::file_entry::FileEntryData {
+                    name: name.into(),
+                    path: home.join(name),
+                    kind: FileKind::Dir,
+                    size: None,
+                    modified: None,
+                    _is_hidden: false,
+                    _is_symlink: false,
+                    archive_root: None,
+                    recycle_info: None,
+                })
+            })
+            .into();
+        let order = FolderOrder::Mixed;
+        sort_entries(&mut entries, &SortColumn::Name, &SortDir::Asc, order);
+        let names: Vec<_> = entries.iter().map(FileEntry::shown_name).collect();
+        let expected = ["Avril", "Bureau", "Été", "Projets", "Téléchargements"];
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn counted_items_match_what_the_listing_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", ".hidden"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
+        assert_eq!(count_items(dir.path(), false), Some(3));
+        assert_eq!(count_items(dir.path(), true), Some(4));
+        assert_eq!(count_items(&dir.path().join("gone"), false), None);
+    }
 
     #[test]
     fn three_folder_orders_respect_ascending_and_descending_sort() {
@@ -766,6 +839,8 @@ mod tests {
         );
         assert_eq!(natural_cmp("Straße2", "STRASSE2"), Equal);
         assert_eq!(natural_cmp("Σ1", "ς1"), Equal);
+        assert_eq!(natural_cmp("Économie 2", "Economie 10"), Less);
+        assert_eq!(natural_cmp("été", "Zoo"), Less);
     }
 
     #[test]

@@ -122,10 +122,10 @@ pub(crate) fn install(
                     ready = handle.update(cx, |_, window, cx| -> anyhow::Result<bool> {
                         window.refresh(); window.draw(cx).clear(cx);
                         let app = view.read(cx);
-                        if let Some(session) = &app.converter {
-                            if let Phase::Finished(report) = &session.phase { anyhow::bail!("{case}: {:?}", report.errors()); }
-                            Ok(false)
-                        } else { Ok(true) }
+                        let Some(Phase::Finished(report)) = app.converter.as_ref().map(|session| &session.phase) else { return Ok(false) };
+                        ensure!(report.errors().is_empty(), "{case}: {:?}", report.errors());
+                        view.update(cx, |app, _| app.converter = None);
+                        Ok(true)
                     })??;
                     if ready { break; }
                 }

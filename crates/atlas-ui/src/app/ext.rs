@@ -78,6 +78,7 @@ impl App {
                 if show {
                     self.reload_ext_registry();
                 }
+                self.state.ext.details = None;
                 self.state.ext.show_manager = show;
             }
             ExtAction::Run { ext_id, cmd_id } => self.start_ext_command(&ext_id, &cmd_id),
@@ -116,16 +117,10 @@ impl App {
                     self.stop_cloud_extension(true);
                     return;
                 }
-                if let Err(e) = atlas_core::ext::install::uninstall(&id) {
-                    self.state.ext.last_error = Some(e.to_string());
-                } else {
-                    self.state.ext.enabled.remove(&id);
-                    self.reload_ext_registry();
-                }
+                self.remove_extension(&id);
             }
             ExtAction::FetchRegistry => {
                 self.state.ext.remote_loading = true;
-                self.state.ext.last_error = None;
                 let tx = self.tx.clone();
                 self.rt.spawn(async move {
                     let result = atlas_core::ext::marketplace::fetch_registry()
@@ -140,8 +135,7 @@ impl App {
                 download_url,
                 sha256,
             } => {
-                self.state.ext.installing.insert(id.clone());
-                self.state.ext.last_error = None;
+                self.state.ext.busy.insert(id.clone());
                 let tx = self.tx.clone();
                 self.rt.spawn(async move {
                     let result = async {
@@ -163,8 +157,20 @@ impl App {
         }
     }
 
+    fn remove_extension(&mut self, id: &str) {
+        let name = self.extension_name(id);
+        if let Err(error) = atlas_core::ext::install::uninstall(id) {
+            tracing::warn!("extension {id} not removed: {error:#}");
+            self.toast_error(rust_i18n::t!("ext_uninstall_failed", name = name).into_owned());
+            return;
+        }
+        self.state.ext.enabled.remove(id);
+        self.reload_ext_registry();
+    }
+
     #[cfg(feature = "provider-host")]
     fn stop_cloud_extension(&mut self, uninstall: bool) {
+        self.state.ext.busy.insert("cloud".into());
         let cloud = self.cloud_tx.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -186,23 +192,19 @@ impl App {
 
     #[cfg(feature = "provider-host")]
     pub(crate) fn complete_cloud_shutdown(&mut self, uninstall: bool, result: Result<(), String>) {
+        self.state.ext.busy.remove("cloud");
         if let Err(error) = result {
-            self.state.ext.last_error = Some(format!(
-                "Cloud shutdown could not be confirmed; the extension was kept: {error}"
-            ));
+            tracing::warn!("cloud shutdown not confirmed, extension kept: {error}");
+            self.toast_error(rust_i18n::t!("ext_cloud_stop_failed").into_owned());
             return;
         }
         self.state.cloud.ready = false;
         if uninstall {
-            if let Err(error) = atlas_core::ext::install::uninstall("cloud") {
-                self.state.ext.last_error = Some(error.to_string());
-                return;
-            }
-            self.state.ext.enabled.remove("cloud");
+            self.remove_extension("cloud");
         } else {
             self.state.ext.enabled.insert("cloud".into(), false);
+            self.reload_ext_registry();
         }
-        self.reload_ext_registry();
     }
 
     /// Handle background results for the marketplace (called from `bg.rs`).
@@ -219,24 +221,30 @@ impl App {
                 self.state.ext.remote = Some(list);
                 self.state.ext.marketplace_visible = 40;
             }
-            Err(e) => {
-                self.state.ext.last_error = Some(format!("Marketplace: {e}"));
-            }
+            // The store page says that it cannot be reached.
+            Err(e) => tracing::warn!("extension store: {e}"),
         }
     }
 
     /// Handle background result for a remote-install (called from `bg.rs`).
     pub(crate) fn handle_ext_remote_installed(&mut self, id: String, result: Result<(), String>) {
-        self.state.ext.installing.remove(&id);
+        self.state.ext.busy.remove(&id);
         match result {
-            Ok(()) => {
-                self.state.ext.feedback =
-                    Some(rust_i18n::t!("ext_installed", id = &id).to_string());
-                self.reload_ext_registry();
-            }
+            Ok(()) => self.announce_extension(&id),
             Err(e) => {
-                self.state.ext.last_error = Some(format!("{id}: {e}"));
+                tracing::warn!("extension {id} not installed: {e}");
+                let name = self.extension_name(&id);
+                self.toast_error(rust_i18n::t!("ext_get_failed", name = name).into_owned());
             }
+        }
+    }
+
+    /// The sheet shows by itself what has just been installed; otherwise say it.
+    fn announce_extension(&mut self, id: &str) {
+        self.reload_ext_registry();
+        if !self.state.ext.show_manager {
+            let name = self.extension_name(id);
+            self.toast_info(rust_i18n::t!("ext_installed", id = name).into_owned());
         }
     }
 
@@ -244,12 +252,12 @@ impl App {
     pub(crate) fn handle_ext_local_installed(&mut self, result: Result<String, String>) {
         match result {
             Ok(id) => {
-                self.state.ext.feedback =
-                    Some(rust_i18n::t!("ext_installed", id = &id).to_string());
-                self.reload_ext_registry();
+                self.announce_extension(&id);
+                self.state.ext.details = Some(id);
             }
             Err(e) => {
-                self.state.ext.last_error = Some(e);
+                tracing::warn!("extension not installed: {e}");
+                self.toast_error(rust_i18n::t!("ext_file_failed").into_owned());
             }
         }
     }
@@ -333,8 +341,11 @@ impl App {
     ) {
         let failed = error.is_some();
         if let Some(e) = error {
-            self.state.ext.last_error = Some(format!("{ext_id}: {e}"));
             tracing::warn!("extension {ext_id} command failed: {e}");
+            let name = self.extension_name(&ext_id);
+            self.toast_error(
+                rust_i18n::t!("ext_command_failed", name = name, error = e).into_owned(),
+            );
         }
 
         // If the extension generated a mapping file (like an icon theme), cache it.
@@ -352,7 +363,7 @@ impl App {
             // Reset to default Liquid Glass icons.
             self.persist_icon_selection(std::collections::HashMap::new());
             icons_changed = true;
-            self.state.ext.feedback = Some(rust_i18n::t!("icons_reset_default").to_string());
+            self.toast_info(rust_i18n::t!("icons_reset_default").into_owned());
         } else if mappings_path.exists() {
             #[allow(clippy::disallowed_methods)] // reason: small JSON read on command completion
             let contents = std::fs::read_to_string(&mappings_path);
@@ -364,9 +375,7 @@ impl App {
                     // per-profile store) and apply it to the live icon cache.
                     self.persist_icon_selection(map);
                     icons_changed = true;
-                    let message = rust_i18n::t!("icons_theme_activated").to_string();
-                    self.toast_info(message.clone());
-                    self.state.ext.feedback = Some(message);
+                    self.toast_info(rust_i18n::t!("icons_theme_activated").into_owned());
                 }
             }
         }

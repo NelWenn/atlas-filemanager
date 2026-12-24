@@ -9,6 +9,21 @@ pub use nucleo::pattern::Pattern;
 use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Config, Matcher, Utf32Str};
 
+/// An apostrophe inside a word separates two words: people type the straight one, texts are
+/// written with the typographic one. At the start of a word it belongs to the syntax.
+fn parse(query: &str) -> Pattern {
+    let mut before = ' ';
+    let query: String = query
+        .chars()
+        .map(|c| {
+            let inside = matches!(c, '\'' | '’') && before.is_alphanumeric();
+            before = if inside { ' ' } else { c };
+            before
+        })
+        .collect();
+    Pattern::parse(&query, CaseMatching::Smart, Normalization::Smart)
+}
+
 pub struct FuzzyScorer {
     matcher: Matcher,
     /// Scratch buffer for `Utf32Str` conversion, reused across calls.
@@ -33,7 +48,7 @@ impl FuzzyScorer {
         if query.trim().is_empty() {
             return haystacks.into_iter().enumerate().map(|(i, _)| i).collect();
         }
-        let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+        let pattern = parse(query);
         let mut scored: Vec<(usize, u32)> = haystacks
             .into_iter()
             .enumerate()
@@ -56,7 +71,7 @@ impl FuzzyScorer {
         if query.trim().is_empty() {
             return haystacks.into_iter().map(|_| None).collect();
         }
-        let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+        let pattern = parse(query);
         haystacks
             .into_iter()
             .map(|hay| {
@@ -71,11 +86,7 @@ impl FuzzyScorer {
         if query.trim().is_empty() {
             return None;
         }
-        Some(Pattern::parse(
-            query,
-            CaseMatching::Smart,
-            Normalization::Smart,
-        ))
+        Some(parse(query))
     }
 
     /// Score a single haystack against a pre-compiled pattern without re-parsing.
@@ -135,6 +146,17 @@ mod tests {
         let items = ["beta", "alpha", "gamma"];
         assert_eq!(scorer.rank("", items), vec![0, 1, 2]);
         assert_eq!(scorer.rank("   ", items), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn either_apostrophe_finds_the_other() {
+        let mut scorer = FuzzyScorer::new();
+        let items = ["Date d’accès", "Date de création", "L'été.txt"];
+        assert_eq!(scorer.rank("d'accès", items), vec![0]);
+        assert_eq!(scorer.rank("date d’acc", items), vec![0]);
+        assert_eq!(scorer.rank("l’été", items), vec![2]);
+        // Still the syntax for "exactly this".
+        assert_eq!(scorer.rank("'créa", items), vec![1]);
     }
 
     #[test]

@@ -1,13 +1,15 @@
 use crate::app::App;
+use crate::ui::humanize::folder_name;
 use atlas_core::fs::transfer::{self, TransferPair};
 use atlas_model::layout_tree::{Tile, TileId};
 use atlas_model::ops::{
-    ConflictPolicy, Resolution, TransferConflictState, TransferKind, TransferOrigin,
+    ConflictPolicy, OpKind, Resolution, TransferConflictState, TransferKind, TransferOrigin,
     TransferRequest,
 };
 use atlas_model::overlay::{Toast, ToastKind};
 use atlas_model::undo::UndoEntry;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 /// A system clipboard read: its text, its files with the cut flag, and whether
 /// it answered at all (see `system_clipboard_replaced`).
@@ -87,40 +89,88 @@ mod gpui_clipboard_read_tests {
     }
 }
 
-/// Translate a typed per-item failure into user-facing text ("name: detail").
+/// What went wrong with one item, as a sentence that names it.
 pub(crate) fn op_error_text(err: &atlas_model::ops::OpError) -> String {
     use atlas_model::ops::OpErrorKind as K;
-    let detail = match &err.kind {
-        K::Gone => rust_i18n::t!("op_err_gone").into_owned(),
-        K::TrashUnsupported => rust_i18n::t!("op_err_trash_unsupported").into_owned(),
-        K::PermissionDenied => rust_i18n::t!("op_err_permission").into_owned(),
-        K::InUse => rust_i18n::t!("op_err_in_use").into_owned(),
-        K::DiskFull => rust_i18n::t!("op_err_disk_full").into_owned(),
-        K::PathTooLong => rust_i18n::t!("op_err_path_too_long").into_owned(),
-        K::NetworkUnreachable => rust_i18n::t!("op_err_network").into_owned(),
-        K::AlreadyExists => rust_i18n::t!("op_err_already_exists").into_owned(),
-        K::SelfNested => rust_i18n::t!("op_err_self_nested").into_owned(),
-        K::SelfOverwrite => rust_i18n::t!("op_err_self_overwrite").into_owned(),
-        K::ReplaceFailed(d) => rust_i18n::t!("op_err_replace_failed", detail = d).into_owned(),
+    let name = folder_name(&err.path);
+    let text = match &err.kind {
+        K::Gone => rust_i18n::t!("op_err_gone", name = name),
+        K::TrashUnsupported => rust_i18n::t!("op_err_trash_unsupported", name = name),
+        K::PermissionDenied => rust_i18n::t!("op_err_permission", name = name),
+        K::InUse => rust_i18n::t!("op_err_in_use", name = name),
+        K::DiskFull => rust_i18n::t!("op_err_disk_full", name = name),
+        K::PathTooLong => rust_i18n::t!("op_err_path_too_long", name = name),
+        K::NetworkUnreachable => rust_i18n::t!("op_err_network", name = name),
+        K::AlreadyExists => rust_i18n::t!("op_err_already_exists", name = name),
+        K::SelfNested => rust_i18n::t!("op_err_self_nested", name = name),
+        K::SelfOverwrite => rust_i18n::t!("op_err_self_overwrite", name = name),
+        K::ReplaceFailed(d) => rust_i18n::t!("op_err_replace_failed", name = name, detail = d),
         K::SourceNotRemoved(d) => {
-            rust_i18n::t!("op_err_source_not_removed", detail = d).into_owned()
+            rust_i18n::t!("op_err_source_not_removed", name = name, detail = d)
         }
         K::NotEnoughSpace { needed, free } => {
-            rust_i18n::t!("op_err_disk_space", needed = needed, free = free).into_owned()
+            rust_i18n::t!(
+                "op_err_disk_space",
+                name = name,
+                needed = needed,
+                free = free
+            )
         }
-        K::RepeatedAbort => rust_i18n::t!("op_err_repeated_abort").into_owned(),
-        K::Cancelled => rust_i18n::t!("op_cancelled").into_owned(),
-        K::Msg(s) => s.clone(),
-    };
-    let name = err
-        .path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if name.is_empty() {
-        detail
+        K::RepeatedAbort => rust_i18n::t!("op_err_repeated_abort", name = name),
+        K::Cancelled => rust_i18n::t!("op_cancelled"),
+        K::Msg(s) => s.into(),
+    }
+    .into_owned();
+    // A translation may leave the name out, and a system message always does.
+    if text.contains(&name) {
+        text
     } else {
-        format!("{name}: {detail}")
+        format!("{name}: {text}")
+    }
+}
+
+/// One reason as it stands; several as how many, then the first of them.
+pub(crate) fn op_failure_text(reasons: &[String]) -> String {
+    let first = reasons.first().map_or("", String::as_str);
+    if reasons.len() == 1 {
+        first.to_string()
+    } else {
+        rust_i18n::t!("op_failed_many", count = reasons.len(), first = first).into_owned()
+    }
+}
+
+/// An item's name inside a sentence.
+pub(crate) fn quoted(name: &str) -> String {
+    rust_i18n::t!("op_item_name", name = name).into_owned()
+}
+
+/// "Copie de « Rapport.pdf » vers Documents", "Suppression de 12 éléments". `first` names
+/// the only item.
+fn op_label(kind: OpKind, first: &Path, count: usize, dest: Option<&Path>) -> String {
+    let place = dest.map(folder_name).unwrap_or_default();
+    let what = if count == 1 {
+        quoted(&folder_name(first))
+    } else {
+        crate::ui::humanize::count_items(count)
+    };
+    let text = match kind {
+        OpKind::Copy => rust_i18n::t!("op_copying", what = what, place = place),
+        OpKind::Move => rust_i18n::t!("op_moving", what = what, place = place),
+        OpKind::Trash => rust_i18n::t!("op_trashing", what = what),
+        OpKind::Delete => rust_i18n::t!("op_deleting", what = what),
+        OpKind::EmptyBin => return rust_i18n::t!("op_emptying_bin").into_owned(),
+        OpKind::Restore => rust_i18n::t!("op_restoring", what = what),
+        OpKind::Compress => rust_i18n::t!("op_compressing", what = what),
+        OpKind::Extract => rust_i18n::t!("fs_sync_extracting", what = what),
+        OpKind::Symlink => rust_i18n::t!("op_creating_symlinks"),
+        OpKind::Shortcut => rust_i18n::t!("op_creating_shortcuts"),
+    }
+    .into_owned();
+    // Texts that only name the action get what it acts on beside it.
+    if text.contains(&what) {
+        text
+    } else {
+        format!("{text} · {what}")
     }
 }
 
@@ -148,19 +198,45 @@ pub(crate) fn rename_target_error(from: &std::path::Path, to: &std::path::Path) 
     None
 }
 
+/// One text for all the spellings of a path, where the system does not tell capitals apart.
+fn path_key(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(any(windows, target_os = "macos")) {
+        path.to_lowercase()
+    } else {
+        path.into_owned()
+    }
+}
+
+/// What a batch did rename. A file that kept its name, being open in another program, must
+/// not hold back the others when the batch is undone.
+fn renamed(pairs: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
+    let mut done = pairs.to_vec();
+    loop {
+        // Its old name is free, or taken by another one of them.
+        let landed: HashSet<_> = done.iter().map(|(_, to)| path_key(to)).collect();
+        let before = done.len();
+        done.retain(|(from, _)| {
+            landed.contains(&path_key(from)) || from.symlink_metadata().is_err()
+        });
+        if done.len() == before {
+            return done;
+        }
+    }
+}
+
+/// From, to, and the name to go back to when `to` is still taken.
+type RenameStep = (PathBuf, PathBuf, Option<PathBuf>);
+
 /// Ordered rename steps for a batch. Names may chain or swap (`1→2, 2→3`), so any
 /// file whose target is another batch member's current name first parks under a
 /// temporary name; everything else renames directly; parked files finish last.
-pub(crate) fn plan_batch_renames(
-    pairs: &[(std::path::PathBuf, std::path::PathBuf)],
-) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
-    use std::path::PathBuf;
-    let moving: Vec<&PathBuf> = pairs.iter().map(|(from, _)| from).collect();
-    let clashes = |from: &PathBuf, to: &PathBuf| {
-        from != to
-            && moving
-                .iter()
-                .any(|other| crate::app::ops::same_path(other, to))
+fn plan_batch_renames(pairs: &[(PathBuf, PathBuf)]) -> Vec<RenameStep> {
+    let moving: HashSet<_> = pairs.iter().map(|(from, _)| path_key(from)).collect();
+    // A change of case alone lands on the file itself, and needs no detour.
+    let clashes = |from: &Path, to: &Path| {
+        let to = path_key(to);
+        to != path_key(from) && moving.contains(&to)
     };
     let mut parked = Vec::new();
     let mut direct = Vec::new();
@@ -178,10 +254,10 @@ pub(crate) fn plan_batch_renames(
                 }
                 n += pairs.len().max(1);
             };
-            first.push((from.clone(), temp.clone()));
-            parked.push((temp, to.clone()));
+            first.push((from.clone(), temp.clone(), None));
+            parked.push((temp, to.clone(), Some(from.clone())));
         } else {
-            direct.push((from.clone(), to.clone()));
+            direct.push((from.clone(), to.clone(), None));
         }
     }
     first.into_iter().chain(direct).chain(parked).collect()
@@ -347,7 +423,7 @@ type PasteSource = (
     TransferOrigin,
 );
 
-fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+pub(crate) fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     transfer::paths_equal_ci(a, b)
 }
 
@@ -368,62 +444,93 @@ mod batch_plan_tests {
         assert_eq!(steps.len(), 3);
         assert_eq!(steps[0].0, p("01.png"));
         assert!(steps[0].1.to_string_lossy().contains(".atlas-rename-"));
-        assert_eq!(steps[1], (p("02.png"), p("03.png")));
+        assert_eq!(steps[1], (p("02.png"), p("03.png"), None));
         assert_eq!(steps[2].1, p("02.png"));
+        assert_eq!(steps[2].2, Some(p("01.png")));
     }
 
     #[test]
     fn independent_renames_stay_direct_and_noops_vanish() {
         let steps = plan_batch_renames(&[(p("a.png"), p("b.png")), (p("c.png"), p("c.png"))]);
-        assert_eq!(steps, vec![(p("a.png"), p("b.png"))]);
+        assert_eq!(steps, vec![(p("a.png"), p("b.png"), None)]);
+        let steps = plan_batch_renames(&[(p("a.png"), p("A.png"))]);
+        assert_eq!(steps, vec![(p("a.png"), p("A.png"), None)]);
     }
 }
 
+/// Name the conflicting item on screen takes if both are kept. It looks at the disk: once
+/// per question, never while drawing.
+fn kept_name(state: &TransferConflictState) -> String {
+    state
+        .current()
+        .and_then(|item| {
+            let target = transfer::unique_target(&state.request.dest, &item.target_name);
+            Some(target.file_name()?.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default()
+}
+
 impl App {
-    /// Rename many files in one ordered task (see [`plan_batch_renames`]); each step
-    /// reports like a normal rename so the listing refreshes as before.
-    pub(crate) fn rename_batch(&mut self, pairs: Vec<(PathBuf, PathBuf)>) {
-        if !self.allow_edition_action(atlas_model::edition::Feature::BatchRename, pairs.len()) {
-            return;
+    /// Renames many files at once. `false` when nothing was started.
+    pub(crate) fn rename_batch(&mut self, pairs: Vec<(PathBuf, PathBuf)>) -> bool {
+        self.allow_edition_action(atlas_model::edition::Feature::BatchRename, pairs.len())
+            && self.rename_all(pairs)
+    }
+
+    /// Renames these files, and one undo gives them all their names back. `false` when nothing
+    /// was started.
+    fn rename_all(&mut self, mut pairs: Vec<(PathBuf, PathBuf)>) -> bool {
+        pairs.retain(|(from, to)| from != to);
+        if !self.start_renames(&pairs) {
+            return false;
         }
-        let moving: Vec<PathBuf> = pairs.iter().map(|(from, _)| from.clone()).collect();
-        for (from, to) in &pairs {
-            if from == to || moving.iter().any(|other| same_path(other, to)) {
+        if !pairs.is_empty() {
+            self.state.ops.undo_stack.push(UndoEntry::Rename { pairs });
+        }
+        true
+    }
+
+    /// One ordered task (see [`plan_batch_renames`]). A name that is refused or already taken
+    /// is told, and nothing is started then.
+    fn start_renames(&mut self, pairs: &[(PathBuf, PathBuf)]) -> bool {
+        let moving: HashSet<_> = pairs.iter().map(|(from, _)| path_key(from)).collect();
+        for (from, to) in pairs {
+            if moving.contains(&path_key(to)) {
                 continue;
             }
             if let Some(error) = rename_target_error(from, to) {
                 self.toast_error(error);
-                return;
+                return false;
             }
         }
-        let steps = plan_batch_renames(&pairs);
-        for (from, to) in &pairs {
-            if from != to {
-                self.state.ops.undo_stack.push(UndoEntry::Rename {
-                    from: from.clone(),
-                    to: to.clone(),
-                });
+        let shown: HashSet<_> = pairs
+            .iter()
+            .flat_map(|(from, _)| self.affected_tabs_for_path(from))
+            .collect();
+        let mut jobs: Vec<_> = plan_batch_renames(pairs)
+            .into_iter()
+            .map(|(from, to, own)| {
+                // Tags stay on the renamed path (and its subtree).
                 let _ = self
                     .tag_db_tx
                     .send(atlas_core::fs::tag_db::TagDbCmd::RenamePath {
                         old: from.clone(),
                         new: to.clone(),
                     });
-            }
-        }
-        let jobs: Vec<_> = steps
-            .into_iter()
-            .map(|(from, to)| {
-                let op_id = self.state.next_op_id();
-                let affected = self.affected_tabs_for_path(&from);
-                (from, to, op_id, affected)
+                (from, to, own, self.state.next_op_id(), Vec::new())
             })
             .collect();
+        // The folders are read again once, at the end.
+        if let Some((_, _, _, _, affected)) = jobs.last_mut() {
+            affected.extend(shown);
+        }
         let tx = self.tx.clone();
         #[cfg(windows)]
         let owner = self.hwnd;
         self.rt.spawn(async move {
-            for (from, to, op_id, affected) in jobs {
+            for (from, to, own, op_id, affected) in jobs {
+                let taken = own.is_some() && tokio::fs::symlink_metadata(&to).await.is_ok();
+                let to = own.filter(|_| taken).unwrap_or(to);
                 #[cfg(windows)]
                 crate::shell_file_operation::rename_file(
                     from,
@@ -438,6 +545,7 @@ impl App {
                 atlas_core::fs::ops::rename_file(from, to, op_id, tx.clone(), affected).await;
             }
         });
+        true
     }
 
     /// Paste shortcut: a `.lnk` on Windows, a symbolic link on Linux, for each
@@ -518,10 +626,7 @@ impl App {
             return;
         }
         let affected_tabs = self.affected_tabs_for_path(&dest);
-        let (id, cancel) = self.state.ops.start_op_labeled(
-            paths.len(),
-            rust_i18n::t!("op_creating_symlinks").to_string(),
-        );
+        let (id, cancel) = self.begin_op(OpKind::Symlink, &paths[0], paths.len(), Some(&dest));
         let suffix = rust_i18n::t!("symlink_filename_suffix").into_owned();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -616,10 +721,7 @@ impl App {
             return;
         }
         let affected_tabs = self.affected_tabs_for_path(&dest);
-        let (id, cancel) = self.state.ops.start_op_labeled(
-            paths.len(),
-            rust_i18n::t!("op_creating_shortcuts").to_string(),
-        );
+        let (id, cancel) = self.begin_op(OpKind::Shortcut, &paths[0], paths.len(), Some(&dest));
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let total = paths.len() as u64;
@@ -679,6 +781,21 @@ impl App {
                 None
             })
             .collect()
+    }
+
+    /// Register an operation on `count` items. A worker that ignores the returned flag
+    /// cannot be stopped: its row then offers no button to do so.
+    pub(crate) fn begin_op(
+        &mut self,
+        kind: OpKind,
+        first: &Path,
+        count: usize,
+        dest: Option<&Path>,
+    ) -> (u64, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let label = op_label(kind, first, count, dest);
+        self.state
+            .ops
+            .start_op(kind, count, label, dest.map(Path::to_path_buf))
     }
 
     fn toast(&mut self, kind: ToastKind, msg: String) {
@@ -741,11 +858,14 @@ impl App {
             );
             return;
         }
-        for err in &outcome.errors {
-            if err.kind == atlas_model::ops::OpErrorKind::SelfNested {
-                continue;
-            }
-            self.toast_error(op_error_text(err));
+        let refused: Vec<String> = outcome
+            .errors
+            .iter()
+            .filter(|err| err.kind != atlas_model::ops::OpErrorKind::SelfNested)
+            .map(op_error_text)
+            .collect();
+        if !refused.is_empty() {
+            self.toast_error(op_failure_text(&refused));
         }
         if outcome.valid.is_empty() {
             return;
@@ -765,7 +885,7 @@ impl App {
         let (conflicts, clean) =
             transfer::detect_conflicts(&outcome.valid, target_names.as_deref(), &req.dest);
         if !conflicts.is_empty() && req.policy == ConflictPolicy::Ask {
-            self.state.overlay.transfer_conflict = Some(TransferConflictState {
+            let mut state = TransferConflictState {
                 request: TransferRequest {
                     target_names,
                     sources: outcome.valid,
@@ -773,13 +893,30 @@ impl App {
                 },
                 conflicts,
                 clean,
-                per_item: None,
-                selected_action: 0,
-            });
+                answers: Vec::new(),
+                apply_to_all: false,
+                kept_name: String::new(),
+            };
+            state.kept_name = kept_name(&state);
+            self.state.overlay.transfer_conflict = Some(state);
             return;
         }
         let built = transfer::build_pairs(&clean, &conflicts, &req.policy, &req.dest);
         self.spawn_transfer(built.pairs, req.kind, req.origin);
+    }
+
+    /// Records the answer to the conflict on screen, then asks about the next one or starts
+    /// the transfer.
+    pub(crate) fn answer_transfer_conflict(&mut self, choice: Resolution) {
+        let Some(state) = &mut self.state.overlay.transfer_conflict else {
+            return;
+        };
+        if state.answer(choice) {
+            let answers = std::mem::take(&mut state.answers);
+            self.apply_transfer_resolution(Some(ConflictPolicy::PerItem(answers)));
+        } else {
+            state.kept_name = kept_name(state);
+        }
     }
 
     /// Apply the user's choice from the conflict dialog. `None` cancels.
@@ -816,7 +953,7 @@ impl App {
         if pairs.is_empty() {
             return;
         }
-        let affected: std::collections::HashSet<_> = pairs
+        let affected: HashSet<_> = pairs
             .iter()
             .flat_map(|p| {
                 let mut tabs = self.affected_tabs_for_path(&p.src);
@@ -824,14 +961,12 @@ impl App {
                 tabs
             })
             .collect();
-        let label = match kind {
-            TransferKind::Copy => rust_i18n::t!("op_copying").to_string(),
-            TransferKind::Move => rust_i18n::t!("op_moving").to_string(),
+        let op_kind = match kind {
+            TransferKind::Copy => OpKind::Copy,
+            TransferKind::Move => OpKind::Move,
         };
-        let (op_id, cancel) = self
-            .state
-            .ops
-            .start_op_labeled(pairs.len(), label.to_string());
+        let (op_id, cancel) =
+            self.begin_op(op_kind, &pairs[0].src, pairs.len(), pairs[0].dst.parent());
         let tx = self.tx.clone();
         let affected: Vec<_> = affected.into_iter().collect();
         self.operation_feedback.borrow_mut().begin(
@@ -1225,7 +1360,15 @@ impl App {
     // -----------------------------------------------------------------------
 
     pub(crate) fn delete_files(&mut self, paths: Vec<PathBuf>, to_trash: bool) {
-        self.delete_files_opts(paths, to_trash, to_trash);
+        // What a vault protects never goes to the Recycle Bin.
+        let private = |path: &PathBuf| atlas_core::vault::live::is_private(path);
+        if to_trash && !paths.iter().any(private) {
+            self.delete_files_opts(paths, true, true);
+        } else {
+            self.confirm_deletion(&paths.clone(), |this| {
+                this.delete_files_opts(paths, false, false);
+            });
+        }
     }
 
     pub(crate) fn delete_files_opts(
@@ -1234,11 +1377,14 @@ impl App {
         to_trash: bool,
         record_undo: bool,
     ) {
+        let Some(first) = paths.first() else {
+            return;
+        };
         let to_trash = to_trash
             && !paths
                 .iter()
                 .any(|path| atlas_core::vault::live::is_private(path));
-        if record_undo && to_trash && !paths.is_empty() {
+        if record_undo && to_trash {
             self.state.ops.undo_stack.push(UndoEntry::Trash {
                 paths: paths.clone(),
             });
@@ -1250,10 +1396,12 @@ impl App {
         if to_trash {
             affected.extend(self.recycle_bin_tabs());
         }
-        let (op_id, cancel) = self
-            .state
-            .ops
-            .start_op_labeled(paths.len(), rust_i18n::t!("op_deleting").to_string());
+        let kind = if to_trash {
+            OpKind::Trash
+        } else {
+            OpKind::Delete
+        };
+        let (op_id, cancel) = self.begin_op(kind, first, paths.len(), None);
         let tx = self.tx.clone();
         #[cfg(windows)]
         let owner = self.hwnd;
@@ -1283,10 +1431,7 @@ impl App {
         );
         let dest = transfer::unique_target(&parent, std::ffi::OsStr::new(&format!("{stem}.zip")));
         let affected = self.affected_tabs_for_path(&dest);
-        let (op_id, cancel) = self
-            .state
-            .ops
-            .start_op_labeled(paths.len(), rust_i18n::t!("op_compressing").to_string());
+        let (op_id, cancel) = self.begin_op(OpKind::Compress, first, paths.len(), Some(&parent));
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             atlas_core::fs::compress::compress_to_zip(paths, dest, op_id, tx, cancel, affected)
@@ -1315,7 +1460,7 @@ impl App {
 
     /// `(recycled $R, $I metadata, original path)` for each selected entry of the
     /// focused pane. Empty when the focused pane is not a recycle-bin listing.
-    fn selected_recycle_items(&self) -> Vec<(PathBuf, PathBuf, PathBuf)> {
+    pub(crate) fn selected_recycle_items(&self) -> Vec<(PathBuf, PathBuf, PathBuf)> {
         let tile = self.state.focused_tile;
         let Some(ts) = self.state.tab_states.get(&tile) else {
             return Vec::new();
@@ -1341,10 +1486,7 @@ impl App {
         for (_, _, original) in &items {
             affected.extend(self.affected_tabs_for_path(original));
         }
-        let (op_id, _cancel) = self
-            .state
-            .ops
-            .start_op_labeled(items.len(), rust_i18n::t!("op_restoring").to_string());
+        let (op_id, _) = self.begin_op(OpKind::Restore, &items[0].2, items.len(), None);
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             atlas_core::fs::recycle_bin::restore_items(items, op_id, tx, affected).await;
@@ -1352,66 +1494,43 @@ impl App {
     }
 
     pub(crate) fn purge_selected_from_recycle_bin(&mut self) {
-        let items: Vec<(PathBuf, PathBuf)> = self
-            .selected_recycle_items()
-            .into_iter()
-            .map(|(r, i, _)| (r, i))
+        let mut originals = Vec::new();
+        let items = self.selected_recycle_items().into_iter();
+        let items: Vec<_> = items
+            .map(|(r, i, original)| {
+                originals.push(original);
+                (r, i)
+            })
             .collect();
-        if items.is_empty() {
-            return;
-        }
-        let affected = self.recycle_bin_tabs();
-        let (op_id, _cancel) = self
-            .state
-            .ops
-            .start_op_labeled(items.len(), rust_i18n::t!("op_deleting").to_string());
-        let tx = self.tx.clone();
-        self.rt.spawn(async move {
-            atlas_core::fs::recycle_bin::purge_items(items, op_id, tx, affected).await;
+        self.confirm_deletion(&originals.clone(), move |this| {
+            let affected = this.recycle_bin_tabs();
+            let (op_id, _) = this.begin_op(OpKind::Delete, &originals[0], items.len(), None);
+            let tx = this.tx.clone();
+            this.rt.spawn(async move {
+                atlas_core::fs::recycle_bin::purge_items(items, op_id, tx, affected).await;
+            });
         });
     }
 
     pub(crate) fn empty_recycle_bin(&mut self) {
-        let affected = self.recycle_bin_tabs();
-        let (op_id, _cancel) = self
-            .state
-            .ops
-            .start_op_labeled(1, rust_i18n::t!("op_emptying_bin").to_string());
-        let tx = self.tx.clone();
-        self.rt.spawn(async move {
-            atlas_core::fs::recycle_bin::empty_bins(op_id, tx, affected).await;
-        });
+        let empty = |this: &mut Self| {
+            let affected = this.recycle_bin_tabs();
+            let (op_id, _) = this.begin_op(OpKind::EmptyBin, Path::new(""), 1, None);
+            let tx = this.tx.clone();
+            this.rt.spawn(async move {
+                atlas_core::fs::recycle_bin::empty_bins(op_id, tx, affected).await;
+            });
+        };
+        self.confirm(
+            rust_i18n::t!("confirm_empty_bin"),
+            rust_i18n::t!("confirm_empty_bin_note"),
+            rust_i18n::t!("confirm_empty_bin_action"),
+            empty,
+        );
     }
 
     pub(crate) fn rename_file(&mut self, from: PathBuf, to: PathBuf) {
-        // Renaming onto an existing entry would fail (or worse); only the
-        // case-change of the same file is allowed.
-        if let Some(error) = rename_target_error(&from, &to) {
-            self.toast_error(error);
-            return;
-        }
-        self.state.ops.undo_stack.push(UndoEntry::Rename {
-            from: from.clone(),
-            to: to.clone(),
-        });
-        // Keep any tags attached to the renamed path (and its subtree).
-        let _ = self
-            .tag_db_tx
-            .send(atlas_core::fs::tag_db::TagDbCmd::RenamePath {
-                old: from.clone(),
-                new: to.clone(),
-            });
-        let op_id = self.state.next_op_id();
-        let affected = self.affected_tabs_for_path(&from);
-        let tx = self.tx.clone();
-        #[cfg(windows)]
-        let owner = self.hwnd;
-        self.rt.spawn(async move {
-            #[cfg(windows)]
-            crate::shell_file_operation::rename_file(from, to, op_id, tx, affected, owner).await;
-            #[cfg(not(windows))]
-            atlas_core::fs::ops::rename_file(from, to, op_id, tx, affected).await;
-        });
+        self.rename_all(vec![(from, to)]);
     }
 
     pub(crate) fn create_dir(&mut self, path: PathBuf) {
@@ -1471,24 +1590,9 @@ impl App {
     pub(crate) fn undo(&mut self) {
         if let Some(entry) = self.state.ops.undo_stack.undo.pop_back() {
             match &entry {
-                UndoEntry::Rename { from, to } => {
-                    let from = from.clone();
-                    let to = to.clone();
-                    let op_id = self.state.next_op_id();
-                    let affected = self.affected_tabs_for_path(&to);
-                    let tx = self.tx.clone();
-                    // Reverse: rename 'to' back to 'from'
-                    #[cfg(windows)]
-                    let owner = self.hwnd;
-                    self.rt.spawn(async move {
-                        #[cfg(windows)]
-                        crate::shell_file_operation::rename_file(
-                            to, from, op_id, tx, affected, owner,
-                        )
-                        .await;
-                        #[cfg(not(windows))]
-                        atlas_core::fs::ops::rename_file(to, from, op_id, tx, affected).await;
-                    });
+                UndoEntry::Rename { pairs } => {
+                    let back = renamed(pairs).into_iter().map(|(from, to)| (to, from));
+                    self.start_renames(&back.collect::<Vec<_>>());
                 }
                 UndoEntry::Move { pairs } => {
                     // Reverse each executed pair exactly: dst goes back to src.
@@ -1500,18 +1604,24 @@ impl App {
                     self.delete_files_opts(created, true, false);
                 }
                 UndoEntry::Trash { paths } => {
-                    let paths_set: std::collections::HashSet<PathBuf> =
-                        paths.iter().cloned().collect();
-                    let recycled = atlas_core::fs::recycle_bin::read_recycle_bin(
-                        &atlas_model::file_entry::SortColumn::Modified,
-                        &atlas_model::file_entry::SortDir::Desc,
-                    );
-                    let mut items = Vec::new();
+                    let mut lost: HashSet<PathBuf> = paths.iter().cloned().collect();
                     let mut affected = self.recycle_bin_tabs();
-                    for entry in recycled {
-                        if let Some(info) = &entry.recycle_info() {
-                            if paths_set.contains(&info.original_path) {
-                                affected.extend(self.affected_tabs_for_path(&info.original_path));
+                    affected.extend(paths.iter().flat_map(|p| self.affected_tabs_for_path(p)));
+                    let first = paths.first().map_or(Path::new(""), PathBuf::as_path);
+                    let (op_id, _) = self.begin_op(OpKind::Restore, first, paths.len(), None);
+                    let tx = self.tx.clone();
+                    self.rt.spawn(async move {
+                        use atlas_core::fs::recycle_bin;
+                        use atlas_model::file_entry::{SortColumn, SortDir};
+                        let deleted =
+                            recycle_bin::list_recycle_bin(SortColumn::Modified, SortDir::Desc);
+                        // The last one deleted comes first: an older namesake stays there.
+                        let mut items = Vec::new();
+                        for entry in deleted.await {
+                            let Some(info) = entry.recycle_info() else {
+                                continue;
+                            };
+                            if lost.remove(&info.original_path) {
                                 items.push((
                                     entry.path(),
                                     info.i_file.clone(),
@@ -1519,18 +1629,8 @@ impl App {
                                 ));
                             }
                         }
-                    }
-                    if !items.is_empty() {
-                        let (op_id, _cancel) = self.state.ops.start_op_labeled(
-                            items.len(),
-                            rust_i18n::t!("op_restoring").to_string(),
-                        );
-                        let tx = self.tx.clone();
-                        self.rt.spawn(async move {
-                            atlas_core::fs::recycle_bin::restore_items(items, op_id, tx, affected)
-                                .await;
-                        });
-                    }
+                        recycle_bin::restore_items(items, op_id, tx, affected).await;
+                    });
                 }
             }
             self.state.ops.undo_stack.redo.push_back(entry);
@@ -1546,23 +1646,8 @@ impl App {
                 UndoEntry::Copy { pairs } => {
                     self.spawn_transfer_exact(pairs.clone(), TransferKind::Copy);
                 }
-                UndoEntry::Rename { from, to } => {
-                    let op_id = self.state.next_op_id();
-                    let affected = self.affected_tabs_for_path(from);
-                    let tx = self.tx.clone();
-                    let from = from.clone();
-                    let to = to.clone();
-                    #[cfg(windows)]
-                    let owner = self.hwnd;
-                    self.rt.spawn(async move {
-                        #[cfg(windows)]
-                        crate::shell_file_operation::rename_file(
-                            from, to, op_id, tx, affected, owner,
-                        )
-                        .await;
-                        #[cfg(not(windows))]
-                        atlas_core::fs::ops::rename_file(from, to, op_id, tx, affected).await;
-                    });
+                UndoEntry::Rename { pairs } => {
+                    self.start_renames(pairs);
                 }
                 UndoEntry::Trash { paths } => {
                     self.delete_files_opts(paths.clone(), true, false);

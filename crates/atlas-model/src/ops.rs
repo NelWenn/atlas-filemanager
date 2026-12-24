@@ -97,17 +97,36 @@ pub struct ConflictItem {
 
 /// Pending transfer that collided with existing names at the destination. While
 /// this is `Some`, the conflict dialog is shown and the transfer is held until
-/// the user picks a policy (or cancels).
+/// every conflict has its answer (or the user cancels).
 pub struct TransferConflictState {
     pub request: TransferRequest,
     pub conflicts: Vec<ConflictItem>,
     /// Sources with no collision plus their destination names.
     pub clean: Vec<(PathBuf, OsString)>,
-    /// `Some` while the dialog is in "decide one by one" mode: the pending
-    /// choice for each conflict, parallel to `conflicts`.
-    pub per_item: Option<Vec<Resolution>>,
-    /// Keyboard-highlighted footer action. `0` is the safe default action.
-    pub selected_action: usize,
+    /// Answers given so far, parallel to `conflicts`: the dialog asks about the next one.
+    pub answers: Vec<Resolution>,
+    /// The next answer settles every conflict left.
+    pub apply_to_all: bool,
+    /// Name the new item would take if both were kept.
+    pub kept_name: String,
+}
+
+impl TransferConflictState {
+    /// The conflict waiting for an answer.
+    pub fn current(&self) -> Option<&ConflictItem> {
+        self.conflicts.get(self.answers.len())
+    }
+
+    /// Records the answer on screen. True once nothing is left to ask.
+    pub fn answer(&mut self, choice: Resolution) -> bool {
+        let answered = if self.apply_to_all {
+            self.conflicts.len()
+        } else {
+            self.conflicts.len().min(self.answers.len() + 1)
+        };
+        self.answers.resize(answered, choice);
+        answered == self.conflicts.len()
+    }
 }
 
 /// Typed cause of a per-item failure. The UI translates each variant
@@ -175,14 +194,32 @@ pub struct TransferReport {
     pub cancelled: bool,
 }
 
+/// What a background operation does to its files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpKind {
+    Copy,
+    Move,
+    Trash,
+    Delete,
+    EmptyBin,
+    Restore,
+    Compress,
+    Extract,
+    Symlink,
+    Shortcut,
+}
+
 pub struct OpState {
+    pub kind: OpKind,
     pub done: u64,
     pub total: u64,
     pub bytes_done: u64,
     pub bytes_total: u64,
     pub current_file: PathBuf,
-    /// Short verb for the status bar ("Copiando", "Moviendo", "Eliminando"…).
+    /// The whole sentence shown while it runs ("Copie de 12 éléments vers Documents").
     pub label: String,
+    /// Folder that receives the files, when there is one.
+    pub dest: Option<PathBuf>,
     /// Set to request cancellation; the worker checks it per file and per chunk.
     pub cancel: Arc<AtomicBool>,
     /// Wall-clock start used by the transfer UI to derive a stable average
@@ -190,10 +227,40 @@ pub struct OpState {
     pub started_at: std::time::Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpOutcome {
+    Done,
+    /// How many files it had dealt with.
+    Cancelled(u64),
+    /// One sentence per item left behind.
+    Failed(Vec<String>),
+}
+
+/// How long an operation that went well stays on screen.
+pub const ENDED_LINGER: std::time::Duration = std::time::Duration::from_millis(2200);
+
+/// An operation that is over, kept long enough to say how it went.
+#[derive(Debug, Clone)]
+pub struct EndedOp {
+    pub id: u64,
+    pub kind: OpKind,
+    pub label: String,
+    pub outcome: OpOutcome,
+    pub at: std::time::Instant,
+}
+
+impl EndedOp {
+    /// A failure stays until it is dismissed.
+    pub fn leaves_at(&self) -> Option<std::time::Instant> {
+        (!matches!(self.outcome, OpOutcome::Failed(_))).then(|| self.at + ENDED_LINGER)
+    }
+}
+
 pub struct OperationManager {
     pub undo_stack: UndoStack,
     pub clipboard: Option<ClipboardState>,
     pub active_ops: HashMap<u64, OpState>,
+    pub ended: Vec<EndedOp>,
     op_id_counter: Arc<AtomicU64>,
 }
 
@@ -203,6 +270,7 @@ impl Default for OperationManager {
             undo_stack: UndoStack::default(),
             clipboard: None,
             active_ops: HashMap::new(),
+            ended: Vec::new(),
             op_id_counter: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -213,20 +281,28 @@ impl OperationManager {
         self.op_id_counter.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Register a new background operation with a status-bar label; returns the
-    /// op ID and the cancellation flag to hand to the worker.
-    pub fn start_op_labeled(&mut self, count: usize, label: String) -> (u64, Arc<AtomicBool>) {
+    /// Register a new background operation; returns the op ID and the
+    /// cancellation flag to hand to the worker.
+    pub fn start_op(
+        &mut self,
+        kind: OpKind,
+        count: usize,
+        label: String,
+        dest: Option<PathBuf>,
+    ) -> (u64, Arc<AtomicBool>) {
         let op_id = self.next_op_id();
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_ops.insert(
             op_id,
             OpState {
+                kind,
                 done: 0,
                 total: count as u64,
                 bytes_done: 0,
                 bytes_total: 0,
                 current_file: PathBuf::new(),
                 label,
+                dest,
                 cancel: cancel.clone(),
                 started_at: std::time::Instant::now(),
             },

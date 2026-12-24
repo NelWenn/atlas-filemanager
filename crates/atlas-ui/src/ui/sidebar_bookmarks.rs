@@ -4,10 +4,16 @@ use crate::ui::drag_hover::{
     drag_hover_recorder_with_drop, DragHoverCommand, DragHoverDropCommand, DragHoverId,
     DragHoverKind,
 };
-use crate::ui::{root::DraggedFiles, sidebar::SidebarStyle};
-use gpui::ColorExt as _;
+use crate::ui::icons::{icon, AtlasIcon};
+use crate::ui::root::DraggedFiles;
+use crate::ui::sidebar_ink::{RowIcon, RowInk, ICON, ICON_GAP};
+use crate::ui::sidebar_rows::{
+    bookmark_id, is_sidebar_drop_allowed, Rows, ROW_GAP, ROW_HEIGHT, ROW_INSET, ROW_RADIUS,
+    ROW_TEXT,
+};
+use crate::ui::{kit, rem_px};
 use gpui::{div, prelude::*, px, Context, Entity, IntoElement, RenderOnce, SharedString, Window};
-use gpui_component::ElementExt;
+use gpui_component::{h_flex, v_flex, ElementExt};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -68,14 +74,19 @@ impl BookmarkPresenceState {
 #[derive(IntoElement)]
 pub(crate) struct BookmarkCollection {
     pub items: Vec<(String, PathBuf)>,
-    pub app: Entity<App>,
-    pub style: SidebarStyle,
-    pub current: Option<PathBuf>,
+    pub rows: Rows,
+    /// The raised one, which has to be known before any of them is built.
+    pub active: Option<usize>,
 }
 
 impl RenderOnce for BookmarkCollection {
     fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
-        let profile = self.app.read(cx).state.profiles.active().name.clone();
+        let Self {
+            items,
+            rows,
+            active,
+        } = self;
+        let profile = rows.app.read(cx).state.profiles.active().name.clone();
         let state = window.use_keyed_state(
             SharedString::from(format!("bookmark-presence-{profile}")),
             cx,
@@ -83,87 +94,58 @@ impl RenderOnce for BookmarkCollection {
         );
         let now = Instant::now();
         let instant = cx.reduce_motion();
-        let entries = state.update(cx, |state, _| state.sync(&self.items, now, instant));
-        let insertion = match self.app.read(cx).active_drag_hover_drop_command() {
-            Some(DragHoverDropCommand::InsertBookmarks(index)) => Some(index),
-            _ => None,
-        };
-        let mut list = div().w_full().flex().flex_col();
+        let entries = state.update(cx, |state, _| state.sync(&items, now, instant));
+        let mut list = v_flex().w_full();
         let mut animating = false;
         for entry in entries {
-            let live = entry.closing.is_none();
-            if live {
-                list = list.child(InsertionLane {
-                    index: entry.index,
-                    app: self.app.clone(),
-                    active: insertion == Some(entry.index),
-                    style: self.style,
-                });
-            }
-            let id = SharedString::from(format!("bookmark-{profile}-{}", entry.path.display()));
-            let row = if live {
-                let shell = crate::ui::sidebar::sidebar_shell_tex(
-                    &self.app,
-                    &entry.path,
-                    self.style.windows_theme,
-                    cx,
-                );
-                crate::ui::sidebar::bookmark_row(
+            let id = bookmark_id(&profile, &entry.path);
+            let row = if entry.closing.is_none() {
+                rows.bookmark(
                     entry.index,
-                    id.clone(),
                     entry.name,
-                    entry.path.clone(),
-                    shell,
-                    &self.app,
-                    self.style,
-                    self.current.as_ref() == Some(&entry.path),
-                    profile.clone(),
+                    &entry.path,
+                    &profile,
+                    active == Some(entry.index),
+                    cx,
                 )
-                .into_any_element()
             } else {
                 // Retained exits carry no click, drag or drop handlers.
-                let t = now
-                    .saturating_duration_since(entry.closing.unwrap())
-                    .as_secs_f32()
-                    / 0.12;
-                div()
-                    .h(crate::ui::rem_px(if self.style.windows_theme {
-                        30.0
-                    } else {
-                        24.0
-                    }))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_color(self.style.fg)
+                let ink = rows.style.ink;
+                let t = entry.closing.map_or(1.0, |at| {
+                    now.saturating_duration_since(at).as_secs_f32() / 0.12
+                });
+                h_flex()
+                    .h(rem_px(ROW_HEIGHT))
+                    .px(rem_px(ROW_INSET))
                     .opacity(1.0 - crate::ui::motion::ease_out_quart(t))
-                    .child(crate::ui::icons::theme_icon(
-                        crate::ui::icons::AtlasIcon::Folder,
-                        16.0,
-                        self.style.fg,
-                        self.style.windows_theme,
-                    ))
-                    .child(div().min_w_0().truncate().child(entry.name))
+                    .child(
+                        RowInk::new(
+                            entry.name,
+                            RowIcon::Theme(AtlasIcon::Folder, ink.muted),
+                            ink.fg,
+                            rows.style.windows_theme,
+                        )
+                        .into_element(),
+                    )
                     .into_any_element()
             };
+            let live = entry.closing.is_none();
+            // The air below a row comes and goes with it.
+            let row = div().w_full().pb(rem_px(ROW_GAP)).child(row);
             let mut body = crate::ui::reveal::DisclosureBody::new(id, live, row);
             if entry.entered.is_some() {
                 body = body.animate_entry();
             }
-            list = list.child(body);
+            let lane = live.then(|| insertion_lane(entry.index, &rows, cx));
+            list = list.child(div().relative().w_full().child(body).children(lane));
             animating |= !live
                 || entry.entered.is_some_and(|at| {
                     now.saturating_duration_since(at) < Duration::from_millis(240)
                 });
         }
-        if !self.items.is_empty() {
-            list = list.child(InsertionLane {
-                index: self.items.len(),
-                app: self.app,
-                active: insertion == Some(self.items.len()),
-                style: self.style,
-            });
+        if !items.is_empty() {
+            let lane = insertion_lane(items.len(), &rows, cx);
+            list = list.child(div().relative().w_full().child(lane));
         }
         if animating && !instant {
             list = list.child(
@@ -186,8 +168,20 @@ pub(crate) struct BookmarkDrag {
 }
 
 impl gpui::Render for BookmarkDrag {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().px_2().py_1().child(self.label.clone())
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ink = kit::ink(cx);
+        h_flex()
+            .h(rem_px(ROW_HEIGHT))
+            .px(rem_px(ROW_INSET))
+            .gap(rem_px(ICON_GAP))
+            .rounded(rem_px(ROW_RADIUS))
+            .bg(ink.raised)
+            .shadow(kit::pill_shadow(ink.dark))
+            .opacity(0.92)
+            .text_size(rem_px(ROW_TEXT))
+            .text_color(ink.fg)
+            .child(icon(AtlasIcon::Folder, ICON, ink.accent))
+            .child(self.label.clone())
     }
 }
 
@@ -268,113 +262,77 @@ impl App {
     }
 }
 
-#[derive(IntoElement)]
-pub(crate) struct InsertionLane {
-    pub index: usize,
-    pub app: Entity<App>,
-    pub active: bool,
-    pub style: SidebarStyle,
-}
-
-impl RenderOnce for InsertionLane {
-    fn render(self, _window: &mut Window, _cx: &mut gpui::App) -> impl IntoElement {
-        let internal = self.app.clone();
-        let external = self.app.clone();
-        let reorder = self.app.clone();
-        let index = self.index;
-        let accent = self.style.accent;
-        div()
-            .id(SharedString::from(format!("bookmark-insertion-{index}")))
-            .w_full()
-            .flex()
-            .flex_col()
-            .relative()
-            .min_h(crate::ui::rem_px(6.0))
-            .child(crate::ui::reveal::DisclosureBody::new(
-                SharedString::from(format!("bookmark-gap-{index}")),
-                self.active,
-                div().h(crate::ui::rem_px(12.0)).w_full(),
-            ))
-            .when(self.active, |lane| {
-                lane.child(
-                    div()
-                        .absolute()
-                        .left(px(6.0))
-                        .right(px(6.0))
-                        .top_1_2()
-                        .h(px(2.0))
-                        .bg(accent),
-                )
-            })
-            .on_drag_over::<DraggedFiles>(move |style, _, _, _| style.bg(accent.opacity(0.2)))
-            .on_drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
-                style.bg(accent.opacity(0.2))
-            })
-            .on_drag_over::<BookmarkDrag>(move |style, _, _, _| style.bg(accent.opacity(0.2)))
-            .on_prepaint_child(drag_hover_recorder_with_drop(
-                DragHoverId::Sidebar(format!("bookmark-insertion-{index}")),
-                DragHoverKind::Nav,
-                DragHoverCommand::Process(crate::input::action::Action::CloseOverlays),
-                DragHoverDropCommand::InsertBookmarks(index),
-                &self.app,
-            ))
-            .on_drop::<DraggedFiles>(move |drag, window, cx| {
-                if !crate::ui::sidebar::is_sidebar_drop_allowed(
-                    &internal,
-                    window.mouse_position(),
-                    cx,
-                ) {
-                    return;
-                }
-                internal.update(cx, |app, cx| {
-                    app.execute_drag_hover_drop_command(
-                        DragHoverDropCommand::InsertBookmarks(index),
-                        drag.paths.clone(),
-                        true,
-                    );
+/// Straddles the air above row `index`. It takes no room, so nothing moves under the
+/// pointer while a folder is carried from one place to another.
+fn insertion_lane(index: usize, rows: &Rows, cx: &gpui::App) -> impl IntoElement {
+    const REACH: f32 = 5.0;
+    let insert = DragHoverDropCommand::InsertBookmarks(index);
+    let targeted = matches!(
+        rows.app.read(cx).active_drag_hover_drop_command(),
+        Some(DragHoverDropCommand::InsertBookmarks(at)) if at == index
+    );
+    let files = |app: &Entity<App>| {
+        let (app, insert) = (app.clone(), insert.clone());
+        move |paths: &[PathBuf], internal: bool, window: &mut Window, cx: &mut gpui::App| {
+            if is_sidebar_drop_allowed(&app, window.mouse_position(), cx) {
+                app.update(cx, |app, cx| {
+                    app.execute_drag_hover_drop_command(insert.clone(), paths.to_vec(), internal);
                     cx.notify();
                 });
-            })
-            .on_drop::<gpui::ExternalPaths>(move |paths, window, cx| {
-                if !crate::ui::sidebar::is_sidebar_drop_allowed(
-                    &external,
-                    window.mouse_position(),
-                    cx,
-                ) {
+            }
+        }
+    };
+    let (internal, external, reorder) = (files(&rows.app), files(&rows.app), rows.app.clone());
+    let id = format!("bookmark-insertion-{index}");
+    div()
+        .id(SharedString::from(id.clone()))
+        .absolute()
+        .top(rem_px(-REACH - ROW_GAP * 0.5))
+        .left_0()
+        .right_0()
+        .h(rem_px(REACH * 2.0))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .px(rem_px(ROW_INSET))
+        .when(targeted, |lane| {
+            lane.child(
+                div()
+                    .h(px(2.0))
+                    .w_full()
+                    .rounded_full()
+                    .bg(rows.style.ink.accent),
+            )
+        })
+        .on_prepaint_child(drag_hover_recorder_with_drop(
+            DragHoverId::Sidebar(id),
+            DragHoverKind::Nav,
+            DragHoverCommand::Process(crate::input::action::Action::CloseOverlays),
+            insert,
+            &rows.app,
+        ))
+        .on_drop::<DraggedFiles>(move |drag, window, cx| internal(&drag.paths, true, window, cx))
+        .on_drop::<gpui::ExternalPaths>(move |paths, window, cx| {
+            external(paths.paths(), false, window, cx);
+        })
+        .on_drop::<BookmarkDrag>(move |drag, window, cx| {
+            if !is_sidebar_drop_allowed(&reorder, window.mouse_position(), cx) {
+                return;
+            }
+            reorder.update(cx, |app, cx| {
+                if app.state.profiles.active().name != drag.profile {
                     return;
                 }
-                external.update(cx, |app, cx| {
-                    app.execute_drag_hover_drop_command(
-                        DragHoverDropCommand::InsertBookmarks(index),
-                        paths.paths().to_vec(),
-                        false,
-                    );
-                    cx.notify();
-                });
-            })
-            .on_drop::<BookmarkDrag>(move |drag, window, cx| {
-                if !crate::ui::sidebar::is_sidebar_drop_allowed(
-                    &reorder,
-                    window.mouse_position(),
-                    cx,
-                ) {
-                    return;
-                }
-                reorder.update(cx, |app, cx| {
-                    if app.state.profiles.active().name != drag.profile {
-                        return;
-                    }
-                    app.mark_drag_committed();
-                    insert_references(
-                        &mut app.state.profiles.active_mut().bookmarks,
-                        &[drag.path.clone()],
-                        index,
-                    );
-                    atlas_core::util::config::save_profiles(&app.state.profiles);
-                    cx.notify();
-                });
-            })
-    }
+                app.mark_drag_committed();
+                insert_references(
+                    &mut app.state.profiles.active_mut().bookmarks,
+                    std::slice::from_ref(&drag.path),
+                    index,
+                );
+                atlas_core::util::config::save_profiles(&app.state.profiles);
+                cx.notify();
+            });
+        })
 }
 
 #[cfg(test)]

@@ -12,8 +12,10 @@ use atlas_model::profiles::ProfileManager;
 use atlas_model::settings::Settings;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 const APP_NAME: &str = "atlas";
 const PORTABLE_MARKERS: &[&str] = &["portable", "portable.txt", "atlas-portable"];
@@ -105,6 +107,7 @@ fn read_or_default<T: DeserializeOwned + Default>(file: &str) -> T {
 /// Falls back to the `.bak` copy that `write_atomic` keeps where a plain rename
 /// is impossible (MSIX), so an interrupted copy never costs the user their data.
 fn read_opt<T: DeserializeOwned>(file: &str) -> Option<T> {
+    flush();
     read_with_backup(&config_dir().join(file))
 }
 
@@ -133,15 +136,78 @@ fn parse_json<T: DeserializeOwned>(path: &std::path::Path) -> Option<T> {
     }
 }
 
+/// Newest contents still waiting for the disk, by file: a burst of changes costs
+/// one write, and the synced write never holds the thread that made the change.
+struct Writer {
+    waiting: BTreeMap<PathBuf, Vec<u8>>,
+    writing: bool,
+    running: bool,
+}
+
+static WRITER: Mutex<Writer> = Mutex::new(Writer {
+    waiting: BTreeMap::new(),
+    writing: false,
+    running: false,
+});
+static WRITER_CHANGED: Condvar = Condvar::new();
+
+fn writer() -> MutexGuard<'static, Writer> {
+    WRITER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn write_json<T: Serialize>(file: &str, value: &T) {
-    let dir = config_dir();
-    match serde_json::to_vec_pretty(value) {
-        Ok(json) => {
-            if let Err(e) = write_atomic(&dir.join(file), &json) {
-                tracing::warn!("failed to write {file}: {e}");
-            }
+    let json = match serde_json::to_vec_pretty(value) {
+        Ok(json) => json,
+        Err(e) => return tracing::warn!("failed to serialize {file}: {e}"),
+    };
+    let path = config_dir().join(file);
+    let mut state = writer();
+    if !state.running {
+        state.running = std::thread::Builder::new()
+            .name("config-writer".into())
+            .spawn(write_waiting)
+            .is_ok();
+        if !state.running {
+            drop(state);
+            return write_logged(&path, &json);
         }
-        Err(e) => tracing::warn!("failed to serialize {file}: {e}"),
+    }
+    state.waiting.insert(path, json);
+    WRITER_CHANGED.notify_all();
+}
+
+fn write_logged(path: &std::path::Path, json: &[u8]) {
+    if let Err(e) = write_atomic(path, json) {
+        tracing::warn!("failed to write {}: {e}", path.display());
+    }
+}
+
+fn write_waiting() {
+    let mut state = writer();
+    loop {
+        if let Some((path, json)) = state.waiting.pop_first() {
+            state.writing = true;
+            drop(state);
+            write_logged(&path, &json);
+            state = writer();
+            state.writing = false;
+            WRITER_CHANGED.notify_all();
+        } else {
+            state = WRITER_CHANGED
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Returns once everything saved so far is on disk: call it before quitting,
+/// before reading a file back and before starting a process that will read it.
+pub fn flush() {
+    let mut state = writer();
+    while state.writing || !state.waiting.is_empty() {
+        state = WRITER_CHANGED
+            .wait(state)
+            .unwrap_or_else(PoisonError::into_inner);
     }
 }
 
@@ -229,6 +295,7 @@ pub fn save_session(tree: &atlas_model::layout_tree::Tree<TabData>) {
 }
 
 pub fn load_profiles() -> ProfileManager {
+    flush();
     let path = config_dir().join("profiles.json");
     // A corrupt primary (interrupted MSIX copy) is recovered from `.bak`.
     let readable = |p: &std::path::Path| {
@@ -281,6 +348,10 @@ pub fn load_profiles() -> ProfileManager {
 }
 
 pub fn save_profiles(profiles: &ProfileManager) {
+    write_json("profiles.json", &without_private_paths(profiles));
+}
+
+fn without_private_paths(profiles: &ProfileManager) -> ProfileManager {
     let mut profiles = profiles.clone();
     use atlas_model::profiles::{FolderViewFeature, RecentFoldersFeature};
     for profile in &mut profiles.profiles {
@@ -298,7 +369,7 @@ pub fn save_profiles(profiles: &ProfileManager) {
         profile.set_scoped::<FolderViewFeature>(&views);
     }
     refresh_bookmark_volumes(&mut profiles);
-    write_json("profiles.json", &profiles);
+    profiles
 }
 
 fn scrub_private_tree(tree: &mut atlas_model::layout_tree::Tree<TabData>) {

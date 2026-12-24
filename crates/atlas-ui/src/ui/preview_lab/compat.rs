@@ -34,9 +34,7 @@ fn kind(result: &PreviewResult) -> &'static str {
     match result {
         PreviewResult::Text { .. } => "text",
         PreviewResult::Markdown { .. } => "markdown",
-        PreviewResult::Document { .. } => "document",
         PreviewResult::Table { .. } => "table",
-        PreviewResult::Presentation { .. } => "slides",
         PreviewResult::Image { .. } => "image",
         PreviewResult::Dir { .. } => "directory",
         PreviewResult::Error(_) => "error",
@@ -78,8 +76,8 @@ pub(super) fn install(
                 }))?;
                 for (name, expected) in [
                     ("unicode.txt", "text"), ("unicode.rs", "text"), ("unicode.md", "markdown"),
-                    ("table.csv", "table"), ("utf16.csv", "table"), ("document.docx", "document"),
-                    ("workbook.xlsx", "table"), ("slides.pptx", "slides"), ("image.psd", "image"),
+                    ("table.csv", "table"), ("utf16.csv", "table"), ("document.docx", "markdown"),
+                    ("workbook.xlsx", "table"), ("slides.pptx", "markdown"), ("image.psd", "image"),
                     ("bundle.zip", "directory"), ("bundle.rar", "directory"), ("binary.txt", "binary"),
                     ("broken.docx", "error"), ("broken.xlsx", "error"), ("broken.pptx", "error"),
                     ("broken.zip", "error"), ("broken.rar", "error"), ("broken.psd", "error"), ("oversized.pptx", "error"),
@@ -126,7 +124,7 @@ pub(super) fn install(
                     ensure!(tab.entries.iter().any(|e| e.name == "niño-日本語.txt"), "{archive}: Unicode filename lost");
                     Ok(())
                 })??;
-                for (name, expected) in [("unicode.txt", "text"), ("unicode.rs", "text"), ("unicode.md", "markdown"), ("document.docx", "document"), ("table.csv", "table")] {
+                for (name, expected) in [("unicode.txt", "text"), ("unicode.rs", "text"), ("unicode.md", "markdown"), ("document.docx", "markdown"), ("table.csv", "table")] {
                     let inner = PathBuf::from("archive-files").join(name);
                     handle.update(cx, |_, _, cx| view.update(cx, |app, cx| {
                         let tile = app.state.focused_tile;
@@ -153,7 +151,7 @@ pub(super) fn install(
                 handle.update(cx, |_, _, cx| view.update(cx, |app, cx| {
                     let tile = app.state.focused_tile;
                     let idx = app.state.tab_states[&tile].miller.columns[level].entries.iter().position(|e| e.name == name).unwrap();
-                    app.miller_select(tile, level, idx, false, false);
+                    app.miller_select(tile, level, idx);
                     app.state.tab_states.get_mut(&tile).unwrap().miller.focused = level + 1;
                     cx.notify();
                 }))?;
@@ -202,7 +200,7 @@ pub(super) fn install(
             })??;
             checks.push("Miller horizontal pixel wheel reaches the outer viewport".into());
             handle.update(cx, |_, window, cx| -> anyhow::Result<()> {
-                crate::ui::shell_context_menu::diagnostic::prepare_open_with(&view, fixtures.join("unicode.txt"), window, cx);
+                crate::ui::shell_context_menu::diagnostic::prepare_open_with(&view, fixtures.join("unicode.txt"), window, cx)?;
                 window.refresh(); window.draw(cx).clear(cx);
                 crate::ui::shell_context_menu::diagnostic::check_open_with(&view, false, cx)?;
                 window.render_to_image()?.save(directory.join("open-with-collapsed.png"))?;

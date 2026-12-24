@@ -34,36 +34,32 @@ impl Slot {
             size: size(px(self.w.max(0.0)), px(self.h.max(0.0))),
         }
     }
-
-    pub fn center_y(&self) -> f32 {
-        self.y + self.h * 0.5
-    }
 }
 
 // ── Chrome type scale (matches old .text_xs / .text_sm / .text_base) ─────────
 
-/// A canvas has one native hitbox, so moving between its logical controls does
-/// not invalidate it automatically. Repaint only when the logical target changes.
+/// Nothing redraws a canvas when the pointer goes from one of its logical controls to
+/// another. Repaint only when the logical target changes.
 /// Capture also clears a stale hover when an overlay consumes the bubble event.
 pub(crate) fn track_hover<K: Clone + PartialEq + 'static>(
     key: SharedString,
-    hitbox: &gpui::Hitbox,
+    hitboxes: std::sync::Arc<Vec<gpui::Hitbox>>,
     origin: gpui::Point<Pixels>,
     hits: std::sync::Arc<Vec<(Slot, K)>>,
     window: &mut Window,
     cx: &mut gpui::App,
 ) -> Option<K> {
     let position = window.mouse_position();
-    let current = hover_target(&hits, origin, position, hitbox.is_hovered(window));
+    let over = move |window: &Window| hitboxes.iter().any(|hitbox| hitbox.is_hovered(window));
+    let current = hover_target(&hits, origin, position, over(window));
     let state = window.use_keyed_state(key, cx, |_, _| None::<K>);
     state.update(cx, |last, _| *last = current.clone());
     let owner = window.current_view();
-    let hitbox = hitbox.clone();
     window.on_mouse_event::<gpui::MouseMoveEvent>(move |event, phase, window, cx| {
         if phase != gpui::DispatchPhase::Capture {
             return;
         }
-        let next = hover_target(&hits, origin, event.position, hitbox.is_hovered(window));
+        let next = hover_target(&hits, origin, event.position, over(window));
         let changed = state.update(cx, |last, _| {
             if *last == next {
                 false
@@ -95,24 +91,6 @@ fn hover_target<K: Clone>(
             )
         })
         .flatten()
-}
-
-/// Tab label: `text_xs` (non-Windows) / `text_sm` (Windows).
-pub(crate) fn chrome_font_size_tabs(window: &Window, windows_theme: bool) -> Pixels {
-    let rem = f32::from(window.rem_size());
-    px(rem * if windows_theme { 0.875 } else { 0.75 })
-}
-
-/// Breadcrumb path labels: `text_sm` / `text_base` (Windows).
-pub(crate) fn chrome_font_size_crumbs(window: &Window, windows_theme: bool) -> Pixels {
-    let rem = f32::from(window.rem_size());
-    px(rem * if windows_theme { 1.0 } else { 0.875 })
-}
-
-/// Details column header: always `text_xs`.
-pub(crate) fn chrome_font_size_header(window: &Window) -> Pixels {
-    let rem = f32::from(window.rem_size());
-    px(rem * 0.78)
 }
 
 /// UI font at a specific size (keeps family/weight from window style).
@@ -214,44 +192,93 @@ pub(crate) fn shape_text_truncated(
     shape_text(&elided, font, font_size, color, window)
 }
 
-/// Greedy word-wrap into at most `max_lines` shaped lines. A word wider than
-/// `max_w` and any overflow past the last line are ellipsized.
-pub(crate) fn wrap_text_lines(
-    text: &str,
+/// Shapes a file name, cut in its middle when too long like in Finder: the end of a
+/// name, extension included, tells files apart as well as its start does.
+pub(crate) fn shape_name(
+    name: &str,
     font: &Font,
     font_size: Pixels,
     color: Hsla,
     max_w: f32,
-    max_lines: usize,
+    window: &Window,
+) -> ShapedLine {
+    let full = shape_text(name.to_string(), font, font_size, color, window);
+    let full_w = line_width(&full);
+    if name.is_empty() || full_w <= max_w {
+        return full;
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let cut = |kept: usize| shape_text(cut_middle(&chars, kept), font, font_size, color, window);
+    // The proportional guess lands within a letter or two of the answer.
+    let mut kept = (chars.len() as f32 * (max_w / full_w).max(0.0)) as usize;
+    let mut line = cut(kept);
+    while kept > 0 && line_width(&line) > max_w {
+        kept -= 1;
+        line = cut(kept);
+    }
+    while kept + 1 < chars.len() {
+        let longer = cut(kept + 1);
+        if line_width(&longer) > max_w {
+            break;
+        }
+        kept += 1;
+        line = longer;
+    }
+    line
+}
+
+/// `kept` letters of a name, half from each end, around an ellipsis.
+fn cut_middle(chars: &[char], kept: usize) -> String {
+    let kept = kept.min(chars.len());
+    let tail = kept / 2;
+    let head: String = chars[..kept - tail].iter().collect();
+    let tail: String = chars[chars.len() - tail..].iter().collect();
+    // A dot beside the ellipsis would read as a fourth one.
+    let edge = [' ', '.'];
+    let (head, tail) = (head.trim_end_matches(edge), tail.trim_start_matches(edge));
+    format!("{head}…{tail}")
+}
+
+/// A file name on one line, or two when it is long: broken where a reader would, then
+/// cut in its middle if it still does not fit.
+pub(crate) fn wrap_name(
+    name: &str,
+    font: &Font,
+    font_size: Pixels,
+    color: Hsla,
+    max_w: f32,
     window: &Window,
 ) -> Vec<ShapedLine> {
-    let width_of = |t: &str| line_width(&shape_text(t.to_string(), font, font_size, color, window));
-    let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for word in text.split_whitespace() {
-        let candidate = if current.is_empty() {
-            word.to_string()
-        } else {
-            format!("{current} {word}")
-        };
-        if current.is_empty() || width_of(&candidate) <= max_w {
-            current = candidate;
-        } else {
-            lines.push(std::mem::replace(&mut current, word.to_string()));
-        }
+    let full = shape_text(name.to_string(), font, font_size, color, window);
+    let Some(fits) = full.index_for_x(px(max_w)) else {
+        return vec![full];
+    };
+    let fits_below = |rest: &str| {
+        let rest = shape_text(rest.to_string(), font, font_size, color, window);
+        line_width(&rest) <= max_w
+    };
+    let (first, rest) = name.split_at(break_name(name, fits, fits_below));
+    if first.is_empty() {
+        return vec![shape_name(name, font, font_size, color, max_w, window)];
     }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    let max_lines = max_lines.max(1);
-    if lines.len() > max_lines {
-        let tail = lines.split_off(max_lines - 1).join(" ");
-        lines.push(tail);
-    }
-    lines
-        .iter()
-        .map(|line| shape_text_truncated(line, font, font_size, color, max_w, window))
-        .collect()
+    vec![
+        shape_text(first.trim_end().to_string(), font, font_size, color, window),
+        shape_name(rest.trim_start(), font, font_size, color, max_w, window),
+    ]
+}
+
+/// Where a name whose first `fits` bytes fill a line should break: after its last space,
+/// dash or underscore, unless that leaves the line half empty and the rest too long.
+fn break_name(name: &str, fits: usize, fits_below: impl Fn(&str) -> bool) -> usize {
+    let fits = (0..=fits.min(name.len()))
+        .rev()
+        .find(|at| name.is_char_boundary(*at))
+        .unwrap_or(0);
+    name[..fits]
+        .rfind([' ', '-', '_'])
+        .map(|at| at + 1)
+        .filter(|at| *at * 2 > fits || fits_below(&name[*at..]))
+        .unwrap_or(fits)
 }
 
 #[inline]
@@ -283,10 +310,6 @@ pub(crate) fn hit_first<T: Clone>(slots: &[(Slot, T)], lx: f32, ly: f32) -> Opti
 
 // ── Paint primitives ─────────────────────────────────────────────────────────
 
-pub(crate) fn paint_fill(window: &mut Window, bounds: Bounds<Pixels>, color: Hsla) {
-    window.paint_quad(gpui::fill(bounds, color));
-}
-
 pub(crate) fn paint_rounded(window: &mut Window, bounds: Bounds<Pixels>, radius: f32, color: Hsla) {
     paint_rounded_corners(window, bounds, Corners::all(px(radius.max(0.0))), color);
 }
@@ -297,14 +320,17 @@ pub(crate) fn paint_rounded_corners(
     corners: Corners<Pixels>,
     color: Hsla,
 ) {
-    window.paint_quad(gpui::quad(
+    let quad = gpui::quad(
         bounds,
         corners,
         color,
         Edges::all(px(0.0)),
         transparent_black(),
         Default::default(),
-    ));
+    );
+    // Same continuous corners as `rounded_smoothing_ios`; a full pill stays a pill.
+    let pill = corners.top_left * 2.0 >= bounds.size.width.min(bounds.size.height);
+    window.paint_quad_with_corner_smoothing(quad, if pill { 0.0 } else { 0.6 });
 }
 
 pub(crate) fn paint_svg_icon(
@@ -322,6 +348,31 @@ pub(crate) fn paint_svg_icon(
         color,
         cx,
     );
+}
+
+/// An icon turned around its centre, in turns.
+pub(crate) fn paint_svg_turned(
+    window: &mut Window,
+    cx: &mut gpui::App,
+    bounds: Bounds<Pixels>,
+    path: &'static str,
+    color: Hsla,
+    turns: f32,
+) {
+    let scale = window.scale_factor();
+    let center = bounds.center();
+    let matrix = gpui::TransformationMatrix::unit()
+        .translate(center.scale(scale))
+        .rotate(gpui::radians(turns * std::f32::consts::TAU))
+        .translate(center.scale(-scale));
+    let _ = window.paint_svg(bounds, SharedString::from(path), None, matrix, color, cx);
+}
+
+/// The same font with digits of one width, for columns of numbers.
+pub(crate) fn tabular(font: &Font) -> Font {
+    let mut font = font.clone();
+    font.features = FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]));
+    font
 }
 
 /// Same policy as `theme_icon`: Fluent glyph on Windows themes, Phosphor SVG otherwise.
@@ -417,30 +468,30 @@ pub(crate) fn paint_theme_icon_duotone(
     }
 }
 
-/// Legacy helper: SVG-only icon as fraction of slot (prefer [`paint_theme_icon`]).
-pub(crate) fn paint_icon_in_slot(
-    window: &mut Window,
-    cx: &mut gpui::App,
-    origin: gpui::Point<Pixels>,
-    slot: Slot,
-    icon_frac: f32,
-    path: &'static str,
-    color: Hsla,
-) {
-    let sz = (slot.w.min(slot.h) * icon_frac).max(1.0);
-    let b = Bounds {
-        origin: point(
-            origin.x + px(slot.x + (slot.w - sz) * 0.5),
-            origin.y + px(slot.y + (slot.h - sz) * 0.5),
-        ),
-        size: size(px(sz), px(sz)),
-    };
-    paint_svg_icon(window, cx, b, path, color);
-}
-
 #[cfg(test)]
 mod hover_tests {
     use super::*;
+
+    #[test]
+    fn names_break_after_a_word_or_where_the_line_ends() {
+        let below = |rest: &str| rest.len() <= 18;
+        assert_eq!(break_name("Présentation produit.pptx", 20, below), 14);
+        assert_eq!(break_name("budget_2026_final.xlsx", 14, below), 12);
+        // An early space is kept as long as the rest still fits on the second line.
+        assert_eq!(break_name("Démo de l’application.mp4", 22, |_| true), 9);
+        assert_eq!(break_name("Le Déroulement complet.mp4", 14, below), 14);
+        // An accent is never cut in two.
+        assert_eq!(break_name("éàü", 3, below), 2);
+    }
+
+    #[test]
+    fn long_names_lose_their_middle_and_keep_their_extension() {
+        let name: Vec<char> = "Contrat de prestation.docx".chars().collect();
+        assert_eq!(cut_middle(&name, 14), "Contrat…on.docx");
+        assert_eq!(cut_middle(&name, 10), "Contr…docx");
+        assert_eq!(cut_middle(&name, 0), "…");
+        assert_eq!(cut_middle(&['é', 'à'], 9), "é…à");
+    }
 
     #[test]
     fn chrome_targets_follow_offsets_priorities_disabled_gaps_and_occlusion() {

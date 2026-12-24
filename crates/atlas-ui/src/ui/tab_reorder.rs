@@ -41,8 +41,9 @@ impl RootDropEdge {
         matches!(self, Self::RootTop | Self::RootLeft)
     }
     pub fn preview(self, width: f32, height: f32) -> [f32; 4] {
-        let w = ((width - 5.0) / 2.0).max(0.0);
-        let h = ((height - 5.0) / 2.0).max(0.0);
+        let gap = crate::ui::dock::GUTTER;
+        let w = ((width - gap) / 2.0).max(0.0);
+        let h = ((height - gap) / 2.0).max(0.0);
         match self {
             Self::RootTop => [0.0, 0.0, width, h],
             Self::RootBottom => [0.0, height - h, width, h],
@@ -103,42 +104,29 @@ pub(crate) fn projected_order(
     order
 }
 
-/// Fixed resting slots prevent a moving neighbour from changing the drop target
-/// under a stationary pointer and oscillating the preview.
-pub(crate) fn boundary_at(x: f32, widths: &[f32], pad: f32, gap: f32) -> usize {
-    let mut left = pad;
-    for (index, width) in widths.iter().enumerate() {
-        if x < left + width * 0.5 {
-            return index;
-        }
-        left += width + gap;
-    }
-    widths.len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn root_predictions_reserve_the_actual_splitter_and_corners_have_one_target() {
         assert_eq!(
-            RootDropEdge::RootLeft.preview(1005.0, 605.0),
-            [0.0, 0.0, 500.0, 605.0]
+            RootDropEdge::RootLeft.preview(1008.0, 608.0),
+            [0.0, 0.0, 500.0, 608.0]
         );
         assert_eq!(
-            RootDropEdge::RootRight.preview(1005.0, 605.0),
-            [505.0, 0.0, 500.0, 605.0]
+            RootDropEdge::RootRight.preview(1008.0, 608.0),
+            [508.0, 0.0, 500.0, 608.0]
         );
         assert_eq!(
-            RootDropEdge::RootBottom.preview(1005.0, 605.0),
-            [0.0, 305.0, 1005.0, 300.0]
+            RootDropEdge::RootBottom.preview(1008.0, 608.0),
+            [0.0, 308.0, 1008.0, 300.0]
         );
         assert_eq!(
-            RootDropEdge::at(2.0, 2.0, 1005.0, 605.0, 20.0),
+            RootDropEdge::at(2.0, 2.0, 1008.0, 608.0, 20.0),
             Some(RootDropEdge::RootTop)
         );
-        assert_eq!(RootDropEdge::at(500.0, 300.0, 1005.0, 605.0, 20.0), None);
-        assert_eq!(RootDropEdge::at(-2.0, 2.0, 1005.0, 605.0, 20.0), None);
+        assert_eq!(RootDropEdge::at(500.0, 300.0, 1008.0, 608.0, 20.0), None);
+        assert_eq!(RootDropEdge::at(-2.0, 2.0, 1008.0, 608.0, 20.0), None);
     }
     #[test]
     fn spatial_focus_uses_distance_in_the_requested_half_plane_and_stable_ties() {
@@ -186,8 +174,5 @@ mod tests {
             vec![ids[1], ids[2], ids[0]]
         );
         assert_eq!(projected_order(&[ids[0]], ids[0], 0), vec![ids[0]]);
-        assert_eq!(boundary_at(130.0, &[100.0, 160.0, 80.0], 8.0, 6.0), 1);
-        assert_eq!(boundary_at(-10.0, &[100.0], 8.0, 6.0), 0);
-        assert_eq!(boundary_at(999.0, &[100.0], 8.0, 6.0), 1);
     }
 }

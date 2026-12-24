@@ -64,26 +64,21 @@ pub fn bordered(state: &Entity<InputState>) -> Input {
 
 /// Create a multi-line code-editor `InputState` pre-filled with `initial` text.
 /// `language` is the tree-sitter language token (e.g. `"rust"`, `"python"`).
-/// `line_numbers` controls the initial line-number gutter visibility.
-///
-/// Callers own the returned `Entity<InputState>`; subscribe to
-/// `gpui_component::input::InputEvent::Change` to track edits.
 pub fn code_editor(
     window: &mut Window,
-    cx: &mut Context<App>,
+    cx: &mut gpui::App,
     language: impl Into<SharedString>,
     initial: &str,
-    line_numbers: bool,
 ) -> Entity<InputState> {
     let language = language.into();
     let text = initial.to_string();
     cx.new(|cx| {
         let mut state = InputState::new(window, cx)
             .code_editor(language)
-            // Preview, not an IDE: no fold chevrons or indent rails in a narrow panel.
+            // Preview, not an IDE: no fold chevrons, indent rails or line numbers.
             .folding(false)
             .indent_guides(false)
-            .line_number(line_numbers);
+            .line_number(false);
         if !text.is_empty() {
             state.set_value(text, window, cx);
         }

@@ -22,6 +22,8 @@ pub struct Extension {
     pub manifest: Manifest,
     /// Directory containing `extension.toml` (synthetic/empty for builtins).
     pub dir: PathBuf,
+    /// Picture shipped beside the manifest.
+    pub icon: Option<PathBuf>,
     pub enabled: bool,
     pub builtin: bool,
 }
@@ -73,9 +75,14 @@ impl Registry {
                     continue;
                 }
                 let enabled = enabled.get(&manifest.id).copied().unwrap_or(true);
+                let icon = ["icon.svg", "icon.png"]
+                    .map(|name| ext_dir.join(name))
+                    .into_iter()
+                    .find(|path| path.is_file());
                 extensions.push(Extension {
                     manifest,
                     dir: ext_dir,
+                    icon,
                     enabled,
                     builtin: false,
                 });
@@ -445,6 +452,7 @@ mod tests {
             extensions: vec![Extension {
                 manifest,
                 dir: PathBuf::new(),
+                icon: None,
                 enabled: true,
                 builtin: false,
             }],
@@ -655,12 +663,14 @@ accepts = { extensions = ["psd"] }
             Extension {
                 manifest: provider,
                 dir: root.clone(),
+                icon: None,
                 enabled: true,
                 builtin: false,
             },
             Extension {
                 manifest: previews,
                 dir: PathBuf::new(),
+                icon: None,
                 enabled: true,
                 builtin: false,
             },
@@ -720,12 +730,14 @@ accepts = { extensions = ["psd"] }
             Extension {
                 manifest: provider,
                 dir: PathBuf::new(),
+                icon: None,
                 enabled: true,
                 builtin: false,
             },
             Extension {
                 manifest: previews,
                 dir: PathBuf::new(),
+                icon: None,
                 enabled: true,
                 builtin: false,
             },

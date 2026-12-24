@@ -266,7 +266,7 @@ impl TabData {
 }
 
 const fn default_thumbnail_size() -> f32 {
-    128.0
+    crate::settings::DEFAULT_THUMBNAIL_SIZE
 }
 
 const fn default_true() -> bool {

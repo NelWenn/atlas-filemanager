@@ -11,6 +11,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+/// The core refuses anything shorter.
+pub(crate) const MIN_PASSWORD: usize = 12;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
     Create,
@@ -27,11 +30,12 @@ pub(crate) struct Dialog {
     pub inputs: Vec<Entity<InputState>>,
     pub session: Option<Session>,
     pub profiles: HashSet<String>,
-    pub profiles_open: bool,
-    pub reveal: bool,
     pub busy: bool,
-    pub error: Option<String>,
-    pub notice: Option<String>,
+    /// Text keys of what went wrong and of what went well.
+    pub error: Option<&'static str>,
+    pub notice: Option<&'static str>,
+    /// Field the last attempt stumbled on, and when: the card shakes, then says why below it.
+    pub refused: Option<(usize, Instant)>,
     pub parents: Vec<String>,
     pub selected: Option<String>,
     pub preview: Option<PrivatePreview>,
@@ -46,6 +50,51 @@ impl Drop for Dialog {
         self.control.cancel();
     }
 }
+impl Dialog {
+    /// ponytail: sorted again at each frame. Keep the list if thousands of files make it felt.
+    pub(crate) fn entries(&self) -> Vec<vault::Entry> {
+        let parent = self.parents.last().map(String::as_str);
+        let session = self.session.as_ref();
+        session.map_or_else(Vec::new, |session| session.children(parent))
+    }
+
+    /// What the fields hold, in their order.
+    pub(crate) fn typed(&self, cx: &gpui::App) -> Vec<Zeroizing<String>> {
+        let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
+        self.inputs.iter().map(text).map(Zeroizing::new).collect()
+    }
+
+    /// Field of the password being chosen. The next one repeats it.
+    pub(crate) const fn new_password(&self) -> Option<usize> {
+        match self.phase {
+            Phase::Create => Some(0),
+            Phase::Manage => Some(1),
+            _ => None,
+        }
+    }
+
+    /// Field and reason why the new password will not do. An empty one keeps the current one.
+    pub(crate) fn password_problem(
+        &self,
+        typed: &[Zeroizing<String>],
+    ) -> Option<(usize, &'static str)> {
+        let field = self.new_password()?;
+        let (password, again) = (typed.get(field)?, typed.get(field + 1)?);
+        let unchanged = self.phase == Phase::Manage && password.is_empty();
+        if !unchanged && password.chars().count() < MIN_PASSWORD {
+            Some((field, "vault_password_length"))
+        } else if password.as_str() != again.as_str() {
+            Some((field + 1, "vault_password_mismatch"))
+        } else {
+            None
+        }
+    }
+
+    fn refuse(&mut self, field: usize, why: &'static str) {
+        self.refused = Some((field, Instant::now()));
+        self.error = Some(why);
+    }
+}
 
 pub(crate) enum PrivatePreview {
     Text(Zeroizing<String>),
@@ -57,11 +106,12 @@ enum Outcome {
     Mounted(
         atlas_core::vault::mount::Mounted,
         Option<PathBuf>,
-        Option<String>,
+        Option<&'static str>,
     ),
+    #[cfg(any(windows, target_os = "linux"))]
     MountUnavailable(Session, Option<PathBuf>, String),
     Ready(Session, Option<PathBuf>),
-    Updated(Session, Option<String>),
+    Updated(Session, &'static str),
     Preview(Session, PrivatePreview),
     Restored(PathBuf, bool),
     Failed(Option<Session>, String),
@@ -103,11 +153,10 @@ impl App {
             inputs: Vec::new(),
             session: None,
             profiles: HashSet::from([self.state.profiles.active().id.clone()]),
-            profiles_open: false,
-            reveal: false,
             busy: false,
             error: None,
             notice: None,
+            refused: None,
             parents: Vec::new(),
             selected: None,
             preview: None,
@@ -171,20 +220,28 @@ impl App {
             return;
         };
         let count = match d.phase {
-            Phase::Create => 2,
             Phase::Unlock => 1,
-            Phase::Manage => 3,
+            Phase::Create if !d.busy => 2,
+            Phase::Manage if !d.busy => 3,
             _ => 0,
         };
         if d.inputs.len() == count {
             return;
         }
-        let inputs = (0..count)
-            .map(|_| cx.new(|cx| InputState::new(window, cx).masked(true)))
-            .collect();
+        let hint = |field| match d.phase {
+            // The password is gone as soon as it is used: dots stand for it meanwhile.
+            Phase::Unlock if d.busy => "••••••••••••".into(),
+            Phase::Unlock => rust_i18n::t!("vault_password").to_string(),
+            Phase::Manage if field == 1 => rust_i18n::t!("field_optional").to_string(),
+            _ => String::new(),
+        };
+        let input = |field| {
+            let hint = hint(field);
+            cx.new(|cx| InputState::new(window, cx).placeholder(hint).masked(true))
+        };
+        let inputs = (0..count).map(input).collect();
         if let Some(d) = &mut self.vault {
             d.inputs = inputs;
-            d.reveal = false;
         }
     }
 
@@ -194,27 +251,18 @@ impl App {
         cx: &mut Context<Self>,
     ) -> FocusHandle {
         self.ensure_vault_inputs(window, cx);
-        // Preserve whichever field the user chose; never snap back from confirmation.
-        if let Some(d) = &self.vault {
-            if !d.busy {
-                for input in &d.inputs {
-                    let focus = input.read(cx).focus_handle(cx);
-                    if focus.is_focused(window) {
-                        return focus;
-                    }
-                }
-            }
+        let ready = self.vault.as_ref().filter(|d| !d.busy);
+        match ready.and_then(|d| d.inputs.first()) {
+            Some(input) => input.read(cx).focus_handle(cx),
+            None => self.overlay_focus(cx),
         }
-        let panel = self.overlay_focus(cx);
-        if panel.contains_focused(window, cx) {
-            return panel;
+    }
+
+    /// Any sign of life puts off the automatic lock.
+    pub(crate) fn touch_vault(&mut self) {
+        if let Some(d) = &mut self.vault {
+            d.last_activity = Instant::now();
         }
-        self.vault
-            .as_ref()
-            .filter(|d| !d.busy)
-            .and_then(|d| d.inputs.first())
-            .map(|i| i.read(cx).focus_handle(cx))
-            .unwrap_or(panel)
     }
 
     pub(crate) fn clear_vault_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -223,7 +271,29 @@ impl App {
                 input.update(cx, |i, cx| i.set_value("", window, cx));
             }
             d.inputs.clear();
-            d.reveal = false;
+        }
+    }
+
+    /// One step back: from a preview to the list, from the access to the open folder, else out.
+    pub(crate) fn cancel_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.vault.as_mut().filter(|d| d.session.is_some()) else {
+            return self.close_vault(window, cx);
+        };
+        if d.preview.take().is_some() {
+            cx.notify();
+        } else if d.phase == Phase::Browse {
+            self.close_vault(window, cx);
+        } else {
+            self.vault_phase(Phase::Browse, window, cx);
+        }
+    }
+
+    /// From a preview to the list, or from a folder to the one that holds it.
+    pub(crate) fn leave_vault_folder(&mut self) {
+        if let Some(d) = &mut self.vault {
+            if d.preview.take().is_none() {
+                d.selected = d.parents.pop();
+            }
         }
     }
 
@@ -261,8 +331,8 @@ impl App {
             d.phase = phase;
             d.error = None;
             d.notice = None;
+            d.refused = None;
             d.preview = None;
-            d.profiles_open = false;
             if let Some(session) = &d.session {
                 d.profiles = session.profiles().iter().cloned().collect();
             }
@@ -278,49 +348,37 @@ impl App {
         d.busy = true;
         d.error = None;
         d.notice = None;
+        d.refused = None;
         d.preview = None;
         let (tx, rx) = flume::bounded(1);
         d.rx = Some(rx);
         let wake = self.tx.clone();
         self.rt.spawn_blocking(move || {
-            let result = match job() {
+            let result = job();
+            #[cfg(any(windows, target_os = "linux"))]
+            let result = match result {
                 Outcome::Ready(session, source) => mount_ready(session, source, None),
-                Outcome::Updated(session, notice) => mount_ready(session, None, notice),
+                Outcome::Updated(session, notice) => mount_ready(session, None, Some(notice)),
                 other => other,
             };
             let _ = tx.send(result);
-            let _ = wake.send(atlas_model::app_state::BgResult::VaultWake);
+            let _ = wake.send(atlas_model::app_state::BgResult::DialogWake);
         });
     }
 
     pub(crate) fn submit_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(d) = self.vault.as_ref().filter(|d| !d.busy) else {
+        let Some(d) = self.vault.as_mut().filter(|d| !d.busy) else {
             return;
         };
         let phase = d.phase;
-        let values: Vec<_> = d
-            .inputs
-            .iter()
-            .map(|i| Zeroizing::new(i.read(cx).value().to_string()))
-            .collect();
-        if matches!(phase, Phase::Create | Phase::Manage) {
-            let (password, confirmation) = if phase == Phase::Manage {
-                (&values[1], &values[2])
-            } else {
-                (&values[0], &values[1])
-            };
-            if (!password.is_empty() || phase == Phase::Create) && password.chars().count() < 12 {
-                self.vault.as_mut().unwrap().error =
-                    Some(rust_i18n::t!("vault_password_length").to_string());
-                cx.notify();
-                return;
+        let typed = d.typed(cx);
+        if let Some((field, why)) = d.password_problem(&typed) {
+            d.refuse(field, why);
+            if let Some(input) = d.inputs.get(field) {
+                input.update(cx, |input, cx| input.focus(window, cx));
             }
-            if password.as_str() != confirmation.as_str() {
-                self.vault.as_mut().unwrap().error =
-                    Some(rust_i18n::t!("vault_password_mismatch").to_string());
-                cx.notify();
-                return;
-            }
+            cx.notify();
+            return;
         }
         let active = self.state.profiles.active().id.clone();
         let profiles: Vec<_> = self
@@ -332,40 +390,48 @@ impl App {
             .map(|p| p.id.clone())
             .collect();
         let path = d.path.clone();
-        self.clear_vault_inputs(window, cx);
-        let d = self.vault.as_mut().unwrap();
         d.control = Control::default();
         let control = d.control.clone();
+        self.clear_vault_inputs(window, cx);
+        let mut typed = typed.into_iter();
         match phase {
-            Phase::Create => self.run_vault_job(move || {
-                match vault::protect(&path, &values[0], profiles, &active, &control) {
-                    Ok(s) => Outcome::Ready(s, Some(path)),
-                    Err(e) => Outcome::Failed(None, format!("{e:#}")),
-                }
-            }),
-            Phase::Unlock => {
-                self.run_vault_job(move || match vault::unlock(&path, &values[0], &active) {
-                    Ok(s) => Outcome::Ready(s, None),
-                    Err(e) => Outcome::Failed(None, format!("{e:#}")),
-                })
-            }
-            Phase::Manage => {
-                let Some(mut s) = d.session.take() else {
+            Phase::Create => {
+                let Some(password) = typed.next() else {
                     return;
                 };
                 self.run_vault_job(move || {
-                    let new = (!values[1].is_empty()).then_some(values[1].as_str());
-                    match s.change_access(&values[0], new, profiles, &active) {
-                        Ok(()) => Outcome::Updated(
-                            s,
-                            Some(rust_i18n::t!("vault_access_saved").to_string()),
-                        ),
+                    match vault::protect(&path, &password, profiles, &active, &control) {
+                        Ok(s) => Outcome::Ready(s, Some(path)),
+                        Err(e) => Outcome::Failed(None, format!("{e:#}")),
+                    }
+                });
+            }
+            Phase::Unlock => {
+                let Some(password) = typed.next() else {
+                    return;
+                };
+                self.run_vault_job(move || match vault::unlock(&path, &password, &active) {
+                    Ok(s) => Outcome::Ready(s, None),
+                    Err(e) => Outcome::Failed(None, format!("{e:#}")),
+                });
+            }
+            Phase::Manage => {
+                let session = self.vault.as_mut().and_then(|d| d.session.take());
+                let (Some(mut s), Some(password), Some(new)) =
+                    (session, typed.next(), typed.next())
+                else {
+                    return;
+                };
+                self.run_vault_job(move || {
+                    let new = (!new.is_empty()).then_some(new.as_str());
+                    match s.change_access(&password, new, profiles, &active) {
+                        Ok(()) => Outcome::Updated(s, "vault_access_saved"),
                         Err(e) => Outcome::Failed(Some(s), format!("{e:#}")),
                     }
                 });
             }
             Phase::Restore => {
-                let Some(s) = d.session.take() else {
+                let Some(s) = self.vault.as_mut().and_then(|d| d.session.take()) else {
                     return;
                 };
                 self.run_vault_job(move || {
@@ -425,36 +491,20 @@ impl App {
                 self.vault = None;
                 self.vault_mount = Some(mounted);
                 self.navigate(self.state.focused_tile, location);
-                self.refresh_vault_parent();
+                self.refresh_all_vault_listings();
                 if let Some(notice) = notice {
-                    self.toast_info(notice);
+                    self.toast_info(rust_i18n::t!(notice).to_string());
                 }
             }
+            #[cfg(any(windows, target_os = "linux"))]
             Outcome::MountUnavailable(session, source, error) => {
-                d.path = session.root().to_path_buf();
-                d.profiles = session.profiles().iter().cloned().collect();
-                d.session = Some(session);
-                d.phase = Phase::Browse;
                 d.error = Some(vault_error(&error));
-                if let Some(source) = source {
-                    self.purge_private_history(&source);
-                    self.refresh_vault_parent();
-                }
+                self.browse_vault(session, source);
             }
-            Outcome::Ready(session, source) => {
-                d.path = session.root().to_path_buf();
-                d.profiles = session.profiles().iter().cloned().collect();
-                d.session = Some(session);
-                d.phase = Phase::Browse;
-                if let Some(source) = source {
-                    self.purge_private_history(&source);
-                    self.refresh_vault_parent();
-                }
-            }
-            Outcome::Updated(s, notice) => {
-                d.session = Some(s);
-                d.phase = Phase::Browse;
-                d.notice = notice;
+            Outcome::Ready(session, source) => self.browse_vault(session, source),
+            Outcome::Updated(session, notice) => {
+                d.notice = Some(notice);
+                self.browse_vault(session, None);
             }
             Outcome::Preview(s, text) => {
                 d.session = Some(s);
@@ -475,14 +525,43 @@ impl App {
                 if d.session.is_none() && !matches!(d.phase, Phase::Create | Phase::Unlock) {
                     d.phase = Phase::Unlock;
                 }
-                d.error = Some(vault_error(&error));
+                // Those of the attempt were already emptied: the next one gets new ones.
+                d.inputs.clear();
+                match vault_error(&error) {
+                    why @ "vault_wrong_password" => d.refuse(0, why),
+                    done @ "vault_driver_restart" => d.notice = Some(done),
+                    why => d.error = Some(why),
+                }
             }
         }
         true
     }
 
-    fn refresh_vault_parent(&mut self) {
-        self.refresh_all_vault_listings();
+    /// Lists the open folder in the dialog, for want of a place to open it as a normal one.
+    fn browse_vault(&mut self, session: Session, protected: Option<PathBuf>) {
+        if let Some(d) = &mut self.vault {
+            d.path = session.root().to_path_buf();
+            d.name = session.name().to_owned();
+            d.profiles = session.profiles().iter().cloned().collect();
+            d.session = Some(session);
+            d.phase = Phase::Browse;
+        }
+        if let Some(source) = protected {
+            self.purge_private_history(&source);
+            self.refresh_all_vault_listings();
+        }
+    }
+
+    /// Name of the protected folder open like a normal one.
+    pub(crate) fn open_vault_name(&self) -> Option<String> {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            Some(self.vault_mount.as_ref()?.name().to_owned())
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            None
+        }
     }
 
     /// Revoke the OS mount before profile snapshots, then discard all private UI state.
@@ -576,7 +655,10 @@ impl App {
                     .retain(|_, watcher| !watcher.watched_path.starts_with(&path));
                 self.purge_private_history(&path);
                 self.request_vault(root, Phase::Manage);
-                self.vault.as_mut().unwrap().session = Some(session);
+                if let Some(d) = &mut self.vault {
+                    d.name = session.name().to_owned();
+                    d.session = Some(session);
+                }
                 self.vault_phase(Phase::Manage, window, cx);
             }
         }
@@ -597,7 +679,7 @@ impl App {
             self.run_vault_job(move || {
                 match rt.block_on(atlas_core::vault::mount::install_driver()) {
                     Ok(()) => Outcome::Ready(session, None),
-                    Err(error) => Outcome::Failed(Some(session), format!("WinFsp: {error:#}")),
+                    Err(error) => Outcome::Failed(Some(session), format!("{error:#}")),
                 }
             });
             cx.notify();
@@ -612,8 +694,7 @@ impl App {
         self.goto_service_cache = None;
         self.goto_snapshot = Default::default();
         self.goto_service_generation.fetch_add(1, Ordering::SeqCst);
-        self.content_gen = self.content_gen.wrapping_add(1);
-        self.content_results.clear();
+        self.clear_content_search();
         self.state.preview.clear_all();
         self.thumb_textures.clear();
         self.file_filter_projections.clear();
@@ -624,14 +705,6 @@ impl App {
             .filter_map(|id| self.tab_data_for(id).map(|t| (id, t.location.clone())))
             .collect();
         for (id, location) in panes {
-            if let Some(path) = location.fs_dir() {
-                if !self.watchers.contains_key(&id) {
-                    if let Ok(watcher) = atlas_core::fs::watcher::watch_path(path, self.tx.clone())
-                    {
-                        self.watchers.insert(id, watcher);
-                    }
-                }
-            }
             self.spawn_list(id, location);
         }
         self.dirty_all_panes = true;
@@ -642,12 +715,11 @@ impl App {
         let public_undo = |entry: &atlas_model::undo::UndoEntry| {
             use atlas_model::undo::UndoEntry;
             match entry {
-                UndoEntry::Move { pairs } | UndoEntry::Copy { pairs } => pairs
+                UndoEntry::Move { pairs }
+                | UndoEntry::Copy { pairs }
+                | UndoEntry::Rename { pairs } => pairs
                     .iter()
                     .all(|(a, b)| !a.starts_with(source) && !b.starts_with(source)),
-                UndoEntry::Rename { from, to } => {
-                    !from.starts_with(source) && !to.starts_with(source)
-                }
                 UndoEntry::Trash { paths } => paths.iter().all(|path| !path.starts_with(source)),
             }
         };
@@ -734,9 +806,6 @@ impl App {
         {
             d.parents.push(id);
             d.selected = None;
-            d.preview = None;
-            d.error = None;
-            d.last_activity = Instant::now();
             cx.notify();
             return;
         }
@@ -808,9 +877,7 @@ impl App {
                 let control = d.control.clone();
                 this.run_vault_job(
                     move || match s.import(&paths, parent.as_deref(), &control) {
-                        Ok(()) => {
-                            Outcome::Updated(s, Some(rust_i18n::t!("vault_imported").to_string()))
-                        }
+                        Ok(()) => Outcome::Updated(s, "vault_imported"),
                         Err(e) => Outcome::Failed(Some(s), format!("{e:#}")),
                     },
                 );
@@ -854,9 +921,7 @@ impl App {
                 let control = d.control.clone();
                 this.run_vault_job(
                     move || match s.export(id.as_deref(), &destination, &control) {
-                        Ok(()) => {
-                            Outcome::Updated(s, Some(rust_i18n::t!("vault_exported").to_string()))
-                        }
+                        Ok(()) => Outcome::Updated(s, "vault_exported"),
                         Err(e) => Outcome::Failed(Some(s), format!("{e:#}")),
                     },
                 );
@@ -867,22 +932,15 @@ impl App {
     }
 }
 
-/// Decode in memory with bounded dimensions/allocation; no paths, temp files, or thumbnail cache.
-fn mount_ready(session: Session, source: Option<PathBuf>, notice: Option<String>) -> Outcome {
-    #[cfg(any(windows, target_os = "linux"))]
-    {
-        match atlas_core::vault::mount::Mounted::start(session) {
-            Ok(mount) => Outcome::Mounted(mount, source, notice),
-            Err((session, error)) => Outcome::MountUnavailable(session, source, error),
-        }
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        let _ = notice;
-        Outcome::MountUnavailable(session, source, "vault_mount_unavailable".into())
+#[cfg(any(windows, target_os = "linux"))]
+fn mount_ready(session: Session, source: Option<PathBuf>, notice: Option<&'static str>) -> Outcome {
+    match atlas_core::vault::mount::Mounted::start(session) {
+        Ok(mount) => Outcome::Mounted(mount, source, notice),
+        Err((session, error)) => Outcome::MountUnavailable(session, source, error),
     }
 }
 
+/// Decode in memory with bounded dimensions/allocation; no paths, temp files, or thumbnail cache.
 fn decode_private_image(bytes: &[u8]) -> anyhow::Result<PrivatePreview> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
@@ -899,11 +957,12 @@ fn decode_private_image(bytes: &[u8]) -> anyhow::Result<PrivatePreview> {
     Ok(PrivatePreview::Image(rendered))
 }
 
-fn vault_error(error: &str) -> String {
-    for key in [
+/// The text key for an error of the core, which may come wrapped in others.
+fn vault_error(error: &str) -> &'static str {
+    [
         "vault_driver_missing",
         "vault_mount_failed",
-        "vault_mount_unavailable",
+        "vault_driver_restart",
         "vault_driver_install_failed",
         "vault_wrong_password",
         "vault_access_denied",
@@ -923,12 +982,10 @@ fn vault_error(error: &str) -> String {
         "vault_damaged",
         "vault_invalid_manifest",
         "vault_too_many_entries",
-    ] {
-        if error.contains(key) {
-            return rust_i18n::t!(key).to_string();
-        }
-    }
-    rust_i18n::t!("vault_operation_failed").to_string()
+    ]
+    .into_iter()
+    .find(|key| error.contains(key))
+    .unwrap_or("vault_operation_failed")
 }
 
 #[cfg(feature = "ui-lab")]

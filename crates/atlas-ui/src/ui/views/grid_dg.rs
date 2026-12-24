@@ -1,303 +1,209 @@
-//! Digital Grove Grid (Icons) View Element for Atlas (`GridDgElement`).
+//! Icon view: every file is a card, a quiet tile holding its art above its name.
 //!
-//! Architectural principles (Digital Grove / Pexer / Raddebugger):
-//! 1. Stateless procedural generation: implements `gpui::Element`, `IntoElement`, `Styled`.
-//! 2. Single-cycle O(1) arithmetic layout with `RectCut`:
-//!    - Computes `cols = grid_column_count(pane_w, thumb_px, grid_gap_px, grid_pad_px)`.
-//!    - Single-cycle O(1) cell slot projection: `(pos) -> (row, col, x, y)`.
-//!    - Cell internal layout sliced with `RectCut`:
-//!      * Checkbox slot (top-left, when multi-selecting or on hover).
-//!      * Thumbnail / File icon slot (centered in the upper icon area, supporting texture thumbnails from `file_icon_for_entry` as well as fallback theme icons).
-//!      * Filename slot: UTF-8 binary search truncation (`shape_text_truncated`).
-//! 3. Hardware GPU clipping layer:
-//!    - Each cell and text label wrapped in `window.paint_layer(bounds, ...)` to ensure zero bleeding into neighbor cells.
-//! 4. 100% Drop Targets & Drag Rehydration:
-//!    - For every directory cell visible in the viewport, register `DragHoverTarget` with `DragHoverId::Folder(pane_id, entry.path.clone())`.
-//!    - On prepaint, purge stale targets for this pane with `app.pending_drag_hover_targets.retain(|t| !matches!(t.id, DragHoverId::Folder(tab, _) if tab == pane_id))`.
-//!    - Visual blinking/highlighting when `app.drag_hover.blink_id == Some(DragHoverId::Folder(pane_id, path))`.
-//! 5. Interactions & Hover:
-//!    - Native GPUI hitbox registration (`insert_hitbox(bounds, HitboxBehavior::Normal)`).
-//!    - Cell hover highlight background and cursor pointer.
-//!    - Click handling: single click select, shift-click range, ctrl-click toggle, double click to activate file/folder.
-//!    - Right click opens context menu (`open_ctx_menu`).
-//!    - Tooltip on hover (`entry_hover_tooltip`).
-//! 6. Rubber-band selection & drag-and-drop integration.
+//! The whole grid is one element. Cards are placed by arithmetic (`GridLayout`), only
+//! the rows on screen are built, and `GridHitModel` answers every pointer question
+//! with the rectangles that were really painted.
 
 use crate::app::{App, GridHitModel};
-use crate::ui::dg::cut::RectCut;
+use crate::ui::dg::motion::{
+    DisclosureMotion, GridItemBounds, GridMotion, PresenceMotion, ResourceFade,
+};
 use crate::ui::drag::FileDragSource as _;
 use crate::ui::drag_hover::{
     DragHoverCommand, DragHoverDropCommand, DragHoverId, DragHoverKind, DragHoverTarget,
 };
 use crate::ui::file_icons::FileIcon;
-use crate::ui::glass::backdrop_tint;
-use crate::ui::icons::AtlasIcon;
-use crate::ui::layout_region::{
-    layout_region, timed_layout_region, PANE_CRUMBS_TIMINGS, PANE_VIEWPORT_TIMINGS,
-};
-use crate::ui::root::{ctrl_scroll, pane_bounds_recorder, zone_recorder};
-use crate::ui::selection_checkbox;
-use crate::ui::surface::{
-    paint_rounded, paint_svg_icon, shape_text_truncated, text_origin_y, Slot,
-};
-pub(crate) const GRID_GAP: f32 = 16.0;
-pub(crate) const GRID_PAD: f32 = 12.0;
-pub(crate) const GRID_ICON_AREA: f32 = 0.72;
-pub(crate) const GRID_TEXTURE_ICON_MAX: f32 = 0.66;
-pub(crate) const GRID_BUILTIN_ICON: f32 = 0.54;
-pub(crate) const GRID_LABEL_H: f32 = 32.0;
-
-pub(crate) fn grid_label_bounds(
-    cell: Bounds<Pixels>,
-    icon_area_h: f32,
-    zoom: f32,
-) -> Bounds<Pixels> {
-    Bounds {
-        origin: point(
-            cell.origin.x + px(4.0 * zoom),
-            cell.origin.y + px(icon_area_h),
-        ),
-        size: size(
-            px((f32::from(cell.size.width) - 8.0 * zoom).max(0.0)),
-            px(GRID_LABEL_H * zoom),
-        ),
-    }
-}
 use crate::ui::group_header::GROUP_BAND_H;
+use crate::ui::icons::AtlasIcon;
+use crate::ui::kit::{self, Ink};
+use crate::ui::layout_region::{layout_region, timed_layout_region, PANE_VIEWPORT_TIMINGS};
+use crate::ui::root::{ctrl_scroll, pane_bounds_recorder, zone_recorder};
+use crate::ui::selection_checkbox::{self, CheckState};
+use crate::ui::surface::{line_width, paint_rounded, paint_svg_icon, shape_text, wrap_name};
 use atlas_model::file_entry::FileKind;
 use atlas_model::pane::TabId;
 use gpui::prelude::*;
 use gpui::ColorExt as _;
 use gpui::{
     div, point, px, size, AnyElement, App as GpuiApp, Bounds, Context, Corners, DispatchPhase,
-    Element, ElementId, Font, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Refineable,
-    ShapedLine, SharedString, Style, StyleRefinement, Styled, TextAlign, WeakEntity, Window,
+    Element, ElementId, Font, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, Pixels, ShapedLine,
+    SharedString, Style, TextAlign, WeakEntity, Window,
 };
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::{v_flex, ActiveTheme, ElementExt};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
-/// Deterministic multi-column arithmetic for grid view.
-/// Reserves 2 * pad horizontal padding before fitting columns of width `thumb` separated by `gap`.
-#[inline]
-pub fn grid_column_count(pane_w: f32, thumb: f32, gap: f32, pad: f32) -> usize {
-    let inner_avail = (pane_w - 2.0 * pad).max(thumb);
-    (((inner_avail + gap) / (thumb + gap)).floor() as usize).max(1)
+/// Air between a card's edge and its tile. It only shows while the card is raised.
+const CARD_PAD: f32 = 6.0;
+const TILE_RADIUS: f32 = 9.0;
+/// Tiles are a little wider than tall, like the art they hold.
+const TILE_RATIO: f32 = 0.78;
+/// With `CARD_PAD`, tiles line up with the folder's title above them.
+const PAD_X: f32 = 10.0;
+const PAD_Y: f32 = 4.0;
+const NAME_GAP: f32 = 7.0;
+/// Every card has room for a name on two lines.
+const NAME_LINE: f32 = 17.0;
+const NAME_LINES: usize = 2;
+const META_H: f32 = 16.0;
+const NAME_TEXT: f32 = 13.0;
+const META_TEXT: f32 = 11.0;
+/// Smaller cards only show their name.
+const META_MIN: f32 = 104.0;
+const CHECK: f32 = 16.0;
+const CHECK_INSET: f32 = 8.0;
+/// Tiles lower than this have no room for a checkbox beside their art.
+const CHECK_MIN_TILE: f32 = 56.0;
+
+/// Height under the tile: gap, name, details, margin.
+fn label_height(thumb: f32, lines: usize) -> f32 {
+    let meta = if thumb >= META_MIN { META_H } else { 0.0 };
+    NAME_GAP + lines as f32 * NAME_LINE + meta + CARD_PAD
 }
 
-/// Single-cycle O(1) cell slot projection: `(visible_pos) -> (row, col, x, y)`.
-#[inline]
-pub fn grid_cell_projection(
-    visible_pos: usize,
-    cols: usize,
-    pitch_x: f32,
-    pitch_y: f32,
-    pad_x: f32,
-    pad_y: f32,
-) -> (usize, usize, f32, f32) {
-    let cols = cols.max(1);
-    let row = visible_pos / cols;
-    let col = visible_pos % cols;
-    let x = pad_x + col as f32 * pitch_x;
-    let y = pad_y + row as f32 * pitch_y;
-    (row, col, x, y)
+/// Geometry of the grid in real pixels, shared by painting, marquee hits and
+/// keyboard scrolling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GridLayout {
+    pub cols: usize,
+    pub cell_w: f32,
+    pub cell_h: f32,
+    pub gap: f32,
+    pub pad_x: f32,
+    pub pad_y: f32,
 }
 
-/// Single-cycle O(1) reverse projection: `(lx, ly) -> Option<visible_pos>`.
-#[inline]
-pub fn grid_cell_hit_test(
-    lx: f32,
-    ly: f32,
-    cols: usize,
-    total_count: usize,
-    cell_w: f32,
-    cell_h: f32,
-    pitch_x: f32,
-    pitch_y: f32,
-    pad_x: f32,
-    pad_y: f32,
-) -> Option<usize> {
-    if cols == 0 || pitch_x <= 0.0 || pitch_y <= 0.0 {
-        return None;
-    }
-    let rel_x = lx - pad_x;
-    let rel_y = ly - pad_y;
-    if rel_x < 0.0 || rel_y < 0.0 {
-        return None;
-    }
-    let col = (rel_x / pitch_x).floor() as usize;
-    let row = (rel_y / pitch_y).floor() as usize;
-    if col >= cols {
-        return None;
-    }
-    let intra_x = rel_x - col as f32 * pitch_x;
-    let intra_y = rel_y - row as f32 * pitch_y;
-    if intra_x >= cell_w || intra_y >= cell_h {
-        return None;
-    }
-    let visible_pos = row * cols + col;
-    if visible_pos < total_count {
-        Some(visible_pos)
-    } else {
-        None
-    }
-}
-
-/// Slices a grid cell using `RectCut` into checkbox, thumbnail/icon, and filename slots.
-#[derive(Clone, Copy, Debug)]
-pub struct GridDgCellSlots {
-    pub cell: Bounds<Pixels>,
-    pub check_slot: Option<Slot>,
-    pub icon_slot: Slot,
-    pub name_slot: Slot,
-}
-
-pub fn grid_cell_cut(
-    cell_x: f32,
-    cell_y: f32,
-    cell_w: f32,
-    cell_h: f32,
-    icon_area_h: f32,
-    zoom: f32,
-    show_checkbox: bool,
-) -> GridDgCellSlots {
-    let mut cut = RectCut::new(cell_x, cell_y, cell_w, cell_h);
-    let icon_slot = cut.cut_top(icon_area_h);
-
-    let check_slot = if show_checkbox {
-        let mut check_cut = RectCut::new(icon_slot.x, icon_slot.y, icon_slot.w, icon_slot.h);
-        check_cut.pad(4.0 * zoom, 4.0 * zoom);
-        let top_strip = check_cut.cut_top(16.0 * zoom);
-        let mut top_left = RectCut::new(top_strip.x, top_strip.y, top_strip.w, top_strip.h);
-        Some(top_left.cut_left(16.0 * zoom))
-    } else {
-        None
-    };
-
-    let mut name_cut = cut;
-    name_cut.pad(4.0 * zoom, 0.0);
-    let name_slot = name_cut.remaining();
-
-    GridDgCellSlots {
-        cell: Bounds {
-            origin: point(px(cell_x), px(cell_y)),
-            size: size(px(cell_w), px(cell_h)),
-        },
-        check_slot,
-        icon_slot,
-        name_slot,
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct GridDgColors {
-    pub fg: Hsla,
-    pub accent: Hsla,
-    pub accent_fg: Hsla,
-    pub hover: Hsla,
-    pub muted: Hsla,
-}
-
-impl GridDgColors {
-    pub fn from_theme(cx: &gpui::App) -> Self {
-        let t = cx.theme();
+impl GridLayout {
+    pub(crate) fn new(pane_w: f32, thumb: f32, spacing: f32, zoom: f32) -> Self {
+        let gap = spacing.clamp(4.0, 48.0) * zoom;
+        let pad_x = PAD_X * zoom;
+        let inner = pane_w - 2.0 * pad_x;
+        let cols = ((inner + gap) / (thumb * zoom + gap)).floor().max(1.0) as usize;
+        let tile_h = (thumb - 2.0 * CARD_PAD) * TILE_RATIO;
         Self {
-            fg: t.foreground,
-            accent: t.accent,
-            accent_fg: t.accent_foreground,
-            hover: t.list_active,
-            muted: t.muted_foreground,
+            cols,
+            cell_w: 0.0,
+            cell_h: (CARD_PAD + tile_h + label_height(thumb, NAME_LINES)) * zoom,
+            gap,
+            pad_x,
+            pad_y: PAD_Y * zoom,
         }
+        .fit(pane_w)
     }
-}
 
-pub struct GridDgElement {
-    id: ElementId,
-    pane_id: TabId,
-    app: WeakEntity<App>,
-    visible: Arc<Vec<usize>>,
-    start_idx: usize,
-    end_idx: usize,
-    cols: usize,
-    total_count: usize,
-    cell_w: f32,
-    cell_h: f32,
-    pitch_x: f32,
-    pitch_y: f32,
-    pad_x: f32,
-    pad_y: f32,
-    thumb_px: f32,
-    icon_area_h: f32,
-    scroll_y: f32,
-    viewport_h: f32,
-    zoom_scale: f32,
-    colors: GridDgColors,
-    font: Font,
-    font_size: Pixels,
-    bands: atlas_model::grouping::RowBands,
-    style: StyleRefinement,
-}
-
-impl GridDgElement {
-    /// Group header bands between rows; empty when ungrouped.
-    pub fn bands(mut self, bands: atlas_model::grouping::RowBands) -> Self {
-        self.bands = bands;
+    /// Cards share the width that is left over, so both edges of the grid stay flush.
+    fn fit(mut self, pane_w: f32) -> Self {
+        let inner = pane_w - 2.0 * self.pad_x + self.gap;
+        self.cell_w = (inner / self.cols as f32 - self.gap).max(1.0);
         self
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        pane_id: TabId,
-        app: WeakEntity<App>,
-        visible: Arc<Vec<usize>>,
-        start_idx: usize,
-        end_idx: usize,
-        cols: usize,
-        total_count: usize,
-        cell_w: f32,
-        cell_h: f32,
-        pitch_x: f32,
-        pitch_y: f32,
-        pad_x: f32,
-        pad_y: f32,
-        thumb_px: f32,
-        icon_area_h: f32,
-        scroll_y: f32,
-        viewport_h: f32,
-        zoom_scale: f32,
-        colors: GridDgColors,
-        font: Font,
-        font_size: Pixels,
-    ) -> Self {
+    pub(crate) fn pitch_x(&self) -> f32 {
+        self.cell_w + self.gap
+    }
+
+    /// Rows sit closer than columns: most names leave their second line empty.
+    pub(crate) fn pitch_y(&self) -> f32 {
+        self.cell_h + self.gap * 0.6
+    }
+
+    /// Top-left corner of a card in the scrolled content, group bands aside.
+    pub(crate) fn origin(&self, pos: usize) -> (f32, f32) {
+        (
+            self.pad_x + (pos % self.cols) as f32 * self.pitch_x(),
+            self.pad_y + (pos / self.cols) as f32 * self.pitch_y(),
+        )
+    }
+}
+
+/// Parts of a card whose size may still be animating.
+struct CardSlots {
+    /// The card itself, without the line its name leaves empty.
+    card: Bounds<Pixels>,
+    tile: Bounds<Pixels>,
+    name: Bounds<Pixels>,
+    meta: Bounds<Pixels>,
+}
+
+impl CardSlots {
+    fn new(cell: Bounds<Pixels>, thumb: f32, lines: usize, zoom: f32) -> Self {
+        let pad = px(CARD_PAD * zoom);
+        let w = (cell.size.width - pad * 2.0).max(px(1.0));
+        let tile_h = cell.size.height - pad - px(label_height(thumb, NAME_LINES) * zoom);
+        let tile = Bounds::new(cell.origin + point(pad, pad), size(w, tile_h.max(px(1.0))));
+        let name = Bounds::new(
+            point(tile.left(), tile.bottom() + px(NAME_GAP * zoom)),
+            size(w, px(lines as f32 * NAME_LINE * zoom)),
+        );
+        let card_h = tile.bottom() - cell.top() + px(label_height(thumb, lines) * zoom);
         Self {
-            id: ElementId::Name(SharedString::from(format!("grid-dg-{}", pane_id.0))),
-            pane_id,
-            app,
-            visible,
-            start_idx,
-            end_idx,
-            cols: cols.max(1),
-            total_count,
-            cell_w,
-            cell_h,
-            pitch_x,
-            pitch_y,
-            pad_x,
-            pad_y,
-            thumb_px,
-            icon_area_h,
-            scroll_y,
-            viewport_h,
-            zoom_scale,
-            colors,
-            font,
-            font_size,
-            bands: Default::default(),
-            style: StyleRefinement::default(),
+            card: Bounds::new(cell.origin, size(cell.size.width, card_h)),
+            tile,
+            name,
+            meta: Bounds::new(name.bottom_left(), size(w, px(META_H * zoom))),
         }
     }
+
+    fn check(&self, zoom: f32) -> Option<Bounds<Pixels>> {
+        (self.tile.size.height >= px(CHECK_MIN_TILE * zoom)).then(|| {
+            Bounds::new(
+                self.tile.origin + point(px(CHECK_INSET * zoom), px(CHECK_INSET * zoom)),
+                size(px(CHECK * zoom), px(CHECK * zoom)),
+            )
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Card {
+    pos: usize,
+    entry: usize,
+    path: PathBuf,
+    /// The name, already broken and coloured.
+    name: Vec<ShapedLine>,
+    /// What is known about it, then the same in fewer words when that is too long.
+    meta: Vec<SharedString>,
+    icon: FileIcon,
+    /// Place in the scrolled content, motion included.
+    at: GridItemBounds,
+    hidden: bool,
+    symlink: bool,
+    selected: bool,
+    cursor: bool,
+    hovered: bool,
+    /// Files dragged over this folder are about to open it.
+    blinking: bool,
+    /// Its name is under the rename field.
+    unnamed: bool,
+    /// 0 at rest, 1 once lifted under the pointer.
+    raised: f32,
+    checked_at: Option<Instant>,
+    art_opacity: f32,
+    opacity: f32,
+    /// False while a removed card fades out.
+    interactive: bool,
+}
+
+pub(crate) struct GridDgElement {
+    pane: TabId,
+    app: WeakEntity<App>,
+    cells: Arc<Vec<usize>>,
+    range: std::ops::Range<usize>,
+    layout: GridLayout,
+    bands: atlas_model::grouping::RowBands,
+    thumb: f32,
+    scroll_y: f32,
+    viewport_h: f32,
+    zoom: f32,
+    /// Fill of the selected name and the ink on it.
+    selection: (Hsla, Hsla),
+    focused: bool,
+    font: Font,
+    /// Where the rename field lies in the content.
+    field: Option<Bounds<Pixels>>,
 }
 
 impl IntoElement for GridDgElement {
@@ -307,73 +213,327 @@ impl IntoElement for GridDgElement {
     }
 }
 
-impl Styled for GridDgElement {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
+pub(crate) struct GridDgPrepaint {
+    hitbox: Hitbox,
+    cards: Vec<Card>,
+}
+
+impl GridDgElement {
+    /// Cards of the rows on screen at their resting place, read from the app's state.
+    fn collect(&self, layout: &GridLayout, fg: Hsla, app: &App, window: &Window) -> Vec<Card> {
+        let Some(tab) = app.state.tab_states.get(&self.pane) else {
+            return Vec::new();
+        };
+        let mut font = self.font.clone();
+        font.weight = FontWeight::MEDIUM;
+        let room = layout.cell_w - (2.0 * CARD_PAD + 10.0) * self.zoom;
+        self.range
+            .clone()
+            .filter_map(|pos| {
+                let entry = *self.cells.get(pos)?;
+                let file = tab.entries.get(entry)?;
+                let path = file.path();
+                let is_dir = matches!(file.kind(), FileKind::Dir);
+                let selected = tab.selection.selected.contains(&entry);
+                let (x, y) = layout.origin(pos);
+                let mut meta = Vec::new();
+                if self.thumb >= META_MIN {
+                    let items = is_dir.then(|| app.folder_items(&path)).flatten();
+                    // An empty folder may still hide a file or two, which nobody asked about.
+                    let size = file
+                        .size()
+                        .filter(|size| !is_dir || (*size > 0 && items != Some(0)))
+                        .map(crate::ui::humanize::format_size);
+                    let items = items.map(|items| crate::ui::humanize::count_items(items as usize));
+                    if let (Some(items), Some(size)) = (&items, &size) {
+                        meta.push(format!("{items} · {size}").into());
+                    }
+                    meta.extend(items.or(size).map(SharedString::from));
+                }
+                let y = y + self.bands.shift(pos / layout.cols);
+                let name = wrap_name(
+                    &file.shown_name(),
+                    &font,
+                    px(NAME_TEXT * self.zoom),
+                    if selected { self.selection.1 } else { fg },
+                    room,
+                    window,
+                );
+                let unnamed = self.field.is_some_and(|field| {
+                    let cell = size(px(layout.cell_w), px(layout.cell_h));
+                    let cell = Bounds::new(point(px(x), px(y)), cell);
+                    let slots = CardSlots::new(cell, self.thumb, name.len(), self.zoom);
+                    slots.name.intersects(&field)
+                });
+                Some(Card {
+                    pos,
+                    entry,
+                    name,
+                    meta,
+                    icon: app.file_icon_for_entry(&path, &file.kind(), file.extension().as_deref()),
+                    at: GridItemBounds {
+                        x,
+                        y,
+                        w: layout.cell_w,
+                        h: layout.cell_h,
+                    },
+                    hidden: file.is_hidden(),
+                    symlink: file.is_symlink(),
+                    selected,
+                    cursor: tab.selection.keyboard_cursor == Some(entry),
+                    hovered: app.grid_hover == Some((self.pane, entry)),
+                    blinking: is_dir
+                        && app.drag_hover.blink_id.as_ref()
+                            == Some(&DragHoverId::Folder(self.pane, path.clone())),
+                    unnamed,
+                    raised: 0.0,
+                    checked_at: None,
+                    art_opacity: 1.0,
+                    opacity: 1.0,
+                    interactive: true,
+                    path,
+                })
+            })
+            .collect()
+    }
+
+    /// Folders on screen take dropped files and open when the drag lingers on them.
+    fn register_drop_targets(
+        &self,
+        cards: &[Card],
+        model: &GridHitModel,
+        visible: Bounds<Pixels>,
+        dragging: bool,
+        app: &mut App,
+    ) {
+        let pane = self.pane;
+        app.pending_drag_hover_targets
+            .retain(|target| !matches!(target.id, DragHoverId::Folder(tab, _) if tab == pane));
+        if !dragging {
+            return;
+        }
+        let folders: Vec<_> = {
+            let Some(tab) = app.state.tab_states.get(&pane) else {
+                return;
+            };
+            cards
+                .iter()
+                .filter(|card| {
+                    tab.entries
+                        .get(card.entry)
+                        .is_some_and(|file| matches!(file.kind(), FileKind::Dir))
+                })
+                .map(|card| DragHoverTarget {
+                    id: DragHoverId::Folder(pane, card.path.clone()),
+                    bounds: self
+                        .slots(card, model.cell_bounds(card.pos))
+                        .card
+                        .intersect(&visible),
+                    kind: DragHoverKind::Folder,
+                    command: DragHoverCommand::NavigatePathIn(pane, card.path.clone()),
+                    drop_command: Some(DragHoverDropCommand::TransferTo(card.path.clone())),
+                })
+                .collect()
+        };
+        for target in folders {
+            app.register_drag_hover_target(target);
+        }
+    }
+
+    fn slots(&self, card: &Card, cell: Bounds<Pixels>) -> CardSlots {
+        CardSlots::new(cell, self.thumb, card.name.len(), self.zoom)
+    }
+
+    fn state_key(&self, what: &str) -> SharedString {
+        SharedString::from(format!("grid-{what}-{}", self.pane.0))
+    }
+
+    fn paint_card(
+        &self,
+        card: &Card,
+        cell: Bounds<Pixels>,
+        ink: &Ink,
+        window: &mut Window,
+        cx: &mut GpuiApp,
+    ) {
+        let z = self.zoom;
+        let slots = self.slots(card, cell);
+        let bounds = slots.card;
+        let card_radius = Corners::all(px(kit::CARD_RADIUS * z));
+        if card.raised > 0.0 {
+            window.with_element_opacity(Some(card.raised), |window| {
+                window.paint_drop_shadows(bounds, card_radius, &kit::card_shadow(ink.dark));
+                window.paint_quad(gpui::quad(
+                    bounds,
+                    card_radius,
+                    kit::raised_card(cx),
+                    px(1.0),
+                    ink.hairline,
+                    Default::default(),
+                ));
+            });
+        }
+
+        let tile = if card.blinking {
+            ink.accent.opacity(0.22)
+        } else if card.selected && self.focused {
+            ink.accent.opacity(if ink.dark { 0.26 } else { 0.13 })
+        } else if card.selected {
+            ink.pressed
+        } else {
+            ink.fill
+        };
+        paint_rounded(window, slots.tile, TILE_RADIUS * z, tile);
+        if card.cursor && !card.selected {
+            window.paint_quad(
+                gpui::outline(bounds, ink.accent.opacity(0.65), Default::default())
+                    .corner_radii(card_radius),
+            );
+        }
+        if card.interactive {
+            crate::ui::operation_feedback::paint_file_feedback(
+                &self.app,
+                &card.path,
+                bounds,
+                ink.accent,
+                kit::CARD_RADIUS * z,
+                window,
+                cx,
+            );
+        }
+
+        window.with_element_opacity(
+            card.hidden.then_some(super::rename::HIDDEN_OPACITY),
+            |window| {
+                let art = self.paint_art(card, slots.tile, ink, window, cx);
+                if card.symlink {
+                    window.paint_layer(art, |window| {
+                        super::rename::paint_symlink_badge(
+                            window,
+                            cx,
+                            art,
+                            kit::raised_card(cx),
+                            ink.fg,
+                        );
+                    });
+                }
+                self.paint_label(card, &slots, ink, window, cx);
+            },
+        );
+
+        // The empty box fades in with the card; a checked one stays.
+        let check = if card.selected { 1.0 } else { card.raised };
+        if let Some(slot) = slots.check(z).filter(|_| check > 0.0) {
+            window.with_element_opacity(Some(check), |window| {
+                window.paint_layer(slot, |window| {
+                    let state = if card.selected {
+                        CheckState::Checked
+                    } else {
+                        CheckState::Empty
+                    };
+                    selection_checkbox::paint(
+                        window,
+                        cx,
+                        slot.center(),
+                        CHECK * z,
+                        state,
+                        false,
+                        card.checked_at,
+                    );
+                });
+            });
+        }
+    }
+
+    /// The picture, preview or type icon in its tile. Returns what it covers.
+    fn paint_art(
+        &self,
+        card: &Card,
+        tile: Bounds<Pixels>,
+        ink: &Ink,
+        window: &mut Window,
+        cx: &mut GpuiApp,
+    ) -> Bounds<Pixels> {
+        let (w, h) = (f32::from(tile.size.width), f32::from(tile.size.height));
+        let edge = (w * 0.62).min(h * 0.82).round();
+        let icon = Bounds::centered_at(tile.center(), size(px(edge), px(edge)));
+        match &card.icon {
+            FileIcon::PreviewTexture(texture) => {
+                window.with_element_opacity(Some(card.art_opacity), |window| {
+                    let slot = tile.inset(px((h * 0.08).max(3.0 * self.zoom)));
+                    crate::ui::thumbs::paint_preview(window, texture, slot, ink.hairline)
+                })
+            }
+            FileIcon::IconTexture(texture) => {
+                let texture = texture.for_size(edge);
+                let icon = crate::ui::thumbs::contain_bounds(&texture, icon);
+                let _ = window.paint_image(icon, icon, Corners::default(), texture, 0, false);
+                icon
+            }
+            FileIcon::Builtin { kind, .. } => {
+                let glyph = if matches!(kind, FileKind::Dir) {
+                    AtlasIcon::Folder
+                } else {
+                    AtlasIcon::File
+                };
+                paint_svg_icon(window, cx, icon, glyph.path(), ink.muted);
+                icon
+            }
+        }
+    }
+
+    /// Name and details, centred. A selected name sits in a pill, like on the Mac.
+    fn paint_label(
+        &self,
+        card: &Card,
+        slots: &CardSlots,
+        ink: &Ink,
+        window: &mut Window,
+        cx: &mut GpuiApp,
+    ) {
+        let z = self.zoom;
+        if !card.unnamed {
+            if card.selected {
+                let text_w = card.name.iter().map(line_width).fold(0.0, f32::max);
+                let hug = size(px(text_w + 12.0 * z), slots.name.size.height + px(2.0 * z));
+                let hug = Bounds::centered_at(slots.name.center(), hug);
+                paint_rounded(window, hug, 5.0 * z, self.selection.0);
+            }
+            let mut slot = slots.name;
+            slot.size.height = px(NAME_LINE * z);
+            for line in &card.name {
+                paint_centered(line, slot, window, cx);
+                slot.origin.y += slot.size.height;
+            }
+        }
+        for meta in &card.meta {
+            let size = px(META_TEXT * z);
+            let line = shape_text(meta.clone(), &self.font, size, ink.muted, window);
+            if line_width(&line) <= f32::from(slots.meta.size.width) {
+                paint_centered(&line, slots.meta, window, cx);
+                break;
+            }
+        }
     }
 }
 
-#[derive(Clone)]
-struct RawCellData {
-    pos: usize,
-    entry_idx: usize,
-    rel_x: f32,
-    rel_y: f32,
-    visual_w: f32,
-    visual_h: f32,
-    name: String,
-    path: PathBuf,
-    is_dir: bool,
-    is_hidden: bool,
-    is_symlink: bool,
-    selected: bool,
-    cursor: bool,
-    hovered: bool,
-    blinking: bool,
-    editing: bool,
-    dimmed: bool,
-    show_cell_check: bool,
-    icon: FileIcon,
-}
-
-#[derive(Clone)]
-pub struct GridDgPreparedCell {
-    interactive: bool,
-    pub texture_opacity: f32,
-    pub opacity: f32,
-    pub pos: usize,
-    pub entry_idx: usize,
-    pub rel_x: f32,
-    pub rel_y: f32,
-    pub visual_w: f32,
-    pub visual_h: f32,
-    pub slots: GridDgCellSlots,
-    pub line: ShapedLine,
-    pub path: PathBuf,
-    pub icon: FileIcon,
-    pub is_dir: bool,
-    pub is_hidden: bool,
-    pub is_symlink: bool,
-    pub selected: bool,
-    pub selected_at: Option<std::time::Instant>,
-    pub cursor: bool,
-    pub hovered: bool,
-    pub blinking: bool,
-    pub editing: bool,
-    pub dimmed: bool,
-}
-
-pub struct GridDgPrepaint {
-    hitbox: Hitbox,
-    cells: Vec<GridDgPreparedCell>,
+fn paint_centered(line: &ShapedLine, slot: Bounds<Pixels>, window: &mut Window, cx: &mut GpuiApp) {
+    let _ = line.paint(
+        slot.origin,
+        slot.size.height,
+        TextAlign::Center,
+        Some(slot.size.width),
+        window,
+        cx,
+    );
 }
 
 impl Element for GridDgElement {
-    type RequestLayoutState = Style;
+    type RequestLayoutState = ();
     type PrepaintState = GridDgPrepaint;
 
     fn id(&self) -> Option<ElementId> {
-        Some(self.id.clone())
+        Some(ElementId::Name(self.state_key("dg")))
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -386,15 +546,12 @@ impl Element for GridDgElement {
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut GpuiApp,
-    ) -> (LayoutId, Self::RequestLayoutState) {
+    ) -> (LayoutId, ()) {
         crate::perf::count("grid_dg.layout");
         let mut style = Style::default();
-        style.refine(&self.style);
-        style.size.width =
-            gpui::Length::Definite(gpui::DefiniteLength::Relative(gpui::relative(1.0)));
-        style.size.height =
-            gpui::Length::Definite(gpui::DefiniteLength::Relative(gpui::relative(1.0)));
-        (window.request_layout(style.clone(), [], cx), style)
+        style.position = gpui::Position::Absolute;
+        style.inset = gpui::Edges::all(px(0.0).into());
+        (window.request_layout(style, [], cx), ())
     }
 
     fn prepaint(
@@ -402,390 +559,172 @@ impl Element for GridDgElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Style,
+        _request_layout: &mut (),
         window: &mut Window,
         cx: &mut GpuiApp,
-    ) -> Self::PrepaintState {
+    ) -> GridDgPrepaint {
         crate::perf::count("grid_dg.prepaint");
-
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        // Slit/sub-pixel culling: if pane is collapsing/narrower than 12px, bypass text shaping & processing
-        if bounds.size.width < px(12.0) || bounds.size.height < px(12.0) {
-            return GridDgPrepaint {
-                hitbox,
-                cells: Vec::new(),
-            };
-        }
-
-        let Some(app_entity) = self.app.upgrade() else {
-            return GridDgPrepaint {
-                hitbox,
-                cells: Vec::new(),
-            };
+        let empty = |hitbox| GridDgPrepaint {
+            hitbox,
+            cards: Vec::new(),
         };
-
-        let pane_id = self.pane_id;
-        let visible = self.visible.clone();
-        let start_idx = self.start_idx;
-        let end_idx = self.end_idx;
-        let cols = self.cols;
-        let cell_w = self.cell_w;
-        let cell_h = self.cell_h;
-        let pitch_x = self.pitch_x;
-        let pitch_y = self.pitch_y;
-        let pad_x = self.pad_x;
-        let pad_y = self.pad_y;
-        let _thumb_px = self.thumb_px;
-        let icon_area_h = self.icon_area_h;
-        let scroll_y = self.scroll_y;
-        let viewport_h = self.viewport_h;
-        let zoom_scale = self.zoom_scale;
-        let total_count = self.total_count;
-
+        // A pane folding away is not worth shaping text for.
+        if bounds.size.width < px(12.0) || bounds.size.height < px(12.0) {
+            return empty(hitbox);
+        }
+        let Some(app_entity) = self.app.upgrade() else {
+            return empty(hitbox);
+        };
+        let pane = self.pane;
+        // The width is only certain here; cards fill it on the very same frame.
+        let layout = self.layout.fit(f32::from(bounds.size.width));
+        self.layout = layout;
+        let viewport = Bounds::new(
+            point(bounds.origin.x, bounds.origin.y + px(self.scroll_y)),
+            size(bounds.size.width, px(self.viewport_h)),
+        );
         let mut model = GridHitModel {
             presented: Vec::new(),
-            bounds: Bounds {
-                origin: point(bounds.origin.x, bounds.origin.y + px(scroll_y)),
-                size: size(bounds.size.width, px(viewport_h)),
-            },
-            pad_x,
-            pad_y,
+            bounds: viewport,
+            pad_x: layout.pad_x,
+            pad_y: layout.pad_y,
             scroll_x: 0.0,
-            scroll_y,
-            cell_w,
-            cell_h,
-            cols,
+            scroll_y: self.scroll_y,
+            cell_w: layout.cell_w,
+            cell_h: layout.cell_h,
+            cols: layout.cols,
             major_rows: 0,
-            pitch_y,
-            pitch_x,
-            visible: visible.clone(),
-            start_idx,
-            end_idx,
-            total_count,
+            pitch_y: layout.pitch_y(),
+            pitch_x: layout.pitch_x(),
+            visible: self.cells.clone(),
+            start_idx: self.range.start,
+            end_idx: self.range.end,
+            total_count: self.cells.len(),
             bands: self.bands.clone(),
         };
 
-        let viewport_bounds = Bounds {
-            origin: bounds.origin,
-            size: size(bounds.size.width, px(viewport_h)),
-        };
-        let content_mask = window.content_mask().bounds;
-
-        // Hydrate state directly from App and TabState
-        let has_gpui_drag = cx.has_active_drag();
-        let mut raw_cells = app_entity.update(cx, |app, _| {
-            // Register GridHitModel for hit testing
-            app.grid_hit.insert(pane_id, model.clone());
-
-            // Record row rects for selection and OLE drag bounds
-            let row_rects: Vec<(usize, Bounds<Pixels>)> = (start_idx..end_idx)
-                .filter_map(|pos| {
-                    visible
-                        .get(pos)
-                        .copied()
-                        .filter(|entry_idx| !atlas_model::grouping::is_virtual_cell(*entry_idx))
-                        .map(|entry_idx| (entry_idx, model.cell_bounds(pos)))
-                })
-                .collect();
-            app.row_rects.borrow_mut().insert(pane_id, row_rects);
-
-            let is_drag_active = app.is_drag_active(has_gpui_drag);
-            if is_drag_active {
-                // Drop targets & drag rehydration:
-                // 1. Purge stale targets for this pane
-                app.pending_drag_hover_targets
-                    .retain(|t| !matches!(t.id, DragHoverId::Folder(tab, _) if tab == pane_id));
-            } else if !app.pending_drag_hover_targets.is_empty() {
-                app.pending_drag_hover_targets
-                    .retain(|t| !matches!(t.id, DragHoverId::Folder(tab, _) if tab == pane_id));
-            }
-
-            let Some(tab_state) = app.state.tab_states.get(&pane_id) else {
-                return Vec::new();
-            };
-
-            let show_checkboxes = tab_state.selection.selected.len() > 1;
-
-            // 2. Collect visible folder targets only if drag is active
-            let mut folder_targets = Vec::new();
-            if is_drag_active {
-                for pos in start_idx..end_idx {
-                    if let Some(&entry_idx) = visible.get(pos) {
-                        if let Some(entry) = tab_state.entries.get(entry_idx) {
-                            if matches!(entry.kind(), FileKind::Dir) {
-                                let cell_b = model.cell_bounds(pos);
-                                folder_targets.push(DragHoverTarget {
-                                    id: DragHoverId::Folder(pane_id, entry.path()),
-                                    bounds: cell_b
-                                        .intersect(&viewport_bounds)
-                                        .intersect(&content_mask),
-                                    kind: DragHoverKind::Folder,
-                                    command: DragHoverCommand::NavigatePathIn(
-                                        pane_id,
-                                        entry.path(),
-                                    ),
-                                    drop_command: Some(DragHoverDropCommand::TransferTo(
-                                        entry.path(),
-                                    )),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Collect raw cell details for text shaping
-            let mut items = Vec::with_capacity(end_idx.saturating_sub(start_idx));
-            for pos in start_idx..end_idx {
-                let Some(&entry_idx) = visible.get(pos) else {
-                    continue;
-                };
-                let Some(entry) = tab_state.entries.get(entry_idx) else {
-                    continue;
-                };
-
-                let (row, _, rel_x, rel_y) =
-                    grid_cell_projection(pos, cols, pitch_x, pitch_y, pad_x, pad_y);
-                let rel_y = rel_y + self.bands.shift(row);
-                let is_dir = matches!(entry.kind(), FileKind::Dir);
-                let selected = tab_state.selection.selected.contains(&entry_idx);
-                let cursor = tab_state.selection.keyboard_cursor == Some(entry_idx);
-                let hovered = app.grid_hover == Some((pane_id, entry_idx));
-                let blinking = is_dir
-                    && app.drag_hover.blink_id.as_ref()
-                        == Some(&DragHoverId::Folder(pane_id, entry.path()));
-                let editing =
-                    crate::ui::views::rename::active_input(app, pane_id, entry_idx).is_some();
-                let dimmed = crate::ui::views::rename::dim_other_entry(app, pane_id, entry_idx);
-                let show_cell_check = selected && show_checkboxes;
-                let icon = app.file_icon_for_entry(
-                    &entry.path(),
-                    &entry.kind(),
-                    entry.extension().as_deref(),
-                );
-
-                items.push(RawCellData {
-                    pos,
-                    entry_idx,
-                    rel_x,
-                    rel_y,
-                    visual_w: cell_w,
-                    visual_h: cell_h,
-                    name: entry.name.to_string(),
-                    path: entry.path(),
-                    is_dir,
-                    is_hidden: entry.is_hidden(),
-                    is_symlink: entry.is_symlink(),
-                    selected,
-                    cursor,
-                    hovered,
-                    blinking,
-                    editing,
-                    dimmed,
-                    show_cell_check,
-                    icon,
-                });
-            }
-
-            for target in folder_targets {
-                app.register_drag_hover_target(target);
-            }
-
-            items
-        });
-
-        let now = std::time::Instant::now();
-        let (epoch, instant) = {
+        let has_drag = cx.has_active_drag();
+        let now = Instant::now();
+        let fg = cx.theme().foreground;
+        let (mut cards, epoch, instant) = {
             let app = app_entity.read(cx);
-            (
-                app.state.tab_states.get(&pane_id).map_or(0, |ts| {
-                    super::details_element::row_content_epoch(ts, app.type_filters.get(&pane_id))
-                }),
-                cx.reduce_motion()
-                    || app.rubber.is_some()
-                    || app.rename_edit.is_some()
-                    || app.is_drag_active(has_gpui_drag),
-            )
+            let epoch = app.state.tab_states.get(&pane).map_or(0, |tab| {
+                super::details_element::row_content_epoch(tab, app.type_filters.get(&pane))
+            });
+            let instant = cx.reduce_motion()
+                || app.rubber.is_some()
+                || app.rename_edit.is_some()
+                || app.is_drag_active(has_drag);
+            (self.collect(&layout, fg, app, window), epoch, instant)
         };
-        let motion = window.use_keyed_state(
-            SharedString::from(format!("grid-cell-motion-{}", pane_id.0)),
-            cx,
-            |_, _| crate::ui::dg::motion::GridMotion::<PathBuf>::new(epoch),
-        );
-        let targets: Vec<_> = raw_cells
+
+        let motion = window.use_keyed_state(self.state_key("motion"), cx, |_, _| {
+            GridMotion::<PathBuf>::new(layout.cols)
+        });
+        let targets: Vec<_> = cards
             .iter()
-            .map(|c| {
-                (
-                    c.path.clone(),
-                    c.pos,
-                    crate::ui::dg::motion::GridItemBounds {
-                        x: c.rel_x,
-                        y: c.rel_y,
-                        w: cell_w,
-                        h: cell_h,
-                    },
-                )
-            })
+            .map(|card| (card.path.clone(), card.pos, card.at))
             .collect();
-        let (bounds_list, moving) =
-            motion.update(cx, |state, _| state.sample(&targets, epoch, instant, now));
-        for (cell, (_, b)) in raw_cells.iter_mut().zip(bounds_list) {
-            cell.rel_x = b.x;
-            cell.rel_y = b.y;
-            cell.visual_w = b.w;
-            cell.visual_h = b.h;
+        let (places, mut moving) = motion.update(cx, |motion, _| {
+            motion.sample(&targets, layout.cols, instant, now)
+        });
+        for (card, (_, place)) in cards.iter_mut().zip(places) {
+            card.at = place;
         }
-        model.presented = raw_cells
+
+        let raise = window.use_keyed_state(self.state_key("raise"), cx, |_, _| {
+            DisclosureMotion::<PathBuf>::new()
+        });
+        let hovered: Vec<_> = cards
             .iter()
-            .map(|c| {
-                (
-                    c.pos,
-                    Bounds {
-                        origin: point(bounds.origin.x + px(c.rel_x), bounds.origin.y + px(c.rel_y)),
-                        size: size(px(c.visual_w), px(c.visual_h)),
-                    },
-                )
+            .map(|card| (card.path.clone(), card.hovered))
+            .collect();
+        let (raised, running) = raise.update(cx, |raise, _| raise.sample(&hovered, instant, now));
+        moving |= running;
+
+        let feedback = window.use_keyed_state(self.state_key("checks"), cx, |_, _| {
+            selection_checkbox::SelectionFeedback::<PathBuf>::default()
+        });
+        let selection: Vec<_> = cards
+            .iter()
+            .map(|card| (card.path.clone(), card.selected))
+            .collect();
+        let checked = feedback.update(cx, |feedback, _| feedback.sample(&selection, now));
+
+        let resources = window.use_keyed_state(self.state_key("thumbnails"), cx, |_, _| {
+            ResourceFade::<PathBuf>::new()
+        });
+        let textures: Vec<_> = cards
+            .iter()
+            .map(|card| {
+                let texture = match &card.icon {
+                    FileIcon::PreviewTexture(texture) => Some(texture.id),
+                    _ => None,
+                };
+                (card.path.clone(), texture)
             })
             .collect();
-        app_entity.update(cx, |app, view_cx| {
+        let (art, running) = resources.update(cx, |fade, _| fade.sample(&textures, instant, now));
+        moving |= running;
+        for (((card, raised), checked_at), art) in
+            cards.iter_mut().zip(raised).zip(checked).zip(art)
+        {
+            card.raised = raised;
+            card.checked_at = checked_at;
+            card.art_opacity = art;
+        }
+
+        model.presented = cards
+            .iter()
+            .map(|card| (card.pos, place_bounds(bounds.origin, card.at)))
+            .collect();
+        let visible = viewport.intersect(&window.content_mask().bounds);
+        app_entity.update(cx, |app, cx| {
+            let dragging = app.is_drag_active(has_drag);
+            self.register_drop_targets(&cards, &model, visible, dragging, app);
             app.row_rects.borrow_mut().insert(
-                pane_id,
-                raw_cells
+                pane,
+                cards
                     .iter()
                     .zip(&model.presented)
-                    .map(|(cell, (_, b))| (cell.entry_idx, *b))
+                    .map(|(card, (_, bounds))| (card.entry, *bounds))
                     .collect(),
             );
-            app.grid_hit.insert(pane_id, model);
+            app.grid_hit.insert(pane, model);
             // Smooth wheel frames move content under a stationary marquee.
-            app.refresh_rubber_for_pane(pane_id, view_cx);
+            app.refresh_rubber_for_pane(pane, cx);
         });
+
+        let presence = window.use_keyed_state(self.state_key("presence"), cx, |_, _| {
+            PresenceMotion::<PathBuf, Card>::new()
+        });
+        let epoch = crate::ui::dg::motion::presentation_epoch(
+            epoch,
+            &[self.scroll_y, layout.cell_h, self.viewport_h],
+        );
+        let (samples, running) = presence.update(cx, |presence, _| {
+            let cards = cards.into_iter().map(|card| (card.path.clone(), card));
+            presence.sample(cards.collect(), epoch, instant, now)
+        });
+        moving |= running;
         if moving {
             window.request_animation_frame();
         }
-
-        // Fast UTF-8 binary search truncation text shaping using window
-        let feedback = window.use_keyed_state(
-            SharedString::from(format!("grid-selection-feedback-{}", pane_id.0)),
-            cx,
-            |_, _| selection_checkbox::SelectionFeedback::<PathBuf>::default(),
-        );
-        let selection: Vec<_> = raw_cells
-            .iter()
-            .map(|cell| (cell.path.clone(), cell.selected && cell.show_cell_check))
-            .collect();
-        let selected_at = feedback.update(cx, |state, _| {
-            state.sample(&selection, std::time::Instant::now())
-        });
-        let mut cells = Vec::with_capacity(raw_cells.len());
-        for (raw, selected_at) in raw_cells.into_iter().zip(selected_at) {
-            let item_icon_area_h = (raw.visual_h - GRID_LABEL_H * zoom_scale).max(0.0);
-            let slots = grid_cell_cut(
-                raw.rel_x,
-                raw.rel_y,
-                raw.visual_w,
-                raw.visual_h,
-                item_icon_area_h,
-                zoom_scale,
-                raw.show_cell_check,
-            );
-            let name_color = if raw.selected && !raw.editing {
-                self.colors.accent_fg
-            } else {
-                self.colors.fg
-            };
-            let line = shape_text_truncated(
-                &raw.name,
-                &self.font,
-                self.font_size,
-                name_color,
-                slots.name_slot.w,
-                window,
-            );
-
-            cells.push(GridDgPreparedCell {
-                interactive: true,
-                texture_opacity: 1.0,
-                opacity: 1.0,
-                pos: raw.pos,
-                entry_idx: raw.entry_idx,
-                rel_x: raw.rel_x,
-                rel_y: raw.rel_y,
-                visual_w: raw.visual_w,
-                visual_h: raw.visual_h,
-                slots,
-                line,
-                path: raw.path,
-                icon: raw.icon,
-                is_dir: raw.is_dir,
-                is_hidden: raw.is_hidden,
-                is_symlink: raw.is_symlink,
-                selected: raw.selected,
-                selected_at,
-                cursor: raw.cursor,
-                hovered: raw.hovered,
-                blinking: raw.blinking,
-                editing: raw.editing,
-                dimmed: raw.dimmed,
-            });
-        }
-
-        let resources = window.use_keyed_state(
-            SharedString::from(format!("grid-thumbnail-fade-{}", pane_id.0)),
-            cx,
-            |_, _| crate::ui::dg::motion::ResourceFade::<PathBuf>::new(),
-        );
-        let textures: Vec<_> = cells
-            .iter()
-            .map(|cell| {
-                (
-                    cell.path.clone(),
-                    match &cell.icon {
-                        FileIcon::PreviewTexture(texture) => Some(texture.id),
-                        _ => None,
-                    },
-                )
-            })
-            .collect();
-        let (opacities, active) = resources.update(cx, |s, _| s.sample(&textures, instant, now));
-        for (cell, opacity) in cells.iter_mut().zip(opacities) {
-            cell.texture_opacity = opacity;
-        }
-        if active {
-            window.request_animation_frame();
-        }
-        let presence = window.use_keyed_state(
-            SharedString::from(format!("grid-cell-presence-{}", pane_id.0)),
-            cx,
-            |_, _| crate::ui::dg::motion::PresenceMotion::<PathBuf, GridDgPreparedCell>::new(),
-        );
-        let viewport = [scroll_y, cell_h, viewport_h];
-        let epoch = crate::ui::dg::motion::presentation_epoch(epoch, &viewport);
-        let (samples, active) = presence.update(cx, |s, _| {
-            s.sample(
-                cells.into_iter().map(|c| (c.path.clone(), c)).collect(),
-                epoch,
-                instant,
-                now,
-            )
-        });
-        let cells = samples
+        let cards = samples
             .into_iter()
-            .map(|s| {
-                let mut c = s.value;
-                c.opacity = s.opacity;
-                c.interactive = s.interactive;
-                if !s.interactive {
-                    c.hovered = false;
-                    c.cursor = false;
+            .map(|sample| {
+                let mut card = sample.value;
+                card.opacity = sample.opacity;
+                card.interactive = sample.interactive;
+                if !sample.interactive {
+                    card.cursor = false;
+                    card.raised = 0.0;
                 }
-                c
+                card
             })
             .collect();
-        if active {
-            window.request_animation_frame();
-        }
-        GridDgPrepaint { hitbox, cells }
+        GridDgPrepaint { hitbox, cards }
     }
 
     fn paint(
@@ -793,330 +732,104 @@ impl Element for GridDgElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Style,
-        prepaint: &mut Self::PrepaintState,
+        _request_layout: &mut (),
+        prepaint: &mut GridDgPrepaint,
         window: &mut Window,
         cx: &mut GpuiApp,
     ) {
         crate::perf::count("grid_dg.paint");
-
-        if bounds.size.width < px(12.0)
-            || bounds.size.height < px(12.0)
-            || prepaint.cells.is_empty()
-        {
+        if prepaint.cards.is_empty() {
             return;
         }
-
-        let zoom = self.zoom_scale;
-
-        // Render visible cells with GPU hardware clipping layer
-        for cell in &prepaint.cells {
-            let abs_x = bounds.origin.x + px(cell.rel_x);
-            let abs_y = bounds.origin.y + px(cell.rel_y);
-            let cell_bounds = Bounds {
-                origin: point(abs_x, abs_y),
-                size: size(px(cell.visual_w), px(cell.visual_h)),
+        let ink = kit::ink(cx);
+        for card in &prepaint.cards {
+            let at = place_bounds(bounds.origin, card.at);
+            // A raised card needs room for its shadow; the others share one draw order.
+            let layer = if card.raised > 0.0 {
+                at.dilate(px(24.0 * self.zoom))
+            } else {
+                at
             };
-
-            // Principle 3: Hardware GPU clipping layer ensures zero bleeding into neighbor cells
-            window.with_element_opacity(
-                Some(
-                    cell.opacity
-                        * crate::ui::views::rename::cut_path_opacity(&self.app, &cell.path, cx),
-                ),
-                |window| {
-                    window.paint_layer(cell_bounds, |window| {
-                        // 1. Hover/selection/blinking background highlight
-                        let bg = if cell.selected && !cell.editing {
-                            Some(self.colors.accent)
-                        } else if cell.blinking {
-                            Some(self.colors.accent.opacity(0.38))
-                        } else if cell.hovered {
-                            Some(self.colors.hover)
-                        } else {
-                            None
-                        };
-
-                        if let Some(color) = bg {
-                            paint_rounded(window, cell_bounds, 6.0 * zoom, color);
-                        }
-                        if cell.interactive {
-                            crate::ui::operation_feedback::paint_file_feedback(
-                                &self.app,
-                                &cell.path,
-                                cell_bounds,
-                                self.colors.accent,
-                                6.0 * zoom,
-                                window,
-                                cx,
-                            );
-                        }
-
-                        // Focus cursor outline
-                        if cell.cursor && !cell.selected {
-                            let outline_color =
-                                self.colors
-                                    .accent
-                                    .opacity(if cell.selected { 0.95 } else { 0.65 });
-                            window.paint_quad(
-                                gpui::outline(cell_bounds, outline_color, Default::default())
-                                    .corner_radii(Corners::all(px(6.0 * zoom))),
-                            );
-                        }
-
-                        // Dimming when another item is being renamed or for hidden entries
-                        window.with_element_opacity(
-                            crate::ui::views::rename::item_content_opacity(
-                                cell.dimmed,
-                                cell.is_hidden,
-                            ),
-                            |window| {
-                                // 2. Shared checkbox for selected items during multi-selection.
-                                if let Some(check_slot) = cell.slots.check_slot {
-                                    let check_center = point(
-                                        bounds.origin.x + px(check_slot.x + check_slot.w * 0.5),
-                                        bounds.origin.y + px(check_slot.y + check_slot.h * 0.5),
-                                    );
-                                    selection_checkbox::paint_animated(
-                                        window,
-                                        cx,
-                                        check_center,
-                                        16.0 * zoom,
-                                        cell.selected_at,
-                                    );
-                                }
-
-                                // 3. Thumbnail / File icon slot (centered in the upper icon area)
-                                let icon_slot = cell.slots.icon_slot;
-                                let icon_center = point(
-                                    bounds.origin.x + px(icon_slot.x + icon_slot.w * 0.5),
-                                    bounds.origin.y + px(icon_slot.y + icon_slot.h * 0.5),
-                                );
-
-                                let badge_bounds = match &cell.icon {
-                                    FileIcon::PreviewTexture(tex) => {
-                                        let visual_thumb = (cell.visual_w * 0.9).min(icon_slot.h);
-                                        window.with_element_opacity(
-                                            Some(cell.texture_opacity),
-                                            |window| {
-                                                crate::ui::thumbs::paint_thumbnail_state(
-                                                    window,
-                                                    cx,
-                                                    tex,
-                                                    icon_center,
-                                                    visual_thumb,
-                                                    icon_slot.h,
-                                                    cell.hovered,
-                                                );
-                                            },
-                                        );
-                                        Bounds {
-                                            origin: point(
-                                                icon_center.x - px(visual_thumb * 0.5),
-                                                icon_center.y - px(icon_slot.h * 0.5),
-                                            ),
-                                            size: size(px(visual_thumb), px(icon_slot.h)),
-                                        }
-                                    }
-                                    FileIcon::IconTexture(tex) => {
-                                        let sz = ((cell.visual_w * GRID_TEXTURE_ICON_MAX)
-                                            .min(icon_slot.h))
-                                        .round();
-                                        let half = (sz * 0.5).round();
-                                        let cx_pos = f32::from(icon_center.x).round();
-                                        let cy_pos = f32::from(icon_center.y).round();
-                                        let icon_bounds = Bounds {
-                                            origin: point(px(cx_pos - half), px(cy_pos - half)),
-                                            size: size(px(sz), px(sz)),
-                                        };
-                                        let resolved = tex.for_size(sz);
-                                        let _ = window.paint_image(
-                                            icon_bounds,
-                                            icon_bounds,
-                                            Corners::default(),
-                                            resolved,
-                                            0,
-                                            false,
-                                        );
-                                        icon_bounds
-                                    }
-                                    FileIcon::Builtin { kind, .. } => {
-                                        let icon = if matches!(kind, FileKind::Dir) {
-                                            AtlasIcon::Folder
-                                        } else {
-                                            AtlasIcon::File
-                                        };
-                                        let sz =
-                                            (cell.visual_w * GRID_BUILTIN_ICON).min(icon_slot.h);
-                                        let icon_bounds = Bounds {
-                                            origin: point(
-                                                icon_center.x - px(sz * 0.5),
-                                                icon_center.y - px(sz * 0.5),
-                                            ),
-                                            size: size(px(sz), px(sz)),
-                                        };
-                                        let icon_color = if cell.selected && !cell.editing {
-                                            self.colors.accent_fg
-                                        } else {
-                                            self.colors.muted
-                                        };
-                                        paint_svg_icon(
-                                            window,
-                                            cx,
-                                            icon_bounds,
-                                            icon.path(),
-                                            icon_color,
-                                        );
-                                        icon_bounds
-                                    }
-                                };
-                                if cell.is_symlink {
-                                    crate::ui::views::rename::paint_symlink_badge(
-                                        window,
-                                        cx,
-                                        badge_bounds,
-                                        if cell.selected && !cell.editing {
-                                            self.colors.accent
-                                        } else {
-                                            cx.theme().background
-                                        },
-                                        if cell.selected && !cell.editing {
-                                            self.colors.accent_fg
-                                        } else {
-                                            self.colors.fg
-                                        },
-                                    );
-                                }
-
-                                // 4. Filename slot: UTF-8 binary search truncation (`shape_text_truncated`)
-                                if !cell.editing {
-                                    let name_slot = cell.slots.name_slot;
-                                    let text_x = bounds.origin.x + px(name_slot.x);
-                                    let text_y =
-                                        bounds.origin.y + px(text_origin_y(name_slot.y, zoom));
-                                    let name_bounds = Bounds {
-                                        origin: point(text_x, bounds.origin.y + px(name_slot.y)),
-                                        size: size(px(name_slot.w), px(name_slot.h)),
-                                    };
-                                    window.paint_layer(name_bounds, |window| {
-                                        let _ = cell.line.paint(
-                                            point(text_x, text_y),
-                                            px(name_slot.h),
-                                            TextAlign::Center,
-                                            Some(px(name_slot.w)),
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }
-                            },
-                        );
-                    });
-                },
-            );
-        }
-
-        let Some(app_entity) = self.app.upgrade() else {
-            return;
-        };
-
-        let pane_id = self.pane_id;
-
-        // Set cursor pointer if hovered over any cell
-        if prepaint.hitbox.is_hovered(window) {
-            let pos = window.mouse_position();
-            let has_hit = app_entity
-                .read(cx)
-                .grid_hit
-                .get(&pane_id)
-                .and_then(|m| m.hit_entry(pos))
-                .is_some();
-            if has_hit {
-                window.set_cursor_style(gpui::CursorStyle::PointingHand, &prepaint.hitbox);
-            }
-        }
-
-        // MouseMove for hover highlight & marquee tooltip
-        let move_view = app_entity.clone();
-        let move_hitbox = prepaint.hitbox.clone();
-        window.on_mouse_event::<MouseMoveEvent>(move |ev, phase, window, cx| {
-            if phase != DispatchPhase::Bubble || ev.dragging() {
-                return;
-            }
-            let pos = ev.position;
-            move_view.update(cx, |this, cx| {
-                let hover_entry = if move_hitbox.is_hovered(window) {
-                    this.grid_hit
-                        .get(&pane_id)
-                        .and_then(|m| m.hit_entry(pos))
-                        .map(|idx| (pane_id, idx))
-                } else {
-                    None
-                };
-                if this.grid_hover != hover_entry {
-                    this.grid_hover = hover_entry;
-                    gpui_component::tooltip::Tooltip::dismiss(window, cx);
-                    this.notify_pane(pane_id, cx);
-                }
+            let opacity = card.opacity * super::rename::cut_path_opacity(&self.app, &card.path, cx);
+            window.with_element_opacity(Some(opacity), |window| {
+                window.paint_layer(layer, |window| self.paint_card(card, at, &ink, window, cx));
             });
-        });
+        }
+        self.listen(prepaint.hitbox.clone(), window, cx);
+    }
+}
 
-        // MouseDown for selection, range, toggle, double-click activate, right-click context menu
-        let down_view = app_entity;
-        let down_hitbox = prepaint.hitbox.clone();
+fn place_bounds(origin: gpui::Point<Pixels>, at: GridItemBounds) -> Bounds<Pixels> {
+    Bounds::new(origin + point(px(at.x), px(at.y)), size(px(at.w), px(at.h)))
+}
+
+impl GridDgElement {
+    /// One set of listeners for the whole grid.
+    fn listen(&self, hitbox: Hitbox, window: &mut Window, cx: &mut GpuiApp) {
+        let pane = self.pane;
+        super::row::follow_pointer(
+            self.app.clone(),
+            pane,
+            hitbox.clone(),
+            hitbox.origin,
+            |app| &mut app.grid_hover,
+            move |app, at| app.grid_hit.get(&pane)?.hit_entry(at),
+            window,
+            cx,
+        );
+
+        let app = self.app.clone();
+        let (thumb, zoom) = (self.thumb, self.zoom);
         window.on_mouse_event::<MouseDownEvent>(move |ev, phase, window, cx| {
-            if phase != DispatchPhase::Bubble {
+            if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
                 return;
             }
-            let pos = ev.position;
-            let is_in_surface = {
-                let app = down_view.read(cx);
-                app.grid_hit
-                    .get(&pane_id)
-                    .is_some_and(|m| m.bounds.contains(&pos))
-            };
-            if !down_hitbox.is_hovered(window) || !is_in_surface {
-                return;
-            }
-
-            down_view.update(cx, |this, cx| {
-                let hit = this.grid_hit.get(&pane_id).and_then(|m| m.hit_entry(pos));
-                match ev.button {
-                    MouseButton::Left => this.details_left_mouse_down(
-                        pane_id,
-                        hit,
-                        pos,
-                        ev.modifiers.shift,
-                        ev.modifiers.control || ev.modifiers.platform,
-                        ev.click_count,
-                        cx,
-                    ),
-                    MouseButton::Right => {
-                        this.details_right_mouse_down(pane_id, hit, pos, window, cx);
-                    }
-                    _ => {}
+            let handled = app.update(cx, |app, cx| {
+                let Some(model) = app.grid_hit.get(&pane) else {
+                    return false;
+                };
+                if !model.bounds.contains(&ev.position) {
+                    return false;
                 }
+                let hit = model.hit_entry(ev.position);
+                match ev.button {
+                    MouseButton::Left => {
+                        // The checkbox adds to the selection or takes away from it.
+                        let on_check = model.hit_visible_pos(ev.position).is_some_and(|pos| {
+                            CardSlots::new(model.cell_bounds(pos), thumb, 1, zoom)
+                                .check(zoom)
+                                .is_some_and(|slot| {
+                                    slot.dilate(px(4.0 * zoom)).contains(&ev.position)
+                                })
+                        });
+                        let toggle = ev.modifiers.control || ev.modifiers.platform || on_check;
+                        let clicks = if on_check { 1 } else { ev.click_count };
+                        app.details_left_mouse_down(
+                            pane,
+                            hit,
+                            ev.position,
+                            ev.modifiers.shift,
+                            toggle,
+                            clicks,
+                            cx,
+                        );
+                    }
+                    MouseButton::Right => {
+                        app.details_right_mouse_down(pane, hit, ev.position, window, cx);
+                    }
+                    _ => return false,
+                }
+                true
             });
-            if matches!(ev.button, MouseButton::Left | MouseButton::Right) {
+            if handled.unwrap_or(false) {
                 cx.stop_propagation();
             }
         });
     }
 }
 
-/// Public render entrypoint for Atlas: renders the Grid (icons) view via Digital Grove architecture.
-pub fn render_grid_view_dg(
-    app: &mut App,
-    pane_id: TabId,
-    window: &mut Window,
-    cx: &mut Context<App>,
-) -> AnyElement {
-    app.render_grid_view_dg(pane_id, window, cx)
-}
-
 impl App {
-    /// Public render entrypoint on `App` for Digital Grove grid view.
-    pub fn render_grid_view_dg(
+    pub(crate) fn render_grid_view_dg(
         &mut self,
         pane_id: TabId,
         window: &mut Window,
@@ -1124,27 +837,9 @@ impl App {
     ) -> AnyElement {
         crate::perf::count("render.view.grid_dg");
         let view = cx.entity();
-        let is_glass = self.state.profiles.active().theme.ends_with(" Glass");
-        let (fg, accent, accent_fg, hover, muted, border, header_bg) = {
-            let t = cx.theme();
-            (
-                t.foreground,
-                t.accent,
-                t.accent_foreground,
-                t.list_active,
-                t.muted_foreground,
-                t.border,
-                if is_glass {
-                    t.list_head
-                } else {
-                    backdrop_tint(t.secondary, 0.18)
-                },
-            )
-        };
-        let (accent, accent_fg) = self.selection_colors(pane_id, accent, accent_fg, fg, muted);
-        let font_size = window.text_style().font_size.to_pixels(window.rem_size());
-        let row_font = window.text_style().font();
-        let crumb_strip = self.render_crumb_strip(pane_id, &view, fg, muted, border, header_bg, cx);
+        let ink = kit::ink(cx);
+        let on_accent = cx.theme().accent_foreground;
+        let selection = self.selection_colors(pane_id, ink.accent, on_accent, ink.fg, ink.muted);
         let count = self.state.tab_states.get_mut(&pane_id).map_or(0, |ts| {
             ts.visible_indices();
             // Collapsed groups hide every file but still show their headers.
@@ -1160,7 +855,6 @@ impl App {
             {
                 self.grid_hover = None;
             }
-            let msg = self.empty_pane_message(pane_id, rust_i18n::t!("empty_folder").into_owned());
             // Empty folders still accept drops and offer the background menu.
             return crate::ui::views::pane_background_interactions(
                 v_flex()
@@ -1173,34 +867,20 @@ impl App {
             .when(cfg!(windows), |el| {
                 el.on_prepaint_child(zone_recorder(pane_id, &view))
             })
-            .child(timed_layout_region(
-                "pane.crumbs",
-                PANE_CRUMBS_TIMINGS,
-                crumb_strip,
-            ))
             .child(
-                v_flex()
+                div()
                     .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .text_color(muted)
                     .on_prepaint_child(pane_bounds_recorder(pane_id, &view))
-                    .children(msg),
+                    .children(self.empty_state(pane_id, cx)),
             )
             .into_any_element();
         }
 
         let thumb = self
             .tab_data_for(pane_id)
-            .map_or(128.0, |t| t.thumbnail_size);
-        let zoom_scale = f32::from(window.rem_size()) / crate::ui::BASE_PX;
-        let thumb_px = thumb * zoom_scale;
-
-        let grid_gap = self.state.settings.grid_spacing.clamp(4.0, 48.0);
-        let grid_pad = (grid_gap * 0.75).round().max(4.0);
-        let grid_gap_px = grid_gap * zoom_scale;
-        let grid_pad_px = grid_pad * zoom_scale;
-
+            .map_or(self.state.settings.thumbnail_size, |tab| tab.thumbnail_size);
+        let zoom = f32::from(window.rem_size()) / crate::ui::BASE_PX;
+        let spacing = self.state.settings.grid_spacing;
         let pane_w = self
             .state
             .tab_states
@@ -1208,12 +888,13 @@ impl App {
             .map(|ts| ts.last_pane_width)
             .filter(|&w| w > 1.0)
             .unwrap_or_else(|| (f32::from(window.viewport_size().width) - 217.0).max(0.0));
-        let cols = grid_column_count(pane_w, thumb_px, grid_gap_px, grid_pad_px);
+        let layout = GridLayout::new(pane_w, thumb, spacing, zoom);
+        let cols = layout.cols;
+        let pitch_y = layout.pitch_y();
 
         let scroll = self.scroll_handle_for(pane_id);
         let base_scroll = scroll.0.borrow().base_handle.clone();
         let mut scroll_y = (-f32::from(base_scroll.offset().y)).max(0.0);
-
         let viewport_h = {
             let tracked = f32::from(base_scroll.bounds().size.height);
             if tracked > 1.0 {
@@ -1222,15 +903,11 @@ impl App {
                 f32::from(window.viewport_size().height)
             }
         };
-
-        let cell_h_px = thumb_px * GRID_ICON_AREA + GRID_LABEL_H * zoom_scale;
-        let pitch_x = thumb_px + grid_gap_px;
-        let pitch_y = cell_h_px + grid_gap_px;
-        // Windows sends 3 lines per standard wheel notch. A full pitch_y per line
-        // leaps 3 full rows (~500-750px) per notch. Dividing by 3 makes 1 notch
-        // advance 1 row smoothly, matching Details and List views.
+        // Windows sends 3 lines per wheel notch: a third of a row each makes one notch
+        // advance one row, like the other views.
         base_scroll.set_line_scroll_height(px(pitch_y / 3.0));
-        // Headers are bands between rows, so thumbnails keep their full pitch.
+
+        // Headers are bands between rows, so cards keep their full pitch.
         let group_cells =
             self.grouped_cells(pane_id, atlas_model::grouping::GroupFlow::Wrap { cols });
         let cells = match &group_cells {
@@ -1242,7 +919,7 @@ impl App {
                 .map(|ts| ts.visible.clone())
                 .unwrap_or_default(),
         };
-        let band_h = GROUP_BAND_H * zoom_scale;
+        let band_h = GROUP_BAND_H * zoom;
         let bands = group_cells
             .as_ref()
             .map_or_else(Default::default, |groups| {
@@ -1260,9 +937,7 @@ impl App {
         let content_h = if rows == 0 && bands.is_empty() {
             0.0
         } else {
-            grid_pad_px * 2.0 + rows as f32 * pitch_y - grid_gap_px
-                + bands.total()
-                + crate::ui::chrome::FLOATING_CHROME_BOTTOM_CLEARANCE * zoom_scale
+            layout.pad_y * 2.0 + rows as f32 * pitch_y + bands.total() + kit::LIST_BOTTOM * zoom
         };
         let max_scroll = self.file_scroll_max(content_h, viewport_h);
         if scroll_y > max_scroll {
@@ -1275,9 +950,9 @@ impl App {
         // scrolling keeps moving in prepaint. Overscan one row on *both* edges so
         // scrolling up never exposes an unpainted strip at the top.
         let start_row = bands
-            .row_at(scroll_y - grid_pad_px, pitch_y)
+            .row_at(scroll_y - layout.pad_y, pitch_y)
             .saturating_sub(1);
-        let end_row = bands.rows_through(scroll_y + viewport_h - grid_pad_px, pitch_y) + 1;
+        let end_row = bands.rows_through(scroll_y + viewport_h - layout.pad_y, pitch_y) + 1;
         let start = (start_row * cols).min(count);
         let end = ((end_row * cols).min(count)).max(start);
 
@@ -1287,85 +962,73 @@ impl App {
         let ahead_start = (start_row.saturating_sub(ahead_rows) * cols).min(count);
         let ahead_end = (((end_row + ahead_rows) * cols).min(count)).max(end);
         self.prepare_grid_cells(pane_id, &cells, start..end, ahead_start..ahead_end);
+        if thumb >= META_MIN {
+            self.count_visible_folders(pane_id, &cells[start..end]);
+        }
 
-        let surface_colors = GridDgColors {
-            fg,
-            accent,
-            accent_fg,
-            hover,
-            muted,
-        };
+        let rename = (start..end).find_map(|pos| {
+            let entry = *cells.get(pos)?;
+            let input = super::rename::active_input(self, pane_id, entry)?;
+            let (x, y) = layout.origin(pos);
+            let card = Bounds::new(
+                point(px(x), px(y + bands.shift(pos / cols))),
+                size(px(layout.cell_w), px(layout.cell_h)),
+            );
+            let name = CardSlots::new(card, thumb, 1, zoom).name;
+            // A long name spreads over those of its neighbours, within the pane.
+            let room = pane_w - layout.pad_x * 2.0;
+            let value = input.read(cx).value();
+            let width = super::rename::input_width(
+                &value,
+                room,
+                px(NAME_TEXT * zoom),
+                FontWeight::MEDIUM,
+                window,
+            );
+            let width = px(width).max(name.size.width);
+            let left = (name.center().x - width / 2.0)
+                .min(px(layout.pad_x + room) - width)
+                .max(px(layout.pad_x));
+            let field = Bounds::new(point(left, name.origin.y), size(width, name.size.height));
+            let input = super::rename::centered_input_element(
+                &input,
+                &view,
+                name.size.height,
+                px(NAME_TEXT * zoom),
+                width,
+                window,
+                cx,
+            );
+            Some((field, input))
+        });
 
-        let surface = GridDgElement::new(
-            pane_id,
-            view.downgrade(),
-            cells.clone(),
-            start,
-            end,
-            cols,
-            count,
-            thumb_px,
-            cell_h_px,
-            pitch_x,
-            pitch_y,
-            grid_pad_px,
-            grid_pad_px,
-            thumb_px,
-            thumb_px * GRID_ICON_AREA,
+        let surface = GridDgElement {
+            pane: pane_id,
+            app: view.downgrade(),
+            cells: cells.clone(),
+            range: start..end,
+            layout,
+            bands: bands.clone(),
+            thumb,
             scroll_y,
             viewport_h,
-            zoom_scale,
-            surface_colors,
-            row_font.clone(),
-            font_size,
-        )
-        .bands(bands.clone())
-        .absolute()
-        .inset_0()
-        .into_any_element();
+            zoom,
+            selection,
+            focused: pane_id == self.state.focused_tile,
+            font: window.text_style().font(),
+            field: rename.as_ref().map(|(field, _)| *field),
+        };
 
-        let mut rename_overlay = None;
-        if let Some(_ts) = self.state.tab_states.get(&pane_id) {
-            for visible_pos in start..end {
-                let Some(&entry_idx) = cells.get(visible_pos) else {
-                    continue;
-                };
-                let Some(rename_input) =
-                    crate::ui::views::rename::active_input(self, pane_id, entry_idx)
-                else {
-                    continue;
-                };
-                let col = visible_pos % cols;
-                let row = visible_pos / cols;
-                let cell_x = grid_pad_px + col as f32 * pitch_x;
-                let cell_y = grid_pad_px + bands.row_top(row, pitch_y);
-                let cell_bounds = Bounds {
-                    origin: point(px(cell_x), px(cell_y)),
-                    size: size(px(thumb_px), px(cell_h_px)),
-                };
-                let label = grid_label_bounds(cell_bounds, thumb_px * GRID_ICON_AREA, zoom_scale);
-                rename_overlay = Some(
-                    div()
-                        .absolute()
-                        .left(label.origin.x)
-                        .top(label.origin.y)
-                        .w(label.size.width)
-                        .h(label.size.height)
-                        .text_color(accent_fg)
-                        .child(crate::ui::views::rename::centered_input_element(
-                            &rename_input,
-                            &view,
-                            label.size.height,
-                            font_size,
-                            label.size.width,
-                            window,
-                            cx,
-                        ))
-                        .into_any_element(),
-                );
-                break;
-            }
-        }
+        let rename_overlay = rename.map(|(field, input)| {
+            div()
+                .absolute()
+                .left(field.origin.x)
+                .top(field.origin.y)
+                .w(field.size.width)
+                .h(field.size.height)
+                .font_weight(FontWeight::MEDIUM)
+                .child(input)
+        });
 
         let drag_layer = div()
             .id(("grid-dg-drag-layer", pane_id.0))
@@ -1375,47 +1038,37 @@ impl App {
             .w_full()
             .h(px(content_h))
             .opacity(0.0)
-            .on_file_drag_grid(view.clone(), pane_id)
-            .into_any_element();
+            .on_file_drag_grid(view.clone(), pane_id);
 
-        let tooltip_data = self
+        let tooltip = self
             .grid_hover
-            .filter(|_| self.ctx_menu.is_none())
-            .filter(|(hover_pane, _)| *hover_pane == pane_id)
-            .and_then(|(_, entry_idx)| {
-                self.state
-                    .tab_states
-                    .get(&pane_id)
-                    .and_then(|ts| ts.entries.get(entry_idx))
-                    .map(|entry| {
-                        (
-                            entry.name.to_string(),
-                            entry.path(),
-                            matches!(entry.kind(), FileKind::Dir),
-                            entry.size(),
-                            entry.modified,
-                        )
-                    })
+            .filter(|(hover_pane, _)| *hover_pane == pane_id && self.ctx_menu.is_none())
+            .and_then(|(_, entry)| {
+                let file = self.state.tab_states.get(&pane_id)?.entries.get(entry)?;
+                let told = super::row::Told {
+                    size: thumb >= META_MIN,
+                    ..Default::default()
+                };
+                super::row::tooltip("grid", pane_id, entry, file, told)
             });
 
         let group_overlays = group_cells.as_ref().map_or_else(Vec::new, |groups| {
-            let colors = crate::ui::group_header::GroupHeaderColors { fg, muted, border };
+            let colors = crate::ui::group_header::GroupHeaderColors {
+                fg: ink.fg,
+                muted: ink.muted,
+            };
             groups
                 .headers
                 .iter()
                 .enumerate()
                 .map(|(k, header)| {
+                    let top = px(layout.pad_y + bands.band_top(k, pitch_y));
                     crate::ui::group_header::group_header(
                         pane_id,
                         header,
                         &view,
                         colors,
-                        (
-                            px(0.0),
-                            px(grid_pad_px + bands.band_top(k, pitch_y)),
-                            None,
-                            px(band_h),
-                        ),
+                        (px(0.0), top, None, px(band_h)),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1425,6 +1078,7 @@ impl App {
             .id(("anim-grid-dg-scroll", pane_id.0))
             .size_full()
             .overflow_y_scroll()
+            .overflow_fade(crate::ui::kit::soft_top(&base_scroll))
             .track_scroll(&base_scroll)
             .on_mouse_down(
                 MouseButton::Left,
@@ -1435,26 +1089,13 @@ impl App {
                     ctrl_scroll(ev, pane_id, &scroll_view, window, cx);
                 }
             })
-            .when_some(tooltip_data, |el, (name, path, is_dir, size, modified)| {
-                el.tooltip(move |window, cx| {
-                    crate::ui::tooltips::entry_hover_tooltip(
-                        name.clone(),
-                        path.clone(),
-                        is_dir,
-                        size,
-                        modified,
-                        window,
-                        cx,
-                    )
-                })
-            })
             .child(
                 div()
                     .w_full()
                     .h(px(content_h))
                     .relative()
                     .child(surface)
-                    .when_some(rename_overlay, |el, overlay| el.child(overlay))
+                    .children(rename_overlay)
                     .child(drag_layer)
                     .children(group_overlays),
             )
@@ -1462,8 +1103,6 @@ impl App {
 
         let zone_view = view.clone();
         let prepaint_view = view.clone();
-        let bounds_view = view.clone();
-        let pane_view = view;
         crate::ui::views::pane_background_interactions(
             v_flex()
                 .id(("pane", pane_id.0))
@@ -1471,33 +1110,24 @@ impl App {
                 .overflow_hidden()
                 .min_w(px(0.))
                 .min_h(px(0.)),
-            &pane_view,
+            &view,
             pane_id,
         )
-        .on_prepaint_child({
-            let v = prepaint_view.clone();
-            move |bounds: gpui::Bounds<gpui::Pixels>, _window, cx| {
-                crate::perf::count("prepaint.grid_dg_pane");
-                let new_w = f32::from(bounds.size.width);
-                let new_cols = grid_column_count(new_w, thumb_px, grid_gap_px, grid_pad_px);
-                if new_cols != cols {
-                    v.update(cx, |this, cx| {
-                        if let Some(ts) = this.state.tab_states.get_mut(&pane_id) {
-                            ts.last_pane_width = new_w;
-                        }
-                        this.notify_pane(pane_id, cx);
-                    });
-                }
+        .on_prepaint_child(move |bounds: Bounds<Pixels>, _window, cx| {
+            crate::perf::count("prepaint.grid_dg_pane");
+            let width = f32::from(bounds.size.width);
+            if GridLayout::new(width, thumb, spacing, zoom).cols != cols {
+                prepaint_view.update(cx, |app, cx| {
+                    if let Some(ts) = app.state.tab_states.get_mut(&pane_id) {
+                        ts.last_pane_width = width;
+                    }
+                    app.notify_pane(pane_id, cx);
+                });
             }
         })
         .when(cfg!(windows), |el| {
             el.on_prepaint_child(zone_recorder(pane_id, &zone_view))
         })
-        .child(timed_layout_region(
-            "pane.crumbs",
-            PANE_CRUMBS_TIMINGS,
-            crumb_strip,
-        ))
         .child(timed_layout_region(
             "pane.viewport",
             PANE_VIEWPORT_TIMINGS,
@@ -1505,16 +1135,29 @@ impl App {
                 .flex_1()
                 .min_h(px(0.))
                 .relative()
-                .rounded_bl(px(12.0))
-                .rounded_br(px(12.0))
-                .on_prepaint_child(pane_bounds_recorder(pane_id, &bounds_view))
+                .on_prepaint_child(pane_bounds_recorder(pane_id, &view))
                 .child(layout_region(
                     "pane.viewport_body",
                     self.transition_viewport(pane_id, inner),
                 ))
+                .children(tooltip)
                 .vertical_scrollbar(&base_scroll),
         ))
         .into_any_element()
+    }
+
+    /// Asks for the item counts written under the folders on screen.
+    fn count_visible_folders(&mut self, pane: TabId, cells: &[usize]) {
+        let folders: Vec<_> = self
+            .state
+            .tab_states
+            .get(&pane)
+            .into_iter()
+            .flat_map(|tab| cells.iter().filter_map(|&entry| tab.entries.get(entry)))
+            .filter(|file| matches!(file.kind(), FileKind::Dir))
+            .map(|file| file.path())
+            .collect();
+        self.count_folders(folders);
     }
 
     pub(crate) fn prepare_grid_cells(
@@ -1762,247 +1405,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_grid_column_count_stride_boundary() {
-        let thumb = 128.0;
-        let gap = 8.0;
-
-        assert_eq!(grid_column_count(263.99, thumb, gap, 0.0), 1);
-        assert_eq!(grid_column_count(264.0, thumb, gap, 0.0), 2);
-        assert_eq!(grid_column_count(399.99, thumb, gap, 0.0), 2);
-        assert_eq!(grid_column_count(400.0, thumb, gap, 0.0), 3);
+    fn cards_fill_the_pane_and_reflow_by_whole_columns() {
+        let layout = |width| GridLayout::new(width, 144.0, 10.0, 1.0);
+        for width in [60.0, 164.0, 317.0, 318.0, 900.0, 1500.0] {
+            let grid = layout(width);
+            let right = grid.origin(grid.cols - 1).0 + grid.cell_w;
+            assert!((right - (width - PAD_X)).abs() < 0.01, "{width}: {grid:?}");
+        }
+        assert_eq!((layout(317.0).cols, layout(318.0).cols), (1, 2));
+        // A pane too narrow for one card still shows one, smaller.
+        assert_eq!(layout(60.0).cell_w, 40.0);
+        // Positions run left to right, then down.
+        let grid = layout(900.0);
+        assert_eq!(grid.cols, 5);
+        assert_eq!(grid.origin(6).0, grid.origin(1).0);
+        assert_eq!(grid.origin(6).1, PAD_Y + grid.pitch_y());
     }
 
     #[test]
-    fn test_grid_columns_never_drop_below_one() {
-        assert_eq!(grid_column_count(0.0, 128.0, 8.0, 0.0), 1);
-        assert_eq!(grid_column_count(50.0, 128.0, 8.0, 16.0), 1);
-    }
-
-    #[test]
-    fn test_grid_cell_projection() {
-        let cols = 3;
-        let pitch_x = 136.0;
-        let pitch_y = 120.0;
-        let pad_x = 12.0;
-        let pad_y = 12.0;
-
-        // pos 0: row 0, col 0
-        let (row, col, x, y) = grid_cell_projection(0, cols, pitch_x, pitch_y, pad_x, pad_y);
-        assert_eq!((row, col), (0, 0));
-        assert_eq!((x, y), (12.0, 12.0));
-
-        // pos 1: row 0, col 1
-        let (row, col, x, y) = grid_cell_projection(1, cols, pitch_x, pitch_y, pad_x, pad_y);
-        assert_eq!((row, col), (0, 1));
-        assert_eq!((x, y), (148.0, 12.0));
-
-        // pos 3: row 1, col 0
-        let (row, col, x, y) = grid_cell_projection(3, cols, pitch_x, pitch_y, pad_x, pad_y);
-        assert_eq!((row, col), (1, 0));
-        assert_eq!((x, y), (12.0, 132.0));
-
-        // pos 5: row 1, col 2
-        let (row, col, x, y) = grid_cell_projection(5, cols, pitch_x, pitch_y, pad_x, pad_y);
-        assert_eq!((row, col), (1, 2));
-        assert_eq!((x, y), (284.0, 132.0));
-    }
-
-    #[test]
-    fn test_grid_cell_hit_test_and_gap_rejection() {
-        let cols = 3;
-        let total_count = 8;
-        let cell_w = 128.0;
-        let cell_h = 112.0;
-        let pitch_x = 136.0;
-        let pitch_y = 120.0;
-        let pad_x = 12.0;
-        let pad_y = 12.0;
-
-        // Inside cell 0 (at 20.0, 20.0) -> Some(0)
-        assert_eq!(
-            grid_cell_hit_test(
-                20.0,
-                20.0,
-                cols,
-                total_count,
-                cell_w,
-                cell_h,
-                pitch_x,
-                pitch_y,
-                pad_x,
-                pad_y
-            ),
-            Some(0)
-        );
-
-        // Inside cell 1 (at 150.0, 20.0) -> Some(1)
-        assert_eq!(
-            grid_cell_hit_test(
-                150.0,
-                20.0,
-                cols,
-                total_count,
-                cell_w,
-                cell_h,
-                pitch_x,
-                pitch_y,
-                pad_x,
-                pad_y
-            ),
-            Some(1)
-        );
-
-        // In horizontal gap between col 0 and col 1 (x = 142.0, y = 20.0) -> None
-        assert_eq!(
-            grid_cell_hit_test(
-                142.0,
-                20.0,
-                cols,
-                total_count,
-                cell_w,
-                cell_h,
-                pitch_x,
-                pitch_y,
-                pad_x,
-                pad_y
-            ),
-            None
-        );
-
-        // In vertical gap between row 0 and row 1 (x = 20.0, y = 126.0) -> None
-        assert_eq!(
-            grid_cell_hit_test(
-                20.0,
-                126.0,
-                cols,
-                total_count,
-                cell_w,
-                cell_h,
-                pitch_x,
-                pitch_y,
-                pad_x,
-                pad_y
-            ),
-            None
-        );
-
-        // In padding area before cell 0 (x = 5.0, y = 20.0) -> None
-        assert_eq!(
-            grid_cell_hit_test(
-                5.0,
-                20.0,
-                cols,
-                total_count,
-                cell_w,
-                cell_h,
-                pitch_x,
-                pitch_y,
-                pad_x,
-                pad_y
-            ),
-            None
-        );
-
-        // Beyond total count (pos 8 would be row 2, col 2 -> at 290.0, 260.0) -> None
-        assert_eq!(
-            grid_cell_hit_test(
-                290.0,
-                260.0,
-                cols,
-                total_count,
-                cell_w,
-                cell_h,
-                pitch_x,
-                pitch_y,
-                pad_x,
-                pad_y
-            ),
-            None
-        );
-
-        // Beyond column bounds -> None
-        assert_eq!(
-            grid_cell_hit_test(
-                800.0,
-                20.0,
-                cols,
-                total_count,
-                cell_w,
-                cell_h,
-                pitch_x,
-                pitch_y,
-                pad_x,
-                pad_y
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn test_rect_cut_grid_cell_layout_without_checkbox() {
-        let zoom = 1.0;
-        let cell_x = 10.0;
-        let cell_y = 20.0;
-        let cell_w = 128.0;
-        let cell_h = 124.0;
-        let icon_area_h = 92.0;
-
-        let slots = grid_cell_cut(cell_x, cell_y, cell_w, cell_h, icon_area_h, zoom, false);
-
-        assert!(slots.check_slot.is_none());
-
-        // Upper icon area: exactly icon_area_h high
-        assert_eq!(slots.icon_slot.x, 10.0);
-        assert_eq!(slots.icon_slot.y, 20.0);
-        assert_eq!(slots.icon_slot.w, 128.0);
-        assert_eq!(slots.icon_slot.h, 92.0);
-
-        // Name slot: padded horizontally by 4px on each side, height is cell_h - icon_area_h = 32px
-        assert_eq!(slots.name_slot.x, 14.0);
-        assert_eq!(slots.name_slot.y, 112.0);
-        assert_eq!(slots.name_slot.w, 120.0);
-        assert_eq!(slots.name_slot.h, 32.0);
-    }
-
-    #[test]
-    fn test_rect_cut_grid_cell_layout_with_checkbox() {
-        let zoom = 1.0;
-        let cell_x = 0.0;
-        let cell_y = 0.0;
-        let cell_w = 128.0;
-        let cell_h = 124.0;
-        let icon_area_h = 92.0;
-
-        let slots = grid_cell_cut(cell_x, cell_y, cell_w, cell_h, icon_area_h, zoom, true);
-
-        let check = slots.check_slot.expect("checkbox slot cut");
-        // Checkbox is padded top-left: 4px from cell top and left, 16px wide and high
-        assert_eq!(check.x, 4.0);
-        assert_eq!(check.y, 4.0);
-        assert_eq!(check.w, 16.0);
-        assert_eq!(check.h, 16.0);
-
-        assert_eq!(slots.icon_slot.w, 128.0);
-        assert_eq!(slots.icon_slot.h, 92.0);
-        assert_eq!(slots.name_slot.w, 120.0);
-        assert_eq!(slots.name_slot.h, 32.0);
-    }
-
-    #[test]
-    fn test_rect_cut_grid_cell_saturates_cleanly_on_narrow_bounds() {
-        let zoom = 1.0;
-        let cell_x = 0.0;
-        let cell_y = 0.0;
-        let cell_w = 20.0;
-        let cell_h = 20.0;
-        let icon_area_h = 15.0;
-
-        let slots = grid_cell_cut(cell_x, cell_y, cell_w, cell_h, icon_area_h, zoom, true);
-
-        assert!(slots.check_slot.is_some());
-        assert!(slots.icon_slot.w >= 0.0);
-        assert!(slots.name_slot.w >= 0.0);
-        assert!(slots.name_slot.h >= 0.0);
+    fn a_card_is_its_tile_and_its_label_at_any_zoom() {
+        for (thumb, zoom) in [(144.0, 1.0), (64.0, 1.5), (384.0, 2.0)] {
+            let grid = GridLayout::new(1600.0, thumb, 10.0, zoom);
+            let card = Bounds::new(
+                point(px(20.0), px(30.0)),
+                size(px(grid.cell_w), px(grid.cell_h)),
+            );
+            let slots = CardSlots::new(card, thumb, 2, zoom);
+            let ratio = (thumb - 2.0 * CARD_PAD) * TILE_RATIO * zoom;
+            assert!((f32::from(slots.tile.size.height) - ratio).abs() < 0.01);
+            assert!(slots.name.top() > slots.tile.bottom());
+            assert!((slots.card.bottom() - card.bottom()).abs() < px(0.01));
+            // A short name gives its second line back: the card hugs what it shows.
+            let short = CardSlots::new(card, thumb, 1, zoom);
+            assert_eq!(short.tile, slots.tile);
+            assert!(short.card.bottom() < card.bottom());
+            assert_eq!(slots.check(zoom).is_some(), thumb >= 104.0);
+        }
     }
 }
 

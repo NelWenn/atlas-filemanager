@@ -5,18 +5,19 @@ use super::{
     policy,
     tree::{SpaceTree, TreeBuilder, FILE_KEEP},
 };
-use atlas_model::cleanup::ScanBackend;
+use atlas_model::cleanup::{DiskEntry, ScanBackend};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
 
 const MAX_DEPTH: usize = 128;
+const MAX_SMALL_FILES: usize = 512;
 const UNSAFE_ATTRIBUTES: u32 = 0x400 | 0x1000 | 0x40000 | 0x400000;
 
 pub(super) struct Control {
@@ -26,9 +27,19 @@ pub(super) struct Control {
     pub bytes: AtomicU64,
 }
 
+/// An entry of the root while its content is still being added up.
+struct Growing {
+    path: PathBuf,
+    directory: bool,
+    bytes: AtomicU64,
+}
+
 struct Shared<'a> {
     builder: Mutex<TreeBuilder>,
     control: &'a Control,
+    /// What the root holds, known as soon as the root itself has been read. Every folder
+    /// below adds its files to its own entry, so a map can grow during the walk.
+    growing: OnceLock<Vec<Growing>>,
     /// Other filesystems mounted below the root. The walk skips them like
     /// `du -x`: /proc, /sys and a network share are not on this disk.
     mounts: HashSet<PathBuf>,
@@ -42,6 +53,20 @@ impl Shared<'_> {
             std::thread::sleep(Duration::from_millis(30));
         }
         !self.control.cancel.load(Ordering::Acquire)
+    }
+
+    fn so_far(&self) -> Vec<DiskEntry> {
+        self.growing
+            .get()
+            .into_iter()
+            .flatten()
+            .map(|entry| DiskEntry {
+                path: entry.path.clone(),
+                bytes: entry.bytes.load(Ordering::Relaxed),
+                directory: entry.directory,
+            })
+            .filter(|entry| entry.bytes > 0)
+            .collect()
     }
 }
 
@@ -87,12 +112,14 @@ fn read_dir(
     Ok(())
 }
 
+/// `top` is the entry of the root that `path` belongs to; the root itself has none.
 fn visit<'s>(
     shared: &'s Shared<'s>,
     scope: &rayon::Scope<'s>,
     path: PathBuf,
     id: u32,
     depth: usize,
+    top: Option<usize>,
 ) {
     if !shared.proceed() {
         return;
@@ -139,6 +166,23 @@ fn visit<'s>(
     );
     shared.control.files.fetch_add(files, Ordering::Relaxed);
     shared.control.bytes.fetch_add(bytes, Ordering::Relaxed);
+    if let Some(entry) = top.and_then(|top| shared.growing.get()?.get(top)) {
+        entry.bytes.fetch_add(bytes, Ordering::Relaxed);
+    } else {
+        // The folders come first: a child below finds its entry by its own position.
+        let folders = dirs.iter().map(|(_, path)| (path.clone(), true, 0));
+        let files = kept
+            .iter()
+            .map(|(name, size)| (path.join(name), false, *size));
+        let entries = folders
+            .chain(files)
+            .map(|(path, directory, bytes)| Growing {
+                path,
+                directory,
+                bytes: AtomicU64::new(bytes),
+            });
+        let _ = shared.growing.set(entries.collect());
+    }
     let children: Vec<u32> = {
         let mut builder = shared
             .builder
@@ -156,8 +200,9 @@ fn visit<'s>(
             .map(|(name, _)| builder.add_dir(id, name))
             .collect()
     };
-    for ((_, child), cid) in dirs.into_iter().zip(children) {
-        scope.spawn(move |s| visit(shared, s, child, cid, depth + 1));
+    for (index, ((_, child), cid)) in dirs.into_iter().zip(children).enumerate() {
+        let top = top.or(Some(index));
+        scope.spawn(move |s| visit(shared, s, child, cid, depth + 1, top));
     }
 }
 
@@ -167,28 +212,58 @@ fn thread_count() -> usize {
     (cpus * 2).clamp(8, 32)
 }
 
-/// Walks `root` and returns its tree. `poll` runs about every 100 ms on the
-/// calling thread so the caller can publish progress.
+/// Other filesystems mounted below `root`.
+fn mounts_below(root: &Path) -> HashSet<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let mounts = policy::mount_points();
+    #[cfg(not(target_os = "linux"))]
+    let mounts = HashSet::<PathBuf>::new();
+    mounts.into_iter().filter(|mount| mount != root).collect()
+}
+
+/// The small files of one folder, largest first. The tree only keeps their sum: their names
+/// are read when that folder is looked at.
+pub fn small_files(folder: &Path) -> Vec<DiskEntry> {
+    if policy::protected(folder)
+        || crate::vault::is_private_path(folder)
+        || crate::vault::live::is_private(folder)
+    {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    let mounts = mounts_below(folder);
+    // A folder that cannot be read any more has no names to give: its sum stays.
+    let _ = read_dir(folder, &mounts, |name, directory, attributes, bytes| {
+        let small = !directory && (1..FILE_KEEP).contains(&bytes);
+        if small && attributes & UNSAFE_ATTRIBUTES == 0 {
+            files.push(DiskEntry {
+                path: folder.join(name),
+                bytes,
+                directory,
+            });
+        }
+    });
+    files.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    files.truncate(MAX_SMALL_FILES);
+    files
+}
+
+/// Walks `root` and returns its tree. `poll` runs about every 100 ms on the calling
+/// thread, and once at the end, with the files, the bytes and the entries of the root
+/// so far, so the caller can publish progress.
 pub(super) fn walk(
     root: &Path,
     control: &Control,
-    poll: impl FnMut(u64, u64),
+    poll: impl FnMut(u64, u64, Vec<DiskEntry>),
 ) -> std::io::Result<SpaceTree> {
-    #[cfg(target_os = "linux")]
-    let mounts = policy::mount_points()
-        .into_iter()
-        .filter(|mount| mount != root)
-        .collect();
-    #[cfg(not(target_os = "linux"))]
-    let mounts = HashSet::new();
-    walk_with(root, mounts, control, poll)
+    walk_with(root, mounts_below(root), control, poll)
 }
 
 fn walk_with(
     root: &Path,
     mounts: HashSet<PathBuf>,
     control: &Control,
-    mut poll: impl FnMut(u64, u64),
+    mut poll: impl FnMut(u64, u64, Vec<DiskEntry>),
 ) -> std::io::Result<SpaceTree> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(thread_count())
@@ -198,21 +273,30 @@ fn walk_with(
     let shared = Shared {
         builder: Mutex::new(TreeBuilder::new(FILE_KEEP)),
         control,
+        growing: OnceLock::new(),
         mounts,
+    };
+    let mut report = || {
+        poll(
+            control.files.load(Ordering::Relaxed),
+            control.bytes.load(Ordering::Relaxed),
+            shared.so_far(),
+        );
     };
     std::thread::scope(|s| {
         let job = s.spawn(|| {
-            pool.install(|| rayon::scope(|scope| visit(&shared, scope, root.to_owned(), 0, 0)))
+            pool.install(|| {
+                rayon::scope(|scope| visit(&shared, scope, root.to_owned(), 0, 0, None));
+            });
         });
         while !job.is_finished() {
             std::thread::sleep(Duration::from_millis(100));
-            poll(
-                control.files.load(Ordering::Relaxed),
-                control.bytes.load(Ordering::Relaxed),
-            );
+            report();
         }
         let _ = job.join();
     });
+    // A stopped walk keeps exactly what it has measured.
+    report();
     let builder = shared.builder.into_inner().unwrap();
     Ok(builder.finish(root.to_owned(), ScanBackend::NativeDirectory))
 }
@@ -238,12 +322,32 @@ mod tests {
             files: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
         };
-        let tree = walk(root, &control, |_, _| {}).unwrap();
+        let mut published = Vec::new();
+        let tree = walk(root, &control, |_, _, entries| published = entries).unwrap();
         let s = tree.snapshot(root, 1).unwrap();
+        // What a map showed while it grew ends on the totals of the finished tree.
+        published.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(published.len(), 20);
+        assert!(published.iter().all(|e| e.directory && e.bytes == 301_000));
         assert_eq!(s.bytes, 20 * 301_000);
         assert_eq!(s.entry_count, 40);
         assert_eq!(s.skipped, 1);
         assert_eq!(s.entries.len(), 20);
+    }
+
+    #[test]
+    fn small_files_are_named_largest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("folder")).unwrap();
+        for (name, bytes) in [("a", 10), ("b", 300), ("empty", 0), ("big", 300_000)] {
+            std::fs::write(root.join(name), vec![0u8; bytes]).unwrap();
+        }
+        let files: Vec<_> = small_files(root)
+            .into_iter()
+            .map(|file| (file.path, file.bytes))
+            .collect();
+        assert_eq!(files, [(root.join("b"), 300), (root.join("a"), 10)]);
     }
 
     // Windows has no mount table here; its enumerator skips reparse points.
@@ -263,7 +367,7 @@ mod tests {
             bytes: AtomicU64::new(0),
         };
         let mounts = HashSet::from([root.join("proc")]);
-        let tree = walk_with(root, mounts, &control, |_, _| {}).unwrap();
+        let tree = walk_with(root, mounts, &control, |_, _, _| {}).unwrap();
         let s = tree.snapshot(root, 1).unwrap();
         assert_eq!(s.bytes, 1000);
         assert_eq!(s.entry_count, 1);
@@ -286,7 +390,7 @@ mod tests {
             files: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
         };
-        let tree = walk_with(root, HashSet::new(), &control, |_, _| {}).unwrap();
+        let tree = walk_with(root, HashSet::new(), &control, |_, _, _| {}).unwrap();
         let s = tree.snapshot(root, 1).unwrap();
         assert_eq!(s.bytes, 400_000);
         assert_eq!(s.skipped, 1);

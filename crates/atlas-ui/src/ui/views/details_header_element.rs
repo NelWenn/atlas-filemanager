@@ -1,35 +1,36 @@
-//! Single-node Details column header (replaces ~30–40 nested divs per pane).
+//! Header of the Details view: a quiet band with the columns' names.
 //!
-//! Paints labels / sort glyphs / resize grips; handles sort click, column reorder,
-//! and resize press. Live resize completion still goes through `interactions.rs`.
+//! One element paints labels, sort chevron and resize grips, and handles sorting,
+//! reordering and the start of a resize. `interactions.rs` follows a resize to its end.
 
 use crate::app::{App, ColResizeState, DetailsColumn};
 use crate::input::action::Action;
 use crate::ui::icons::AtlasIcon;
+use crate::ui::kit;
 use crate::ui::selection_checkbox::{self, CheckState};
 use crate::ui::surface::{
-    chrome_font_size_header, hit_first, paint_rounded, paint_theme_icon, shape_text,
-    shape_text_truncated, Slot,
+    hit_first, line_width, paint_rounded, paint_svg_icon, paint_svg_turned, shape_text_truncated,
+    Slot,
 };
 use crate::ui::views::details::{
-    DetailsColors, DetailsContentLod, DetailsRowLayout, CELL_PAD, DETAILS_HEADER_H,
-    ROW_TEXT_Y_NUDGE,
+    DetailsRowLayout, CELL_PAD, CELL_TEXT, CHECK_X, DETAILS_HEADER_H, HEADER_BAND_H, HEADER_TOP,
+    ICON_X, ROW_INSET,
 };
 use atlas_model::file_entry::{SortColumn, SortDir};
 use atlas_model::pane::TabId;
 use gpui::ColorExt as _;
 use gpui::{
-    point, px, size, App as GpuiApp, Bounds, ContentMask, CursorStyle, DispatchPhase, Element,
-    ElementId, Font, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Refineable, ShapedLine, SharedString, Style, StyleRefinement, Styled, TextAlign,
-    WeakEntity, Window,
+    point, px, size, App as GpuiApp, Bounds, CursorStyle, DispatchPhase, Element, ElementId, Font,
+    FontWeight, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement,
+    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    ShapedLine, SharedString, Style, TextAlign, WeakEntity, Window,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
 const RESIZE_HALF: f32 = 6.0;
+const CHEVRON: f32 = 10.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeaderHit {
@@ -50,74 +51,36 @@ struct HeaderPress {
 }
 
 pub(crate) struct DetailsHeaderElement {
-    id: ElementId,
-    pane_id: TabId,
-    app: WeakEntity<App>,
-    layout: DetailsRowLayout,
-    visible: Arc<Vec<usize>>,
-    colors: DetailsColors,
-    font: Font,
-    font_size: Pixels,
-    sort_col: SortColumn,
-    sort_dir: SortDir,
-    has_type_filter: bool,
-    /// Snapshot for right-click type filter menu (avoid mut borrow in paint).
-    type_labels: Vec<String>,
-    dragging: Option<DetailsColumn>,
-    content_lod: DetailsContentLod,
-    style: StyleRefinement,
+    pub pane: TabId,
+    pub app: WeakEntity<App>,
+    pub layout: DetailsRowLayout,
+    /// Files the checkbox selects.
+    pub visible: Arc<Vec<usize>>,
+    pub font: Font,
+    pub zoom: f32,
+    pub sort: (SortColumn, SortDir),
+    pub has_type_filter: bool,
+    pub dragging: Option<DetailsColumn>,
+}
+
+struct Label {
+    /// `None` for the name.
+    column: Option<DetailsColumn>,
+    /// The column itself, then where its text starts.
+    slot: Slot,
+    text_x: f32,
+    line: ShapedLine,
+    active: bool,
 }
 
 pub(crate) struct DetailsHeaderPrepaint {
-    name_line: Option<ShapedLine>,
-    meta_lines: Vec<(DetailsColumn, ShapedLine)>,
-    layout: DetailsRowLayout,
-    header_h: f32,
     hitbox: Hitbox,
+    labels: Vec<Label>,
     targets: Vec<(Slot, HeaderHit)>,
-    control_hitboxes: Vec<(HeaderHit, Hitbox)>,
+    grips: Vec<Hitbox>,
     check_state: CheckState,
-}
-
-impl DetailsHeaderElement {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        pane_id: TabId,
-        app: WeakEntity<App>,
-        layout: DetailsRowLayout,
-        visible: Arc<Vec<usize>>,
-        colors: DetailsColors,
-        font: Font,
-        font_size: Pixels,
-        sort_col: SortColumn,
-        sort_dir: SortDir,
-        has_type_filter: bool,
-        type_labels: Vec<String>,
-        dragging: Option<DetailsColumn>,
-        _drag_x: f32,
-        content_lod: DetailsContentLod,
-    ) -> Self {
-        Self {
-            id: ElementId::Name(SharedString::from(format!(
-                "details-header-el-{}",
-                pane_id.0
-            ))),
-            pane_id,
-            app,
-            layout,
-            visible,
-            colors,
-            font,
-            font_size,
-            sort_col,
-            sort_dir,
-            has_type_filter,
-            type_labels,
-            dragging,
-            content_lod,
-            style: StyleRefinement::default(),
-        }
-    }
+    /// 0 with the largest first, 1 with the smallest first.
+    turn: f32,
 }
 
 impl IntoElement for DetailsHeaderElement {
@@ -127,20 +90,12 @@ impl IntoElement for DetailsHeaderElement {
     }
 }
 
-impl Styled for DetailsHeaderElement {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
-}
-
-fn shape_label(
-    text: &str,
-    font: &Font,
-    font_size: Pixels,
-    color: Hsla,
-    window: &Window,
-) -> ShapedLine {
-    shape_text(text, font, font_size, color, window)
+/// The part of the header that shows and reacts.
+fn below_gap(mut bounds: Bounds<Pixels>, zoom: f32) -> Bounds<Pixels> {
+    let gap = px(HEADER_TOP * zoom);
+    bounds.origin.y += gap;
+    bounds.size.height -= gap;
+    bounds
 }
 
 fn column_label(column: DetailsColumn) -> String {
@@ -166,9 +121,14 @@ fn header_targets(
     zoom: f32,
 ) -> Vec<(Slot, HeaderHit)> {
     let mut targets = Vec::new();
-    if layout.name_right >= 30.0 * zoom {
+    if layout.name_right >= ICON_X * zoom {
         targets.push((
-            Slot::new(4.0 * zoom, 0.0, 24.0 * zoom, height),
+            Slot::new(
+                ROW_INSET * zoom,
+                0.0,
+                (ICON_X - ROW_INSET - 4.0) * zoom,
+                height,
+            ),
             HeaderHit::SelectAll,
         ));
     }
@@ -209,9 +169,9 @@ fn header_targets(
     }
     targets.push((
         Slot::new(
-            layout.name_x,
+            ICON_X * zoom,
             0.0,
-            (layout.name_right - layout.name_x).max(0.0),
+            (layout.name_right - ICON_X * zoom).max(0.0),
             height,
         ),
         HeaderHit::SortName,
@@ -229,10 +189,6 @@ fn header_targets(
     targets
 }
 
-fn hit_test(targets: &[(Slot, HeaderHit)], x: f32, y: f32) -> Option<HeaderHit> {
-    hit_first(targets, x, y)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,38 +196,39 @@ mod tests {
     fn controls_and_resize_grips_win_over_sorting_at_every_zoom() {
         for zoom in [0.75, 1.0, 1.5, 2.0] {
             let layout = DetailsRowLayout {
-                name_x: 34.0 * zoom,
+                name_x: 69.0 * zoom,
                 name_col_w: 155.0 * zoom,
                 name_right: 200.0 * zoom,
                 columns: vec![crate::ui::views::details::DetailsColumnLayout {
                     column: DetailsColumn::Type,
                     x: 200.0 * zoom,
                     w: 120.0 * zoom,
+                    opacity: 1.0,
                 }],
             };
             let targets = header_targets(&layout, 340.0 * zoom, DETAILS_HEADER_H * zoom, zoom);
             assert_eq!(
-                hit_test(&targets, 16.0 * zoom, 12.0 * zoom),
+                hit_first(&targets, 24.0 * zoom, 12.0 * zoom),
                 Some(HeaderHit::SelectAll)
             );
             assert_eq!(
-                hit_test(&targets, 200.0 * zoom, 12.0 * zoom),
+                hit_first(&targets, 200.0 * zoom, 12.0 * zoom),
                 Some(HeaderHit::ResizeName)
             );
             assert_eq!(
-                hit_test(&targets, 318.0 * zoom, 12.0 * zoom),
+                hit_first(&targets, 318.0 * zoom, 12.0 * zoom),
                 Some(HeaderHit::SortMeta(DetailsColumn::Type))
             );
             assert_eq!(
-                hit_test(&targets, 300.0 * zoom, 12.0 * zoom),
+                hit_first(&targets, 300.0 * zoom, 12.0 * zoom),
                 Some(HeaderHit::FilterType)
             );
             assert_eq!(
-                hit_test(&targets, 245.0 * zoom, 12.0 * zoom),
+                hit_first(&targets, 245.0 * zoom, 12.0 * zoom),
                 Some(HeaderHit::SortMeta(DetailsColumn::Type))
             );
             assert_eq!(
-                hit_test(&targets, 300.0 * zoom, (DETAILS_HEADER_H + 1.0) * zoom),
+                hit_first(&targets, 300.0 * zoom, (DETAILS_HEADER_H + 1.0) * zoom),
                 None
             );
         }
@@ -279,11 +236,14 @@ mod tests {
 }
 
 impl Element for DetailsHeaderElement {
-    type RequestLayoutState = Style;
+    type RequestLayoutState = ();
     type PrepaintState = DetailsHeaderPrepaint;
 
     fn id(&self) -> Option<ElementId> {
-        Some(self.id.clone())
+        Some(ElementId::Name(SharedString::from(format!(
+            "details-header-{}",
+            self.pane.0
+        ))))
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -296,19 +256,13 @@ impl Element for DetailsHeaderElement {
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut GpuiApp,
-    ) -> (LayoutId, Self::RequestLayoutState) {
+    ) -> (LayoutId, ()) {
         crate::perf::count("details.header.layout");
-        let zoom_scale = f32::from(window.rem_size()) / crate::ui::BASE_PX;
-        let header_h = DETAILS_HEADER_H * zoom_scale;
         let mut style = Style::default();
-        style.refine(&self.style);
-        style.size.width =
-            gpui::Length::Definite(gpui::DefiniteLength::Relative(gpui::relative(1.0)));
-        style.size.height = gpui::Length::Definite(gpui::DefiniteLength::Absolute(
-            gpui::AbsoluteLength::Pixels(px(header_h)),
-        ));
-        let layout_id = window.request_layout(style.clone(), [], cx);
-        (layout_id, style)
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(DETAILS_HEADER_H * self.zoom).into();
+        style.flex_shrink = 0.0;
+        (window.request_layout(style, [], cx), ())
     }
 
     fn prepaint(
@@ -316,44 +270,26 @@ impl Element for DetailsHeaderElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Style,
+        _request_layout: &mut (),
         window: &mut Window,
         cx: &mut GpuiApp,
-    ) -> Self::PrepaintState {
-        let _perf = crate::perf::span("details.header.prepaint");
+    ) -> DetailsHeaderPrepaint {
         crate::perf::count("details.header.prepaint");
-
-        let zoom_scale = f32::from(window.rem_size()) / crate::ui::BASE_PX;
-        let header_h = DETAILS_HEADER_H * zoom_scale;
-        // Header labels use text_xs chrome scale.
-        self.font_size = chrome_font_size_header(window);
-        let font = &self.font;
-        let font_size = self.font_size;
-        // Header input is registered on the window from paint; this makes it
-        // respect popup/modal occlusion instead of only checking raw bounds.
+        let z = self.zoom;
+        let bounds = below_gap(bounds, z);
+        // Occluding popovers and dialogs silence the header through this hitbox.
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let targets = header_targets(
             &self.layout,
             f32::from(bounds.size.width),
-            header_h,
-            zoom_scale,
+            HEADER_BAND_H * z,
+            z,
         );
-        let control_hitboxes = targets
+        let grips = targets
             .iter()
-            .filter(|(_, hit)| {
-                matches!(
-                    hit,
-                    HeaderHit::SelectAll
-                        | HeaderHit::FilterType
-                        | HeaderHit::ResizeName
-                        | HeaderHit::ResizeMeta(_)
-                )
-            })
-            .map(|(slot, hit)| {
-                (
-                    *hit,
-                    window.insert_hitbox(slot.to_bounds(bounds.origin), HitboxBehavior::Normal),
-                )
+            .filter(|(_, hit)| matches!(hit, HeaderHit::ResizeName | HeaderHit::ResizeMeta(_)))
+            .map(|(slot, _)| {
+                window.insert_hitbox(slot.to_bounds(bounds.origin), HitboxBehavior::Normal)
             })
             .collect();
         let check_state = self
@@ -361,74 +297,81 @@ impl Element for DetailsHeaderElement {
             .upgrade()
             .and_then(|app| {
                 let app = app.read(cx);
-                let selection = &app.state.tab_states.get(&self.pane_id)?.selection;
-                Some(if selection.all_visible_selected(&self.visible) {
-                    CheckState::Checked
-                } else if self
-                    .visible
-                    .iter()
-                    .any(|idx| selection.selected.contains(idx))
-                {
-                    CheckState::Mixed
-                } else {
-                    CheckState::Empty
+                let selection = &app.state.tab_states.get(&self.pane)?.selection;
+                // Only visible files are ever selected: counting them is enough.
+                Some(match selection.selected.len() {
+                    0 => CheckState::Empty,
+                    count if count == self.visible.len() => CheckState::Checked,
+                    _ => CheckState::Mixed,
                 })
             })
             .unwrap_or(CheckState::Empty);
 
-        let name_active = self.sort_col == SortColumn::Name;
-        let name_color = if name_active {
-            self.colors.accent
-        } else {
-            self.colors.muted
-        };
-        let name_line = self.content_lod.paints_name_header().then(|| {
-            shape_label(
-                &rust_i18n::t!("column_name"),
-                font,
-                font_size,
-                name_color,
-                window,
+        let ink = kit::ink(cx);
+        let mut font = self.font.clone();
+        font.weight = FontWeight::MEDIUM;
+        let name = Slot::new(ICON_X * z, 0.0, self.layout.name_right - ICON_X * z, 0.0);
+        let columns = self.layout.columns.iter().map(|column| {
+            (
+                Some(column.column),
+                Slot::new(column.x, 0.0, column.w, 0.0),
+                column.x + CELL_PAD * z,
+                column.opacity,
             )
         });
-
-        let mut meta_lines = Vec::with_capacity(self.layout.columns.len());
-        if self.content_lod.paints_metadata() {
-            for col in &self.layout.columns {
-                let sort = sort_for_column(col.column);
-                let active = self.sort_col == sort
-                    || (col.column == DetailsColumn::Type && self.has_type_filter);
-                let color = if active {
-                    self.colors.accent
-                } else {
-                    self.colors.muted
-                };
-                let reserve = if col.column == DetailsColumn::Type && col.w >= 52.0 * zoom_scale {
-                    42.0
-                } else {
-                    18.0
-                };
+        let labels = std::iter::once((None, name, name.x, 1.0))
+            .chain(columns)
+            .filter(|(.., opacity)| *opacity > 0.0)
+            .map(|(column, slot, text_x, opacity)| {
+                let active = self.sort.0 == column.map_or(SortColumn::Name, sort_for_column);
+                let text =
+                    column.map_or_else(|| rust_i18n::t!("column_name").into_owned(), column_label);
+                let chevron = if active { (CHEVRON + 6.0) * z } else { 0.0 };
+                let room = slot.x + slot.w - text_x - chevron - 4.0 * z;
+                let color = if active { ink.fg } else { ink.muted }.opacity(opacity);
                 let line = shape_text_truncated(
-                    &column_label(col.column),
-                    font,
-                    font_size,
+                    &text,
+                    &font,
+                    px(CELL_TEXT * z),
                     color,
-                    (col.w - (CELL_PAD + reserve) * zoom_scale).max(0.0),
+                    room.max(0.0),
                     window,
                 );
-                meta_lines.push((col.column, line));
-            }
-        }
-
+                // Over the sizes, which end together.
+                let text_x = if column == Some(DetailsColumn::Size) {
+                    slot.x + slot.w - CELL_PAD * z - chevron - line_width(&line)
+                } else {
+                    text_x
+                };
+                Label {
+                    column,
+                    slot,
+                    text_x,
+                    line,
+                    active,
+                }
+            })
+            .collect();
+        let instant = cx.reduce_motion();
+        let turn = kit::glide(
+            SharedString::from(format!("details-sort-turn-{}", self.pane.0)),
+            if self.sort.1 == SortDir::Asc {
+                1.0
+            } else {
+                0.0
+            },
+            kit::GLIDE,
+            instant,
+            window,
+            cx,
+        );
         DetailsHeaderPrepaint {
-            name_line,
-            meta_lines,
-            layout: self.layout.clone(),
-            header_h,
             hitbox,
+            labels,
             targets,
-            control_hitboxes,
+            grips,
             check_state,
+            turn,
         }
     }
 
@@ -437,26 +380,154 @@ impl Element for DetailsHeaderElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        style: &mut Style,
-        prepaint: &mut Self::PrepaintState,
+        _request_layout: &mut (),
+        prepaint: &mut DetailsHeaderPrepaint,
         window: &mut Window,
         cx: &mut GpuiApp,
     ) {
-        let _perf = crate::perf::span("details.header.paint");
         crate::perf::count("details.header.paint");
+        let bounds = below_gap(bounds, self.zoom);
+        self.paint_band(bounds, prepaint, window, cx);
+        self.listen(bounds, prepaint, window, cx);
+    }
+}
 
-        let pane_id = self.pane_id;
-        let app = self.app.clone();
-        let sort_col = self.sort_col.clone();
-        let sort_dir = self.sort_dir.clone();
-        let has_type_filter = self.has_type_filter;
-        let type_labels = self.type_labels.clone();
-        let dragging = self.dragging;
-        let accent = self.colors.accent;
-        let header_bg = self.colors.header_bg;
-        let border = self.colors.border;
-        let layout_snap = prepaint.layout.clone();
-        let header_h = prepaint.header_h;
+impl DetailsHeaderElement {
+    fn paint_band(
+        &self,
+        bounds: Bounds<Pixels>,
+        prepaint: &DetailsHeaderPrepaint,
+        window: &mut Window,
+        cx: &mut GpuiApp,
+    ) {
+        let z = self.zoom;
+        let ink = kit::ink(cx);
+        let mouse = window.mouse_position() - bounds.origin;
+        let hover = prepaint
+            .hitbox
+            .is_hovered(window)
+            .then(|| hit_first(&prepaint.targets, mouse.x.into(), mouse.y.into()))
+            .flatten();
+        for grip in &prepaint.grips {
+            window.set_cursor_style(CursorStyle::ResizeColumn, grip);
+        }
+
+        let band = Slot::new(
+            ROW_INSET * z,
+            0.0,
+            f32::from(bounds.size.width) - 2.0 * ROW_INSET * z,
+            HEADER_BAND_H * z,
+        );
+        paint_rounded(window, band.to_bounds(bounds.origin), 8.0 * z, ink.fill);
+        let middle = band.h * 0.5;
+
+        if prepaint
+            .targets
+            .iter()
+            .any(|(_, hit)| *hit == HeaderHit::SelectAll)
+        {
+            let edge = selection_checkbox::ROW_SIZE * z;
+            selection_checkbox::paint(
+                window,
+                cx,
+                bounds.origin + point(px(CHECK_X * z + edge * 0.5), px(middle)),
+                edge,
+                prepaint.check_state,
+                false,
+                None,
+            );
+        }
+
+        let filter = prepaint
+            .targets
+            .iter()
+            .find(|(_, hit)| *hit == HeaderHit::FilterType)
+            .map(|(slot, _)| *slot)
+            .filter(|_| {
+                self.has_type_filter
+                    || matches!(
+                        hover,
+                        Some(HeaderHit::FilterType | HeaderHit::SortMeta(DetailsColumn::Type))
+                    )
+            });
+        // The column being dragged floats above the others.
+        let dragged = |label: &&Label| label.column.is_some() && label.column == self.dragging;
+        let labels = prepaint.labels.iter();
+        for label in labels
+            .clone()
+            .filter(|label| !dragged(label))
+            .chain(labels.filter(dragged))
+        {
+            if dragged(&label) {
+                let pill = Slot::new(label.slot.x, 3.0 * z, label.slot.w, band.h - 6.0 * z);
+                let pill = pill.to_bounds(bounds.origin);
+                let corners = gpui::Corners::all(px(6.0 * z));
+                window.paint_drop_shadows(pill, corners, &kit::pill_shadow(ink.dark));
+                paint_rounded(window, pill, 6.0 * z, kit::raised_card(cx));
+            }
+            let _ = label.line.paint(
+                bounds.origin + point(px(label.text_x), px(0.0)),
+                px(band.h),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+            if label.active && label.slot.w > 28.0 * z {
+                let left = label.text_x + line_width(&label.line) + 5.0 * z;
+                let edge = CHEVRON * z;
+                let glyph = Slot::new(left, middle - edge * 0.5, edge, edge);
+                paint_svg_turned(
+                    window,
+                    cx,
+                    glyph.to_bounds(bounds.origin),
+                    AtlasIcon::CaretDown.path(),
+                    ink.fg,
+                    prepaint.turn * 0.5,
+                );
+            }
+        }
+
+        if let Some(slot) = filter {
+            let button = Slot::new(slot.x, middle - 11.0 * z, slot.w, 22.0 * z);
+            let button = button.to_bounds(bounds.origin);
+            if self.has_type_filter {
+                paint_rounded(window, button, 6.0 * z, ink.accent.opacity(0.16));
+            } else if hover == Some(HeaderHit::FilterType) {
+                paint_rounded(window, button, 6.0 * z, ink.pressed);
+            }
+            let glyph = Bounds::centered_at(button.center(), size(px(13.0 * z), px(13.0 * z)));
+            let color = if self.has_type_filter {
+                ink.accent
+            } else {
+                ink.muted
+            };
+            paint_svg_icon(window, cx, glyph, AtlasIcon::Funnel.path(), color);
+        }
+
+        for (slot, hit) in &prepaint.targets {
+            if !matches!(hit, HeaderHit::ResizeName | HeaderHit::ResizeMeta(_)) {
+                continue;
+            }
+            let hovered = hover == Some(*hit);
+            let (w, inset) = if hovered { (2.0, 6.0) } else { (1.0, 9.0) };
+            let x = slot.x + (RESIZE_HALF - w * 0.5) * z;
+            let grip = Slot::new(x, inset * z, w * z, band.h - 2.0 * inset * z);
+            let color = if hovered { ink.accent } else { ink.hairline };
+            paint_rounded(window, grip.to_bounds(bounds.origin), z, color);
+        }
+    }
+
+    fn listen(
+        &self,
+        bounds: Bounds<Pixels>,
+        prepaint: &DetailsHeaderPrepaint,
+        window: &mut Window,
+        cx: &mut GpuiApp,
+    ) {
+        let pane_id = self.pane;
+        let (sort_col, sort_dir) = self.sort;
+        let layout_snap = self.layout.clone();
         // A paint closure is rebuilt every frame; the gesture must survive it.
         let press_state = window.use_keyed_state(
             SharedString::from(format!("details-header-press-{}", pane_id.0)),
@@ -471,207 +542,18 @@ impl Element for DetailsHeaderElement {
         );
         let last_hover = hover_state.read(cx).clone();
 
-        style.paint(bounds, window, cx, |window, cx| {
-            let zoom_scale = f32::from(window.rem_size()) / crate::ui::BASE_PX;
-            let cell_pad = CELL_PAD * zoom_scale;
-            let text_y = bounds.origin.y + px(ROW_TEXT_Y_NUDGE * zoom_scale);
-            let hover_hit = if prepaint.hitbox.is_hovered(window) {
-                hit_test(&prepaint.targets, f32::from(window.mouse_position().x - bounds.origin.x), f32::from(window.mouse_position().y - bounds.origin.y))
-            } else { None };
-            window.set_cursor_style(CursorStyle::PointingHand, &prepaint.hitbox);
-            for (hit, hitbox) in &prepaint.control_hitboxes {
-                // Register the cursor against fixed geometry; pointer movement
-                // then changes it even when the header has no reason to repaint.
-                window.set_cursor_style(if matches!(hit, HeaderHit::ResizeName | HeaderHit::ResizeMeta(_)) { CursorStyle::ResizeColumn } else { CursorStyle::PointingHand }, hitbox);
-            }
+        let Some(app_entity) = self.app.upgrade() else {
+            return;
+        };
 
-            window.paint_quad(gpui::fill(bounds, header_bg));
-            window.paint_quad(gpui::fill(
-                Bounds {
-                    origin: point(bounds.origin.x, bounds.origin.y + px(header_h - 1.0)),
-                    size: size(bounds.size.width, px(1.0)),
-                },
-                if self.colors.glass { border } else { border.opacity(0.45) },
-            ));
-
-            if let Some((slot, _)) = prepaint.targets.iter().find(|(_, hit)| *hit == HeaderHit::SelectAll) {
-                if hover_hit == Some(HeaderHit::SelectAll) && !self.visible.is_empty() {
-                    paint_rounded(window, Slot::new(slot.x, 3.0 * zoom_scale, slot.w, header_h - 6.0 * zoom_scale).to_bounds(bounds.origin), 4.0 * zoom_scale, accent.opacity(0.08));
-                }
-                selection_checkbox::paint_control(window, cx, point(bounds.left() + px(slot.x + slot.w * 0.5), bounds.top() + px(header_h * 0.5)), 14.0 * zoom_scale, prepaint.check_state, self.visible.is_empty());
-            }
-
-            let paint_sort_glyph = |window: &mut Window,
-                                    cx: &mut GpuiApp,
-                                    active: bool,
-                                    dir: &SortDir,
-                                    glyph_right: f32,
-                                    mid_y: f32| {
-                if !active {
-                    return;
-                }
-                let icon_sz = 9.0 * zoom_scale;
-                let kind = if *dir == SortDir::Asc {
-                    AtlasIcon::ArrowUp
-                } else {
-                    AtlasIcon::ArrowDown
-                };
-                let local_x = glyph_right - icon_sz - f32::from(bounds.origin.x);
-                let local_y = mid_y - icon_sz * 0.5 - f32::from(bounds.origin.y);
-                // Tiny sort arrows: Phosphor SVG stays sharper at 9px than Fluent.
-                paint_theme_icon(
-                    window,
-                    cx,
-                    bounds.origin,
-                    Slot::new(local_x, local_y, icon_sz, icon_sz),
-                    kind,
-                    false,
-                    icon_sz,
-                    accent,
-                );
-            };
-
-            // Name
-            {
-                let name_x =
-                    bounds.origin.x + px(layout_snap.name_x + cell_pad.min(layout_snap.name_col_w));
-                let name_clip = Bounds {
-                    origin: point(bounds.origin.x + px(layout_snap.name_x), bounds.origin.y),
-                    size: size(px(layout_snap.name_col_w.max(0.0)), px(header_h)),
-                };
-                if self.content_lod.paints_name_header()
-                    && layout_snap.name_col_w > 15.0 * zoom_scale
-                {
-                    window.with_content_mask(
-                        Some(ContentMask {
-                            bounds: name_clip.intersect(&bounds),
-                            fade_out: Default::default(),
-                        }),
-                        |window| {
-                            if let Some(line) = &prepaint.name_line {
-                                let _ = line.paint(
-                                    point(name_x, text_y),
-                                    px(header_h),
-                                    TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        },
-                    );
-                }
-                if self.content_lod.paints_name_header()
-                    && layout_snap.name_col_w > 24.0 * zoom_scale
-                {
-                    paint_sort_glyph(
-                        window,
-                        cx,
-                        sort_col == SortColumn::Name,
-                        &sort_dir,
-                        f32::from(bounds.origin.x) + layout_snap.name_right - 4.0 * zoom_scale,
-                        f32::from(bounds.origin.y) + header_h * 0.5,
-                    );
-                }
-            }
-
-            // The attached column is painted last, using the very same x as its cells.
-            let mut painted_columns = layout_snap.columns.clone();
-            painted_columns.sort_by_key(|c| dragging == Some(c.column));
-            for col in &painted_columns {
-                let sort = sort_for_column(col.column);
-                let active = sort_col == sort;
-                let Some((_, line)) = prepaint.meta_lines.iter().find(|(c, _)| *c == col.column)
-                else {
-                    continue;
-                };
-                let col_x = bounds.origin.x + px(col.x);
-                let text_x = col_x + px(cell_pad.min(col.w));
-                let clip = Bounds {
-                    origin: point(col_x, bounds.origin.y),
-                    size: size(px(col.w.max(0.0)), px(header_h)),
-                };
-                if dragging == Some(col.column) {
-                    if !self.colors.glass {
-                        window.paint_quad(gpui::fill(clip, header_bg));
-                    }
-                    paint_rounded(window, Slot::new(col.x + 2.0 * zoom_scale, 3.0 * zoom_scale, (col.w - 4.0 * zoom_scale).max(0.0), header_h - 6.0 * zoom_scale).to_bounds(bounds.origin), 5.0 * zoom_scale, self.colors.fg.opacity(0.09));
-                }
-                if col.w > 15.0 * zoom_scale {
-                    window.with_content_mask(
-                        Some(ContentMask {
-                            bounds: clip.intersect(&bounds),
-                            fade_out: Default::default(),
-                        }),
-                        |window| {
-                            let _ = line.paint(
-                                point(text_x, text_y),
-                                px(header_h),
-                                TextAlign::Left,
-                                None,
-                                window,
-                                cx,
-                            );
-                        },
-                    );
-                }
-                let filter_slot = prepaint.targets.iter().find(|(_, hit)| *hit == HeaderHit::FilterType).map(|(slot, _)| *slot);
-                if col.column == DetailsColumn::Type {
-                    if let Some(slot) = filter_slot {
-                        if has_type_filter || hover_hit == Some(HeaderHit::FilterType) {
-                            paint_rounded(window, Slot::new(slot.x, 4.0 * zoom_scale, slot.w, header_h - 8.0 * zoom_scale).to_bounds(bounds.origin), 4.0 * zoom_scale, accent.opacity(if has_type_filter { 0.16 } else { 0.08 }));
-                        }
-                        paint_theme_icon(window, cx, bounds.origin, Slot::new(slot.x + 4.0 * zoom_scale, (header_h - 14.0 * zoom_scale) * 0.5, 14.0 * zoom_scale, 14.0 * zoom_scale), AtlasIcon::Funnel, false, 14.0 * zoom_scale, if has_type_filter { accent } else { self.colors.muted });
-                    }
-                }
-                if self.content_lod.paints_metadata() && col.w > 28.0 * zoom_scale {
-                    paint_sort_glyph(
-                        window,
-                        cx,
-                        active,
-                        &sort_dir,
-                        f32::from(col_x) + col.w - if col.column == DetailsColumn::Type && filter_slot.is_some() { 32.0 * zoom_scale } else { 8.0 * zoom_scale },
-                        f32::from(bounds.origin.y) + header_h * 0.5,
-                    );
-                }
-            }
-
-            let paint_grip = |window: &mut Window, edge_x: f32, hovered: bool| {
-                window.paint_quad(gpui::fill(
-                    Bounds {
-                        origin: point(
-                            bounds.origin.x + px(edge_x - if hovered { zoom_scale } else { zoom_scale * 0.5 }),
-                            bounds.origin.y + px(if hovered { 4.0 } else { 8.0 } * zoom_scale),
-                        ),
-                        size: size(px(if hovered { 2.0 * zoom_scale } else { zoom_scale }), px((header_h - if hovered { 8.0 } else { 16.0 } * zoom_scale).max(1.0))),
-                    },
-                    if hovered { accent.opacity(0.75) } else { self.colors.muted.opacity(0.22) },
-                ));
-            };
-            if !layout_snap.columns.is_empty() {
-                paint_grip(window, layout_snap.name_right, matches!(hover_hit, Some(HeaderHit::ResizeName)));
-            }
-            let last_col = layout_snap.columns.len().saturating_sub(1);
-            for (i, col) in layout_snap.columns.iter().enumerate() {
-                if i != last_col && col.w >= 16.0 {
-                    paint_grip(window, col.x + col.w,
-                        matches!(hover_hit, Some(HeaderHit::ResizeMeta(column)) if column == col.column));
-                }
-            }
-
-            let Some(app_entity) = app.upgrade() else {
-                return;
-            };
-
-            // Left down: resize or begin click/drag
-            let press_dn = press.clone();
-            let layout_dn = layout_snap.clone();
-            let down_view = app_entity.clone();
-            let down_hitbox = prepaint.hitbox.clone();
-            let down_targets = prepaint.targets.clone();
-            let visible = self.visible.clone();
-            let labels_down = type_labels.clone();
-            window.on_mouse_event::<MouseDownEvent>(move |ev, phase, window, cx| {
+        // Left down: resize or begin click/drag
+        let press_dn = press.clone();
+        let layout_dn = layout_snap.clone();
+        let down_view = app_entity.clone();
+        let down_hitbox = prepaint.hitbox.clone();
+        let down_targets = prepaint.targets.clone();
+        let visible = self.visible.clone();
+        window.on_mouse_event::<MouseDownEvent>(move |ev, phase, window, cx| {
                 if phase != DispatchPhase::Bubble {
                     return;
                 }
@@ -686,19 +568,13 @@ impl Element for DetailsHeaderElement {
                 let local_y = f32::from(pos.y - bounds.origin.y);
 
                 if ev.button == MouseButton::Right {
-                    if matches!(
-                        hit_test(&down_targets, local_x, local_y),
-                        Some(HeaderHit::SortMeta(DetailsColumn::Type))
-                    ) {
-                        // Opened in a separate handler that has `window`.
-                    }
                     cx.stop_propagation();
                     return;
                 }
                 if ev.button != MouseButton::Left {
                     return;
                 }
-                let Some(hit) = hit_test(&down_targets, local_x, local_y) else {
+                let Some(hit) = hit_first(&down_targets, local_x, local_y) else {
                     cx.stop_propagation();
                     return;
                 };
@@ -714,7 +590,7 @@ impl Element for DetailsHeaderElement {
                         this.notify_pane(pane_id, cx);
                     }),
                     HeaderHit::FilterType => down_view.update(cx, |this, cx| {
-                        this.open_type_filter_menu(pane_id, point(pos.x, bounds.bottom()), labels_down.clone(), window, cx);
+                        this.open_type_filter_menu(pane_id, point(pos.x, bounds.bottom()), window, cx);
                     }),
                     HeaderHit::ResizeName => {
                         let start_width = layout_dn.name_right;
@@ -757,141 +633,146 @@ impl Element for DetailsHeaderElement {
                 cx.stop_propagation();
             });
 
-            // Right-click Type filter (needs Window)
-            let right_targets = prepaint.targets.clone();
-            let right_view = app_entity.clone();
-            let right_hitbox = prepaint.hitbox.clone();
-            window.on_mouse_event::<MouseDownEvent>(move |ev, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || ev.button != MouseButton::Right {
-                    return;
-                }
-                if !right_hitbox.is_hovered(window) {
-                    return;
-                }
-                let pos = ev.position;
-                if !bounds.contains(&pos) {
-                    return;
-                }
-                let local_x = f32::from(pos.x - bounds.origin.x);
-                if !matches!(
-                    hit_test(&right_targets, local_x, f32::from(pos.y - bounds.origin.y)),
-                    Some(HeaderHit::SortMeta(DetailsColumn::Type) | HeaderHit::FilterType)
-                ) {
-                    return;
-                }
-                let labels = type_labels.clone();
-                right_view.update(cx, |this, cx| {
-                    this.open_type_filter_menu(pane_id, pos, labels, window, cx);
-                });
-                cx.stop_propagation();
+        // Right-click Type filter (needs Window)
+        let right_targets = prepaint.targets.clone();
+        let right_view = app_entity.clone();
+        let right_hitbox = prepaint.hitbox.clone();
+        window.on_mouse_event::<MouseDownEvent>(move |ev, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || ev.button != MouseButton::Right {
+                return;
+            }
+            if !right_hitbox.is_hovered(window) {
+                return;
+            }
+            let pos = ev.position;
+            if !bounds.contains(&pos) {
+                return;
+            }
+            let local_x = f32::from(pos.x - bounds.origin.x);
+            if !matches!(
+                hit_first(&right_targets, local_x, f32::from(pos.y - bounds.origin.y)),
+                Some(HeaderHit::SortMeta(DetailsColumn::Type) | HeaderHit::FilterType)
+            ) {
+                return;
+            }
+            right_view.update(cx, |this, cx| {
+                this.open_type_filter_menu(pane_id, pos, window, cx);
             });
+            cx.stop_propagation();
+        });
 
-            // Move: live column reorder
-            let press_mv = press.clone();
-            let move_view = app_entity.clone();
-            let move_targets = prepaint.targets.clone();
-            let move_hitbox = prepaint.hitbox.clone();
-            window.on_mouse_event::<MouseMoveEvent>(move |ev, phase, window, cx| {
-                if phase != DispatchPhase::Bubble {
-                    return;
-                }
-                let hover = if move_hitbox.is_hovered(window) { hit_test(&move_targets, f32::from(ev.position.x - bounds.left()), f32::from(ev.position.y - bounds.top())) } else { None };
-                if last_hover.replace(hover) != hover { window.refresh(); }
-                let mut press = press_mv.borrow_mut();
-                if let Some(p) = press.as_mut() {
-                    let dx = (f32::from(ev.position.x) - p.start_screen_x).abs();
-                    if dx > 4.0 {
-                        p.moved = true;
-                        if let HeaderHit::SortMeta(column) = p.hit {
-                            let local_x = f32::from(ev.position.x - bounds.origin.x);
-                            let zoom = f32::from(window.rem_size()) / crate::ui::BASE_PX;
-                            move_view.update(cx, |this, cx| {
-                                this.col_drag_grab_x = p.grab_x;
-                                this.col_drag_pane = Some(pane_id);
-                                this.reorder_details_live(pane_id, column, local_x, zoom);
-                                this.notify_pane(pane_id, cx);
-                            });
-                        }
+        // Move: live column reorder
+        let press_mv = press.clone();
+        let move_view = app_entity.clone();
+        let move_targets = prepaint.targets.clone();
+        let move_hitbox = prepaint.hitbox.clone();
+        window.on_mouse_event::<MouseMoveEvent>(move |ev, phase, window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let hover = if move_hitbox.is_hovered(window) {
+                hit_first(
+                    &move_targets,
+                    f32::from(ev.position.x - bounds.left()),
+                    f32::from(ev.position.y - bounds.top()),
+                )
+            } else {
+                None
+            };
+            if last_hover.replace(hover) != hover {
+                move_view.update(cx, |this, cx| this.notify_pane(pane_id, cx));
+            }
+            let mut press = press_mv.borrow_mut();
+            if let Some(p) = press.as_mut() {
+                let dx = (f32::from(ev.position.x) - p.start_screen_x).abs();
+                if dx > 4.0 {
+                    p.moved = true;
+                    if let HeaderHit::SortMeta(column) = p.hit {
+                        let local_x = f32::from(ev.position.x - bounds.origin.x);
+                        let zoom = f32::from(window.rem_size()) / crate::ui::BASE_PX;
+                        move_view.update(cx, |this, cx| {
+                            this.col_drag_grab_x = p.grab_x;
+                            this.col_drag_pane = Some(pane_id);
+                            this.reorder_details_live(pane_id, column, local_x, zoom);
+                            this.notify_pane(pane_id, cx);
+                        });
                     }
                 }
-            });
+            }
+        });
 
-            // Up: sort click or finish reorder
-            let press_up = press.clone();
-            let up_view = app_entity.clone();
-            let sort_col_up = sort_col.clone();
-            let sort_dir_up = sort_dir.clone();
-            window.on_mouse_event::<MouseUpEvent>(move |ev, phase, _window, cx| {
-                if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
-                    return;
-                }
-                let Some(p) = press_up.borrow_mut().take() else {
-                    return;
-                };
-                if p.moved {
-                    up_view.update(cx, |this, cx| {
-                        if this.col_dragging.is_some() {
-                            this.finish_details_reorder();
-                            this.notify_all_panes(cx);
-                        }
-                    });
-                    return;
-                }
-                let (col, next_dir) = match p.hit {
-                    HeaderHit::SortName => {
-                        let next = if sort_col_up == SortColumn::Name && sort_dir_up == SortDir::Asc
-                        {
-                            SortDir::Desc
-                        } else {
-                            SortDir::Asc
-                        };
-                        (SortColumn::Name, next)
-                    }
-                    HeaderHit::SortMeta(column) => {
-                        let sort = sort_for_column(column);
-                        let next = if sort_col_up == sort {
-                            if sort_dir_up == SortDir::Asc {
-                                SortDir::Desc
-                            } else {
-                                SortDir::Asc
-                            }
-                        } else if matches!(sort, SortColumn::Modified | SortColumn::Size) {
-                            SortDir::Desc
-                        } else {
-                            SortDir::Asc
-                        };
-                        (sort, next)
-                    }
-                    _ => return,
-                };
+        // Up: sort click or finish reorder
+        let press_up = press.clone();
+        let up_view = app_entity.clone();
+        window.on_mouse_event::<MouseUpEvent>(move |ev, phase, _window, cx| {
+            if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
+                return;
+            }
+            let Some(p) = press_up.borrow_mut().take() else {
+                return;
+            };
+            if p.moved {
                 up_view.update(cx, |this, cx| {
-                    this.activate_tab(pane_id);
-                    this.process_actions(vec![Action::SetSort { col, dir: next_dir }]);
-                    cx.notify();
+                    if this.col_dragging.is_some() {
+                        this.finish_details_reorder();
+                        this.notify_all_panes(cx);
+                    }
                 });
+                return;
+            }
+            let (col, next_dir) = match p.hit {
+                HeaderHit::SortName => {
+                    let next = if sort_col == SortColumn::Name && sort_dir == SortDir::Asc {
+                        SortDir::Desc
+                    } else {
+                        SortDir::Asc
+                    };
+                    (SortColumn::Name, next)
+                }
+                HeaderHit::SortMeta(column) => {
+                    let sort = sort_for_column(column);
+                    let next = if sort_col == sort {
+                        if sort_dir == SortDir::Asc {
+                            SortDir::Desc
+                        } else {
+                            SortDir::Asc
+                        }
+                    } else if matches!(sort, SortColumn::Modified | SortColumn::Size) {
+                        SortDir::Desc
+                    } else {
+                        SortDir::Asc
+                    };
+                    (sort, next)
+                }
+                _ => return,
+            };
+            up_view.update(cx, |this, cx| {
+                this.activate_tab(pane_id);
+                this.process_actions(vec![Action::SetSort { col, dir: next_dir }]);
+                cx.notify();
             });
+        });
 
-            window.on_key_event::<KeyDownEvent>(move |ev, phase, _window, cx| {
-                if phase != DispatchPhase::Bubble || ev.keystroke.key != "escape" {
-                    return;
-                }
-                let mut gesture = press.borrow_mut();
-                if !gesture.as_ref().is_some_and(|p| p.moved) {
-                    return;
-                }
-                let Some(gesture) = gesture.take() else {
-                    return;
-                };
-                app_entity.update(cx, |this, cx| {
-                    let mut prefs = this.details_prefs_for(pane_id);
-                    prefs.order = gesture.start_order;
-                    this.set_details_prefs(pane_id, prefs);
-                    this.col_dragging = None;
-                    this.col_drag_pane = None;
-                    this.notify_all_panes(cx);
-                });
-                cx.stop_propagation();
+        window.on_key_event::<KeyDownEvent>(move |ev, phase, _window, cx| {
+            if phase != DispatchPhase::Bubble || ev.keystroke.key != "escape" {
+                return;
+            }
+            let mut gesture = press.borrow_mut();
+            if !gesture.as_ref().is_some_and(|p| p.moved) {
+                return;
+            }
+            let Some(gesture) = gesture.take() else {
+                return;
+            };
+            app_entity.update(cx, |this, cx| {
+                let mut prefs = this.details_prefs_for(pane_id);
+                prefs.order = gesture.start_order;
+                this.set_details_prefs(pane_id, prefs);
+                this.col_dragging = None;
+                this.col_drag_pane = None;
+                this.notify_all_panes(cx);
             });
+            cx.stop_propagation();
         });
     }
 }

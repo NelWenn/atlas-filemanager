@@ -42,6 +42,8 @@ impl RenderOnce for DisclosureBody {
             natural: None,
             height: RetainedSpring::new(0.0, Instant::now()),
         });
+        // Not measured yet: what enters open takes its own height, instead of none for a frame.
+        let unmeasured = self.open && !self.animate_entry && state.read(cx).natural.is_none();
         let instant = cx.reduce_motion();
         let (height, active) = state.update(cx, |s, _| {
             s.height.sample(
@@ -62,7 +64,7 @@ impl RenderOnce for DisclosureBody {
             .flex()
             .flex_col()
             .flex_none()
-            .h(px(height.max(0.0)))
+            .when(!unmeasured, |body| body.h(px(height.max(0.0))))
             .overflow_hidden()
             .child(
                 div()
@@ -85,7 +87,8 @@ impl RenderOnce for DisclosureBody {
                             true
                         });
                         if changed {
-                            window.refresh();
+                            // `refresh` is ignored while a frame is being laid out.
+                            window.request_animation_frame();
                         }
                     }),
             )

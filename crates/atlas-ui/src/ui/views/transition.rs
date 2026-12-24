@@ -142,7 +142,7 @@ impl App {
             }
         });
         let instant = cx.reduce_motion()
-            || self.state.settings.disable_animations
+            || self.still()
             || self.suppress_window_resize_animations()
             || self.is_pane_or_dock_animating()
             || self.rubber.is_some()

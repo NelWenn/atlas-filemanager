@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::app::App;
 use crate::input::action::Action;
-use crate::ui::edge_autoscroll;
+use crate::ui::{edge_autoscroll, kit, rem_px};
 use atlas_model::layout_tree::TileId;
 use atlas_model::location::Location;
 use atlas_model::tag_cache::TagId;
@@ -22,6 +22,8 @@ use gpui_component::ActiveTheme;
 pub(crate) const NAV_HOVER_DELAY: Duration = Duration::from_millis(600);
 pub(crate) const FOLDER_HOVER_DELAY: Duration = Duration::from_millis(700);
 const REPEAT_NAV_GUARD: Duration = Duration::from_millis(500);
+/// A folder says that it is about to open for this long.
+const OPENING: Duration = Duration::from_millis(170);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DragHoverId {
@@ -31,7 +33,6 @@ pub(crate) enum DragHoverId {
     Column(TileId, PathBuf),
     Breadcrumb(TileId, PathBuf),
     BreadcrumbMenu(TileId, PathBuf),
-    Inspector(PathBuf),
     Tab(TileId),
 }
 
@@ -42,7 +43,6 @@ pub(crate) enum DragHoverCommand {
     NavigateLocation(Location),
     NavigateBack(TileId),
     NavigateForward(TileId),
-    NavigateUp(TileId),
     OpenTag(TagId),
     Process(Action),
 }
@@ -57,52 +57,6 @@ pub(crate) enum DragHoverDropCommand {
     /// Send the dropped paths to the OS trash (drop on the Recycle Bin).
     TrashPaths,
     RejectArchive,
-}
-
-#[cfg(windows)]
-pub(crate) struct NativeDropSnapshot {
-    targets: Vec<DragHoverTarget>,
-    dropzone: Option<gpui::Bounds<gpui::Pixels>>,
-    sidebar: Option<gpui::Bounds<gpui::Pixels>>,
-    tabs: std::collections::HashMap<TileId, DragHoverDropCommand>,
-    panes: Vec<(gpui::Bounds<gpui::Pixels>, DragHoverDropCommand)>,
-}
-
-#[cfg(windows)]
-impl NativeDropSnapshot {
-    pub(crate) fn transfer_at(
-        &self,
-        x: f32,
-        y: f32,
-        paths: &[PathBuf],
-        ctrl: bool,
-        shift: bool,
-    ) -> Option<PathBuf> {
-        let command = self.command_at(x, y)?;
-        if drop_is_structurally_blocked(&command, paths, ctrl, shift) {
-            return None;
-        }
-        match command {
-            DragHoverDropCommand::TransferTo(dest) => Some(dest),
-            _ => None,
-        }
-    }
-    pub(crate) fn command_at(&self, x: f32, y: f32) -> Option<DragHoverDropCommand> {
-        let pos = gpui::point(gpui::px(x), gpui::px(y));
-        resolved_command_at(
-            &self.targets,
-            pos,
-            self.dropzone,
-            self.sidebar,
-            |id| self.tabs.get(&id).cloned(),
-            || {
-                self.panes
-                    .iter()
-                    .find(|(bounds, _)| contains(*bounds, pos))
-                    .map(|(_, command)| command.clone())
-            },
-        )
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,7 +81,7 @@ pub(crate) struct DragHoverState {
     active: bool,
     pub(crate) cursor: Option<gpui::Point<gpui::Pixels>>,
     active_id: Option<DragHoverId>,
-    entered_at: Option<Instant>,
+    pub(crate) entered_at: Option<Instant>,
     last_fire: Option<(DragHoverId, Instant)>,
     fired_id: Option<DragHoverId>,
     last_scroll_frame: Option<Instant>,
@@ -142,11 +96,10 @@ pub(crate) struct DragHoverState {
     /// Focused tile captured when the drag began, so an abandoned drag restores
     /// the pre-drag tab.
     initial_focused_tile: Option<TileId>,
+    /// What was selected there, for the same reason.
+    initial_selection: Vec<PathBuf>,
     /// Set once a real drop lands inside Atlas; suppresses the cancel-revert.
     committed: bool,
-    /// Time of the last fired nav, used to drive the confirmation pulse glow.
-    pub(crate) confirm_pulse_at: Option<Instant>,
-    pub(crate) confirm_pulse_bounds: Option<gpui::Bounds<gpui::Pixels>>,
 }
 
 impl DragHoverState {
@@ -181,9 +134,8 @@ impl DragHoverState {
         self.blink_bounds = None;
         self.nav_snapshot = None;
         self.initial_focused_tile = None;
+        self.initial_selection.clear();
         self.committed = false;
-        self.confirm_pulse_at = None;
-        self.confirm_pulse_bounds = None;
     }
 }
 
@@ -201,6 +153,7 @@ impl App {
         self.drag_hover.active = true;
         self.drag_hover.committed = false;
         self.drag_hover.initial_focused_tile = Some(self.state.focused_tile);
+        self.drag_hover.initial_selection = self.state.selected_paths();
         // Snapshot every pane's nav state so a cancel can undo spring-load nav.
         use atlas_model::layout_tree::Tile;
         let snap: std::collections::HashMap<_, _> = self
@@ -260,7 +213,9 @@ impl App {
         if self.drag_hover.committed {
             return;
         }
-        if let Some(initial) = self.drag_hover.initial_focused_tile.take() {
+        let initial = self.drag_hover.initial_focused_tile.take();
+        let selected = std::mem::take(&mut self.drag_hover.initial_selection);
+        if let Some(initial) = initial {
             if self.state.focused_tile != initial {
                 self.activate_tab(initial);
             }
@@ -288,6 +243,9 @@ impl App {
                 if let Some(loc) = restore {
                     if let Some(ts) = self.state.tab_states.get_mut(&id) {
                         ts.begin_navigation();
+                    }
+                    if initial == Some(id) && !selected.is_empty() {
+                        self.pending_batch_select = Some((id, selected.clone(), Instant::now()));
                     }
                     self.spawn_list(id, loc);
                 }
@@ -376,7 +334,6 @@ impl App {
         #[cfg(windows)]
         {
             dirty |= self.drain_dnd_queue();
-            self.publish_native_drop_snapshot();
         }
         // During a Windows OLE drag the modal `DoDragDrop` loop starves gpui's
         // async 60 Hz drain, so spawn_list results and scroll offsets are applied
@@ -465,7 +422,7 @@ impl App {
             && self
                 .drag_hover
                 .blink_started_at
-                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(170))
+                .is_some_and(|t| now.duration_since(t) < OPENING)
         {
             return scrolled;
         }
@@ -489,10 +446,7 @@ impl App {
         self.execute_drag_hover_command(target.command);
         self.drag_hover.last_fire = Some((target.id.clone(), now));
         self.drag_hover.fired_id = Some(target.id.clone());
-        // Hand the dwell glow off to a short confirmation pulse on the same rect.
-        self.drag_hover.confirm_pulse_at = Some(now);
-        self.drag_hover.confirm_pulse_bounds =
-            self.drag_hover.blink_bounds.take().or(Some(target.bounds));
+        self.drag_hover.blink_bounds = None;
         self.drag_hover.blink_id = None;
         self.drag_hover.blink_started_at = None;
         true
@@ -509,6 +463,9 @@ impl App {
             DragHoverId::Folder(pane, path) => (*pane, path),
             _ => return true,
         };
+        if self.paths_in_hand().contains(path) {
+            return false;
+        }
         let columns = self
             .tab_data_for(pane)
             .filter(|tab| tab.view_mode == atlas_model::settings::ViewMode::Miller)
@@ -519,6 +476,24 @@ impl App {
                 .iter()
                 .any(|column| column.location.fs_dir() == Some(path.as_path()))
         })
+    }
+
+    /// The files being dragged, from Atlas or from elsewhere.
+    fn paths_in_hand(&self) -> Vec<PathBuf> {
+        #[cfg(windows)]
+        if let Some(zones) = self
+            .dnd
+            .as_ref()
+            .and_then(|dnd| dnd.zones.lock().or_else(atlas_model::sync::recover).ok())
+        {
+            if zones.drag_active && !zones.paths.is_empty() {
+                return zones.paths.clone();
+            }
+        }
+        self.active_external_drag
+            .as_ref()
+            .map(|drag| drag.paths.clone())
+            .unwrap_or_default()
     }
 
     /// The destination is visible immediately; dwell/navigation feedback is a
@@ -608,11 +583,7 @@ impl App {
         {
             return None;
         }
-        let mut paths = self
-            .active_external_drag
-            .as_ref()
-            .map(|drag| drag.paths.clone())
-            .unwrap_or_default();
+        let mut paths = self.paths_in_hand();
         let (mut ctrl, mut shift) = (window.modifiers().control, window.modifiers().shift);
         #[cfg(windows)]
         if let Some(zones) = self
@@ -621,9 +592,6 @@ impl App {
             .and_then(|dnd| dnd.zones.lock().or_else(atlas_model::sync::recover).ok())
         {
             if zones.drag_active {
-                if !zones.paths.is_empty() {
-                    paths.clone_from(&zones.paths);
-                }
                 ctrl = zones.ctrl;
                 shift = zones.shift;
             }
@@ -646,6 +614,9 @@ impl App {
         } else {
             drop_intent(&command, &paths, ctrl, shift)
         };
+        if intent == DropIntent::Stay {
+            return None;
+        }
         let tag = match &command {
             DragHoverDropCommand::AssignTag(id) => self.state.tag_cache.def(*id),
             _ => None,
@@ -661,33 +632,24 @@ impl App {
         } else {
             cx.theme().accent
         };
-        let mut fill = color;
-        fill.alpha *= 0.10;
-        let mut ring = color;
-        ring.alpha *= 0.80;
-        let mut glow = color;
-        glow.alpha = 0.0;
-        let key = match intent {
-            DropIntent::Copy => "dnd_intent_copy",
-            DropIntent::Move => "dnd_intent_move",
-            DropIntent::Trash => "dnd_intent_trash",
-            DropIntent::Tag => "dnd_intent_tag",
-            DropIntent::Bookmark => "dnd_intent_bookmark",
-            DropIntent::Stage => "dnd_intent_stage",
-            DropIntent::Blocked => "dnd_intent_blocked",
+        let label = match (&command, intent) {
+            (DragHoverDropCommand::TransferTo(folder), DropIntent::Copy | DropIntent::Move) => {
+                self.drop_label(folder, intent == DropIntent::Copy, paths.len())
+            }
+            _ => rust_i18n::t!(match intent {
+                DropIntent::Copy => "dnd_intent_copy",
+                DropIntent::Move => "dnd_intent_move",
+                DropIntent::Trash => "dnd_intent_trash",
+                DropIntent::Tag => "dnd_intent_tag",
+                DropIntent::Bookmark => "dnd_intent_bookmark",
+                DropIntent::Stage => "dnd_intent_stage",
+                DropIntent::Blocked | DropIntent::Stay => "dnd_intent_blocked",
+            })
+            .into_owned(),
         };
-        let label = rust_i18n::t!(key).into_owned();
-        let label = tag.map_or_else(|| label.clone(), |tag| format!("{label} «{}»", tag.name));
-        let label = if paths.len() > 1 {
-            format!("{label} · {}", paths.len())
-        } else {
-            label
-        };
-        #[cfg(feature = "provider-host")]
-        let label = if let DragHoverDropCommand::TransferTo(destination) = &command {
-            format!("{label} → {}", self.cloud_drop_label(destination))
-        } else {
-            label
+        let label = match tag {
+            Some(tag) => format!("{label} {}", crate::app::ops::quoted(&tag.name)),
+            None => label,
         };
         Some(
             div()
@@ -696,69 +658,45 @@ impl App {
                 .children(
                     (bounds.size.height <= gpui::px(MAX_MARKED_TARGET_H)
                         && !matches!(command, DragHoverDropCommand::StageInSidebar))
-                    .then(|| glow_rect(bounds, fill, ring, glow, 0.0, 1.5)),
+                    .then(|| glow_rect(bounds, color, 0.12, 0.8)),
                 )
                 .child(drag_badge(label, pos, window, cx))
                 .into_any_element(),
         )
     }
 
-    /// Spring-load affordance: a rhythmically pulsing accent glow on the dwell
-    /// target, plus a short confirmation pop when the navigation fires. Driven by
-    /// elapsed time — the drag canvas re-renders every frame, so no `with_animation`.
-    fn render_drag_navigation_blink(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use crate::ui::motion::ease_out_quart;
-        let accent = cx.theme().accent;
-        let now = Instant::now();
-
-        // Confirmation pulse takes priority: a bright ring that fades out fast.
-        if let (Some(at), Some(bounds)) = (
-            self.drag_hover.confirm_pulse_at,
-            self.drag_hover.confirm_pulse_bounds,
-        ) {
-            let t = now.duration_since(at).as_secs_f32() / 0.20;
-            if t <= 1.0 {
-                let e = ease_out_quart(t);
-                let mut fill = accent;
-                fill.alpha = 0.34 * (1.0 - e);
-                let mut ring = accent;
-                ring.alpha = 0.85 * (1.0 - e);
-                let mut glow = accent;
-                glow.alpha = 0.5 * (1.0 - e);
-                return Some(glow_rect(bounds, fill, ring, glow, 8.0 + 22.0 * e, 2.0));
-            }
-        }
-
-        let bounds = self.drag_hover.blink_bounds?;
-        let started = self.drag_hover.blink_started_at.unwrap_or(now);
-        let elapsed = now.duration_since(started).as_secs_f32();
-        let fade_in = ease_out_quart((elapsed / 0.18).clamp(0.0, 1.0));
-        // ~1.6 Hz pulse mapped to 0..1.
-        let pulse = if cx.reduce_motion() {
-            0.5
+    /// "Copier vers Documents", "Déplacer 3 éléments vers Documents".
+    fn drop_label(&self, folder: &std::path::Path, copy: bool, count: usize) -> String {
+        #[cfg(feature = "provider-host")]
+        let place = self.cloud_folder_name(folder);
+        #[cfg(not(feature = "provider-host"))]
+        let place = None;
+        let place = place.unwrap_or_else(|| crate::ui::humanize::folder_name(folder));
+        if count > 1 {
+            let what = crate::ui::humanize::count_items(count);
+            let key = if copy {
+                "drop_copy_many"
+            } else {
+                "drop_move_many"
+            };
+            rust_i18n::t!(key, what = what, place = place).into_owned()
         } else {
-            gpui::Motion::new(gpui::millis(312))
-                .with_easing(gpui::ease_in_out)
-                .repeat_forever()
-                .alternate()
-                .sample(now.duration_since(started))
-                .progress
-                .get()
-        };
-        let mut fill = accent;
-        fill.alpha = (0.12 + 0.16 * pulse) * fade_in;
-        let mut ring = accent;
-        ring.alpha = (0.40 + 0.38 * pulse) * fade_in;
-        let mut glow = accent;
-        glow.alpha = (0.30 + 0.30 * pulse) * fade_in;
-        Some(glow_rect(
-            bounds,
-            fill,
-            ring,
-            glow,
-            10.0 + 12.0 * pulse,
-            1.5,
-        ))
+            let key = if copy {
+                "drop_description_copy"
+            } else {
+                "drop_description_move"
+            };
+            rust_i18n::t!(key).replace("%1", &place)
+        }
+    }
+
+    /// A folder about to open under a waiting drag fills up. Driven by elapsed time: the
+    /// drag canvas draws every frame.
+    fn render_drag_navigation_blink(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let bounds = self.drag_hover.blink_bounds?;
+        let since = self.drag_hover.blink_started_at?.elapsed();
+        let strength = (since.as_secs_f32() / OPENING.as_secs_f32()).min(1.0);
+        Some(glow_rect(bounds, cx.theme().accent, 0.24 * strength, 0.0))
     }
 
     pub(crate) fn tab_drop_target_at(&self, x: f32, y: f32) -> Option<TileId> {
@@ -806,52 +744,6 @@ impl App {
         )
     }
 
-    #[cfg(windows)]
-    pub(crate) fn publish_native_drop_snapshot(&self) {
-        let Some(dnd) = &self.dnd else {
-            return;
-        };
-        if !dnd
-            .zones
-            .lock()
-            .or_else(atlas_model::sync::recover)
-            .ok()
-            .is_some_and(|zones| zones.drag_active)
-        {
-            return;
-        }
-        let tabs = self
-            .pending_drag_hover_targets
-            .iter()
-            .filter_map(|target| {
-                let DragHoverId::Tab(id) = target.id else {
-                    return None;
-                };
-                self.tab_drop_command(id).map(|command| (id, command))
-            })
-            .collect();
-        let panes = self
-            .pane_view_bounds
-            .iter()
-            .chain(self.pane_layout_bounds.iter())
-            .filter(|(id, _)| self.pane_accepts_visible_drop(**id))
-            .filter_map(|(id, bounds)| self.tab_drop_command(*id).map(|command| (*bounds, command)))
-            .collect();
-        let snapshot = NativeDropSnapshot {
-            targets: self.pending_drag_hover_targets.clone(),
-            dropzone: self.dropzone_bounds,
-            sidebar: self
-                .sidebar_scroll_region
-                .as_ref()
-                .map(|(bounds, _)| *bounds),
-            tabs,
-            panes,
-        };
-        if let Some(mut zones) = dnd.zones.lock().or_else(atlas_model::sync::recover).ok() {
-            zones.hover_snapshot = Some(snapshot);
-        }
-    }
-
     pub(crate) fn tab_drop_command(&self, pane_id: TileId) -> Option<DragHoverDropCommand> {
         if self.tab_closing.contains_key(&pane_id) || self.pane_closing.contains_key(&pane_id) {
             return None;
@@ -860,6 +752,7 @@ impl App {
             .map(|tab| location_drop_command(&tab.location))
     }
 
+    #[cfg(all(feature = "ui-lab", feature = "provider-host"))]
     pub(crate) fn folder_drop_command(
         &self,
         pane: TileId,
@@ -908,6 +801,28 @@ impl App {
         })
     }
 
+    /// True when letting go there does nothing. Says why, unless the files are just put back.
+    pub(crate) fn drop_refused(
+        &mut self,
+        command: &DragHoverDropCommand,
+        paths: &[PathBuf],
+        ctrl: bool,
+        shift: bool,
+    ) -> bool {
+        if !matches!(command, DragHoverDropCommand::TransferTo(_)) {
+            return false;
+        }
+        match drop_intent(command, paths, ctrl, shift) {
+            DropIntent::Stay => {}
+            DropIntent::Blocked => {
+                self.toast_error(rust_i18n::t!("dnd_intent_blocked").into_owned());
+            }
+            _ => return false,
+        }
+        self.cancel_dropzone_file_drag();
+        true
+    }
+
     pub(crate) fn execute_drag_hover_drop_command(
         &mut self,
         command: DragHoverDropCommand,
@@ -925,9 +840,7 @@ impl App {
         ctrl: bool,
         shift: bool,
     ) {
-        if drop_is_structurally_blocked(&command, &paths, ctrl, shift) {
-            self.toast_error(rust_i18n::t!("dnd_intent_blocked").into_owned());
-            self.cancel_dropzone_file_drag();
+        if self.drop_refused(&command, &paths, ctrl, shift) {
             return;
         }
         self.mark_drag_committed();
@@ -1104,7 +1017,6 @@ impl App {
             }
             DragHoverCommand::NavigateBack(tile) => self.navigate_back(tile),
             DragHoverCommand::NavigateForward(tile) => self.navigate_forward(tile),
-            DragHoverCommand::NavigateUp(tile) => self.navigate_up(tile),
             DragHoverCommand::OpenTag(tag) => {
                 let tile = self.state.focused_tile;
                 self.open_tag_results(tile, tag);
@@ -1223,8 +1135,7 @@ pub(crate) fn drag_hover_layer(view: Entity<App>) -> impl gpui::IntoElement {
     .inset_0()
 }
 
-/// Build one absolutely-positioned spring-load highlight: a soft fill, an accent
-/// ring, and an outer glow (box-shadow). `blur`/`border` are in logical pixels.
+/// What letting go would do, beside the pointer.
 fn drag_badge(
     label: String,
     pos: gpui::Point<gpui::Pixels>,
@@ -1233,22 +1144,26 @@ fn drag_badge(
 ) -> AnyElement {
     let zoom = f32::from(window.rem_size()) / crate::ui::BASE_PX;
     let viewport = window.viewport_size();
-    div()
+    let ink = kit::ink(cx);
+    kit::floating(div(), 8.0, cx)
         .absolute()
         .left(gpui::px(
             (f32::from(pos.x) + 18.0 * zoom)
                 .min((f32::from(viewport.width) - 260.0 * zoom).max(0.0)),
         ))
         .top(gpui::px(
-            (f32::from(pos.y) + 24.0 * zoom)
+            (f32::from(pos.y) + 32.0 * zoom)
                 .min((f32::from(viewport.height) - 40.0 * zoom).max(0.0)),
         ))
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .bg(cx.theme().popover)
-        .text_color(cx.theme().popover_foreground)
-        .text_sm()
+        .max_w(rem_px(250.0))
+        .px(rem_px(9.0))
+        .py(rem_px(5.0))
+        .shadow(kit::pill_shadow(ink.dark))
+        .text_size(rem_px(12.0))
+        .line_height(rem_px(16.0))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis_middle()
         .child(label)
         .into_any_element()
 }
@@ -1257,31 +1172,30 @@ fn drag_badge(
 /// panes, the dropzone and whole sections get just the cursor badge.
 const MAX_MARKED_TARGET_H: f32 = 200.0;
 
+/// Tints a target and rings it, following its own corners.
 fn glow_rect(
     bounds: gpui::Bounds<gpui::Pixels>,
-    fill: gpui::Hsla,
-    ring: gpui::Hsla,
-    glow: gpui::Hsla,
-    blur: f32,
-    border: f32,
+    color: gpui::Hsla,
+    fill: f32,
+    ring: f32,
 ) -> AnyElement {
+    use gpui::ColorExt as _;
     div()
         .absolute()
         .left(bounds.left())
         .top(bounds.top())
         .w(bounds.size.width)
         .h(bounds.size.height)
-        .rounded(gpui::px(6.0))
-        .bg(fill)
-        .border(gpui::px(border))
-        .border_color(ring)
-        .shadow(vec![gpui::BoxShadow {
-            color: glow.into(),
-            offset: gpui::point(gpui::px(0.0), gpui::px(0.0)),
-            blur_radius: gpui::px(blur),
-            spread_radius: gpui::px(1.0),
-            inset: false,
-        }])
+        // Cards are the only tall targets; the others are rows.
+        .rounded(rem_px(if bounds.size.height > gpui::px(60.0) {
+            kit::CARD_RADIUS
+        } else {
+            kit::ROW_RADIUS
+        }))
+        .bg(color.opacity(fill))
+        .when(ring > 0.0, |mark| {
+            mark.border_2().border_color(color.opacity(ring))
+        })
         .into_any_element()
 }
 
@@ -1381,12 +1295,10 @@ pub(crate) fn retain_visible_drop_targets(
     exists: impl Fn(TileId) -> bool,
     pane_visible: impl Fn(TileId) -> bool,
     sidebar_visible: bool,
-    inspector_visible: bool,
     menu_visible: bool,
 ) {
     targets.retain(|target| match &target.id {
         DragHoverId::Sidebar(_) => sidebar_visible,
-        DragHoverId::Inspector(_) => inspector_visible,
         DragHoverId::Tab(tab) => exists(*tab),
         DragHoverId::BreadcrumbMenu(tab, _) => menu_visible && exists(*tab) && pane_visible(*tab),
         DragHoverId::Folder(tab, _)
@@ -1413,16 +1325,8 @@ enum DropIntent {
     Bookmark,
     Stage,
     Blocked,
-}
-
-pub(crate) fn drop_is_structurally_blocked(
-    command: &DragHoverDropCommand,
-    paths: &[PathBuf],
-    ctrl: bool,
-    shift: bool,
-) -> bool {
-    matches!(command, DragHoverDropCommand::TransferTo(_))
-        && drop_intent(command, paths, ctrl, shift) == DropIntent::Blocked
+    /// Over the folder they are in, or over one of them: letting go changes nothing.
+    Stay,
 }
 
 /// Cheap structural preview. Disk existence, permissions and conflicts are
@@ -1444,16 +1348,32 @@ fn drop_intent(
                 }
             };
             let target = normalized(dest);
+            // Asked on every frame of a drag, maybe about thousands of files of one folder:
+            // the cheap comparison comes first.
+            let already_there = |src: &PathBuf| {
+                effect.is_move()
+                    && src
+                        .parent()
+                        .is_some_and(|parent| parent == dest || normalized(parent) == target)
+            };
             let has_valid_source = paths.iter().any(|src| {
-                let source = normalized(src);
-                !target.starts_with(&source)
-                    && !(effect.is_move() && source.parent() == Some(target.as_path()))
+                !already_there(src)
+                    && !target.starts_with(normalized(src))
                     && !atlas_core::fs::paths::is_recycle_bin_path(src)
             });
-            if atlas_core::fs::paths::is_recycle_bin_path(dest)
-                || (!paths.is_empty() && !has_valid_source)
-            {
+            let in_hand = |src: &PathBuf| {
+                src.as_os_str().len() == dest.as_os_str().len() && normalized(src) == target
+            };
+            if atlas_core::fs::paths::is_recycle_bin_path(dest) {
                 DropIntent::Blocked
+            } else if paths.iter().any(in_hand) {
+                DropIntent::Stay
+            } else if !paths.is_empty() && !has_valid_source {
+                if paths.iter().all(already_there) {
+                    DropIntent::Stay
+                } else {
+                    DropIntent::Blocked
+                }
             } else if effect.is_move() {
                 DropIntent::Move
             } else {
@@ -1567,41 +1487,6 @@ fn consume_staged_paths(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
-    #[test]
-    fn native_description_uses_child_live_tab_and_blocked_drop_routing() {
-        let pane = TileId(5);
-        let child = PathBuf::from("C:/destination/child");
-        let mut row = sidebar_row("child", rect(40.0, 30.0));
-        row.id = DragHoverId::Folder(pane, child.clone());
-        row.drop_command = Some(DragHoverDropCommand::TransferTo(child.clone()));
-        let mut snapshot = NativeDropSnapshot {
-            targets: vec![row, tab_target(pane, "C:/stale".into())],
-            dropzone: None,
-            sidebar: None,
-            tabs: [(pane, DragHoverDropCommand::TransferTo("C:/live".into()))].into(),
-            panes: vec![(
-                rect(0.0, 300.0),
-                DragHoverDropCommand::TransferTo("C:/destination".into()),
-            )],
-        };
-        let paths = [PathBuf::from("C:/source/file")];
-        assert_eq!(
-            snapshot.transfer_at(100.0, 50.0, &paths, true, false),
-            Some(child.clone())
-        );
-        assert_eq!(
-            snapshot.transfer_at(100.0, 18.0, &paths, true, false),
-            Some("C:/live".into())
-        );
-        assert_eq!(
-            snapshot.transfer_at(100.0, 50.0, &[child.clone()], true, false),
-            None
-        );
-        snapshot.tabs.remove(&pane);
-        assert!(snapshot.command_at(100.0, 18.0).is_none());
-        assert!(snapshot.command_at(10000.0, 10000.0).is_none());
-    }
     #[test]
     fn drop_badge_and_request_use_the_same_modifier_policy() {
         use super::*;
@@ -1620,35 +1505,42 @@ mod tests {
     }
 
     #[test]
-    fn nested_and_noop_drops_are_rejected_but_mixed_payloads_keep_valid_items() {
+    fn a_folder_never_enters_itself_and_files_let_go_at_home_just_stay() {
         use super::*;
-        let source = PathBuf::from("C:/parent/folder");
-        let nested = DragHoverDropCommand::TransferTo(source.join("child"));
-        assert!(drop_is_structurally_blocked(
-            &nested,
-            &[source.clone()],
-            true,
-            false
-        ));
-        assert!(!drop_is_structurally_blocked(
-            &nested,
-            &[source.clone(), PathBuf::from("C:/other/file")],
-            true,
-            false
-        ));
-        let same_parent = DragHoverDropCommand::TransferTo(PathBuf::from("C:/parent"));
-        assert!(drop_is_structurally_blocked(
-            &same_parent,
-            &[source.clone()],
-            false,
-            true
-        ));
-        assert!(!drop_is_structurally_blocked(
-            &same_parent,
-            &[source],
-            true,
-            false
-        ));
+        let folder = PathBuf::from("C:/parent/folder");
+        let neighbour = PathBuf::from("C:/parent/file");
+        let other = PathBuf::from("C:/other/file");
+        let intent = |dest: &str, paths: &[&PathBuf], ctrl, shift| {
+            let paths: Vec<_> = paths.iter().map(|path| (*path).clone()).collect();
+            let command = DragHoverDropCommand::TransferTo(PathBuf::from(dest));
+            drop_intent(&command, &paths, ctrl, shift)
+        };
+        let child = "C:/parent/folder/child";
+        assert_eq!(intent(child, &[&folder], true, false), DropIntent::Blocked);
+        assert_eq!(
+            intent(child, &[&folder, &other], true, false),
+            DropIntent::Copy
+        );
+        // Back where they are, over one of them, or over a folder in hand with others.
+        assert_eq!(
+            intent("C:/parent", &[&folder, &neighbour], false, true),
+            DropIntent::Stay
+        );
+        assert_eq!(
+            intent("C:/parent/folder", &[&folder, &neighbour], false, true),
+            DropIntent::Stay
+        );
+        // One of them comes from elsewhere; or a copy beside the original was asked for.
+        assert_eq!(
+            intent("C:/parent", &[&folder, &other], false, true),
+            DropIntent::Move
+        );
+        assert_eq!(
+            intent("C:/parent", &[&folder], true, false),
+            DropIntent::Copy
+        );
+        // Files without a path yet, as an e-mail's attachments.
+        assert_ne!(intent("C:/parent", &[], false, false), DropIntent::Stay);
     }
     use super::*;
     use gpui::{point, px, size, Bounds, Pixels};
@@ -1749,14 +1641,7 @@ mod tests {
             tab_target(TileId(2), "closed".into()),
             sidebar_row("row", rect(0.0, 60.0)),
         ];
-        retain_visible_drop_targets(
-            &mut targets,
-            |tab| tab == live,
-            |_| true,
-            false,
-            false,
-            false,
-        );
+        retain_visible_drop_targets(&mut targets, |tab| tab == live, |_| true, false, false);
         assert_eq!(targets.len(), 1);
         let target = hover_target_at(&targets, point(px(100.0), px(18.0)), None, None).unwrap();
         assert_eq!(target.id, DragHoverId::Tab(live));
@@ -1782,29 +1667,26 @@ mod tests {
         folder.id = DragHoverId::Folder(pane, "folder".into());
         let mut menu = sidebar_row("menu", rect(0.0, 30.0));
         menu.id = DragHoverId::BreadcrumbMenu(pane, "menu".into());
-        let mut inspector = sidebar_row("inspector", rect(0.0, 30.0));
-        inspector.id = DragHoverId::Inspector("inspector".into());
         let mut targets = vec![
             tab_target(pane, "tab".into()),
             folder,
             sidebar_row("sidebar", rect(0.0, 30.0)),
             menu,
-            inspector,
         ];
-        retain_visible_drop_targets(&mut targets, |_| true, |_| true, true, true, true);
+        retain_visible_drop_targets(&mut targets, |_| true, |_| true, true, true);
         assert_eq!(
             targets.len(),
-            5,
+            4,
             "OLE may release between cached paints; retain all visible owners"
         );
-        retain_visible_drop_targets(&mut targets, |_| true, |_| false, false, false, false);
+        retain_visible_drop_targets(&mut targets, |_| true, |_| false, false, false);
         assert_eq!(
             targets.len(),
             1,
             "inactive pane bodies and closed panels/popups cannot receive drops"
         );
         assert_eq!(targets[0].id, DragHoverId::Tab(pane));
-        retain_visible_drop_targets(&mut targets, |_| false, |_| false, false, false, false);
+        retain_visible_drop_targets(&mut targets, |_| false, |_| false, false, false);
         assert!(targets.is_empty());
     }
 
@@ -1890,16 +1772,6 @@ mod tests {
                 matches!(location_drop_command(&folder), DragHoverDropCommand::TransferTo(path) if path == PathBuf::from("remote:drive/parent/child"))
             );
         }
-    }
-
-    #[test]
-    fn clipped_inspector_folder_cannot_receive_a_drop() {
-        let mut target = sidebar_row("inspector-folder", rect(500.0, 100.0));
-        target.id = DragHoverId::Inspector("inspector-folder".into());
-        target.bounds = target.bounds.intersect(&rect(0.0, 540.0));
-        let targets = [target];
-        assert!(drop_command_at(&targets, point(px(100.0), px(530.0)), None, None).is_some());
-        assert!(drop_command_at(&targets, point(px(100.0), px(560.0)), None, None).is_none());
     }
 
     #[test]
@@ -1995,7 +1867,7 @@ mod tests {
             let tab = TileId(2);
             let mut targets = vec![tab_target(tab, old_dir.clone())];
             // The root renders idle after OLE's Drop; the tab strip stays cached.
-            retain_visible_drop_targets(&mut targets, |_| true, |_| true, true, true, false);
+            retain_visible_drop_targets(&mut targets, |_| true, |_| true, true, false);
             let hit = hover_target_at(&targets, point(px(100.0), px(18.0)), None, None).unwrap();
             let command = resolve_drop_command(hit, |id| {
                 assert_eq!(id, tab);

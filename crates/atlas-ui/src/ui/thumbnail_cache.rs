@@ -1,8 +1,12 @@
 //! Byte-budgeted LRU. Reads promote entries, including reads from canvas paint.
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::thumbs::ThumbState;
+
+/// Pictures that leave the graphics memory together: what may still show them is drawn again.
+const RELEASED: usize = 32;
 
 pub(crate) struct ThumbnailCache {
     inner: RefCell<Cache<ThumbState>>,
@@ -12,6 +16,7 @@ struct Cache<V> {
     entries: lru::LruCache<PathBuf, (V, usize)>,
     bytes: usize,
     budget: usize,
+    gone: Vec<V>,
 }
 
 impl<V> Cache<V> {
@@ -20,25 +25,39 @@ impl<V> Cache<V> {
             entries: lru::LruCache::unbounded(),
             bytes: 0,
             budget,
+            gone: Vec::new(),
         }
     }
 
     fn insert(&mut self, key: PathBuf, value: V, bytes: usize) {
-        if let Some((_, previous)) = self.entries.pop(&key) {
-            self.bytes = self.bytes.saturating_sub(previous);
-        }
+        self.remove(&key);
         // An image larger than the entire budget must not flush the hot cache.
         if bytes > self.budget {
             return;
         }
         while self.bytes.saturating_add(bytes) > self.budget {
-            let Some((_, (_, evicted))) = self.entries.pop_lru() else {
+            let Some((_, (evicted, size))) = self.entries.pop_lru() else {
                 break;
             };
-            self.bytes = self.bytes.saturating_sub(evicted);
+            self.bytes = self.bytes.saturating_sub(size);
+            self.gone.push(evicted);
         }
         self.bytes += bytes;
         self.entries.put(key, (value, bytes));
+    }
+
+    fn remove(&mut self, key: &Path) {
+        if let Some((value, bytes)) = self.entries.pop(key) {
+            self.bytes = self.bytes.saturating_sub(bytes);
+            self.gone.push(value);
+        }
+    }
+
+    fn clear(&mut self) {
+        while let Some((_, (value, _))) = self.entries.pop_lru() {
+            self.gone.push(value);
+        }
+        self.bytes = 0;
     }
 }
 
@@ -51,17 +70,6 @@ impl ThumbnailCache {
 
     pub(crate) fn contains_key(&self, path: &Path) -> bool {
         self.inner.borrow_mut().entries.get(path).is_some()
-    }
-
-    pub(crate) fn set_budget_mb(&self, megabytes: usize) {
-        let mut cache = self.inner.borrow_mut();
-        cache.budget = megabytes.clamp(1, 4096) * 1024 * 1024;
-        while cache.bytes > cache.budget {
-            let Some((_, (_, bytes))) = cache.entries.pop_lru() else {
-                break;
-            };
-            cache.bytes = cache.bytes.saturating_sub(bytes);
-        }
     }
 
     pub(crate) fn get(&self, path: &Path) -> Option<ThumbState> {
@@ -90,16 +98,26 @@ impl ThumbnailCache {
     }
 
     pub(crate) fn remove(&self, path: &Path) {
-        let mut cache = self.inner.borrow_mut();
-        if let Some((_, bytes)) = cache.entries.pop(path) {
-            cache.bytes = cache.bytes.saturating_sub(bytes);
-        }
+        self.inner.borrow_mut().remove(path);
     }
 
     pub(crate) fn clear(&self) {
-        let mut cache = self.inner.borrow_mut();
-        cache.entries.clear();
-        cache.bytes = 0;
+        self.inner.borrow_mut().clear();
+    }
+
+    /// The pictures it no longer holds, once there are enough of them. The renderer keeps
+    /// each one it was given until told otherwise.
+    pub(crate) fn take_gone(&self) -> Vec<Arc<gpui::RenderImage>> {
+        let gone = &mut self.inner.borrow_mut().gone;
+        gone.retain(|state| matches!(state, ThumbState::Ready(_)));
+        if gone.len() < RELEASED {
+            return Vec::new();
+        }
+        let ready = |state| match state {
+            ThumbState::Ready(image) => Some(image),
+            _ => None,
+        };
+        gone.drain(..).filter_map(ready).collect()
     }
 }
 
@@ -116,10 +134,12 @@ mod tests {
         cache.insert("c".into(), 3, 5);
         assert!(cache.entries.contains(std::path::Path::new("a")));
         assert!(!cache.entries.contains(std::path::Path::new("b")));
-        assert_eq!(cache.bytes, 9);
+        assert_eq!((cache.bytes, &cache.gone), (9, &vec![2]));
         cache.insert("oversized".into(), 4, 11);
         assert_eq!(cache.entries.len(), 2);
         cache.insert("a".into(), 5, 2);
-        assert_eq!(cache.bytes, 7);
+        assert_eq!((cache.bytes, &cache.gone), (7, &vec![2, 1]));
+        cache.clear();
+        assert_eq!((cache.bytes, cache.gone.len()), (0, 4));
     }
 }

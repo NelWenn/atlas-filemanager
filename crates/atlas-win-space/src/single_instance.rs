@@ -40,7 +40,6 @@ pub fn should_bypass() -> bool {
     for var in [
         "ATLAS_NO_SINGLE_INSTANCE",
         "ATLAS_PREVIEW_LAB",
-        "ATLAS_CONVERSION_LAB",
         "ATLAS_TAB_TRANSFER_TOKEN",
         "ATLAS_CONFIG_DIR",
     ] {

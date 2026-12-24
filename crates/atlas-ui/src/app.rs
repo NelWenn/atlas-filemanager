@@ -20,14 +20,15 @@ pub mod cloud;
 pub mod devices;
 mod edition;
 pub mod ext;
+pub(crate) mod folder_counts;
 pub mod fs_sync;
 pub(crate) mod icon_loader;
-pub(crate) mod liquid_glass;
 pub mod nav;
 pub mod ops;
 pub mod pane_ops;
 pub mod profiles;
 mod startup;
+pub(crate) mod type_icons;
 pub(crate) use startup::PreloadedStartup;
 pub mod theme;
 pub(crate) mod vault;
@@ -97,13 +98,9 @@ pub struct App {
     /// selected row in view). Shared: only one palette is open at a time.
     pub(crate) palette_scroll: gpui::ScrollHandle,
     pub(crate) type_filter_scroll: gpui::ScrollHandle,
-    pub(crate) settings_scroll: gpui::ScrollHandle,
-    pub(crate) getting_started_theme_scroll: gpui::ScrollHandle,
     pub(crate) ext_manager_scroll: gpui::ScrollHandle,
     pub(crate) pane_zoom_sliders: HashMap<TileId, Entity<gpui_component::slider::SliderState>>,
     pub(crate) pane_zoom_slider_subs: HashMap<TileId, gpui::Subscription>,
-    /// View-selector popovers whose open state must survive switching render trees.
-    pub(crate) open_view_selectors: HashSet<TileId>,
     /// Runtime extension registry. Kept out of `AppState` because loading it scans
     /// extension folders and PATH.
     pub(crate) ext_registry: atlas_core::ext::Registry,
@@ -113,12 +110,20 @@ pub struct App {
     #[cfg(feature = "provider-host")]
     pub(crate) cloud_tx: flume::Sender<atlas_core::cloud::CloudCmd>,
     // Phase5: UI-side preview texture caches (state holds only neutral RGBA).
-    // Phase5: single-preview texture per tab, keyed by its source path for invalidation.
-    pub(crate) preview_textures: HashMap<TileId, (PathBuf, std::sync::Arc<gpui::RenderImage>)>,
+    /// Preview of each tab: its file, and a texture for each number of pixels averaged into
+    /// one, as the panel and Quick Look draw it at their own size.
+    pub(crate) preview_textures:
+        HashMap<TileId, (PathBuf, Vec<(usize, std::sync::Arc<gpui::RenderImage>)>)>,
     // Phase5: decoded multi-selection thumbnail textures per tab.
     pub(crate) multi_textures: HashMap<TileId, Vec<(PathBuf, std::sync::Arc<gpui::RenderImage>)>>,
-    /// Orbiting media thumbnails of the folder preview (own entity: spins without re-rendering App).
-    pub(crate) dir_ring: Option<Entity<crate::ui::dir_ring::DirRing>>,
+    /// Every preview texture handed to the renderer, until `release_previews`.
+    pub(crate) preview_on_gpu: Vec<std::sync::Arc<gpui::RenderImage>>,
+    /// The selected folder being weighed for the preview.
+    pub(crate) preview_sizing: Option<crate::ui::inspector::StopOnDrop>,
+    /// Space: show the selected item large, over the window.
+    pub(crate) quick_look_open: bool,
+    /// Outlives `quick_look_open` until the panel is back where it came from.
+    pub(crate) quick_look: Option<Entity<crate::ui::overlays::quick_look::QuickLook>>,
     /// Tree view: flattened rows per pane, rebuilt only when the fingerprint of the
     /// listing/expansion state changes (scrolling re-renders every frame). The last
     /// field lists expanded folders still waiting for their children.
@@ -130,20 +135,12 @@ pub struct App {
             Vec<PathBuf>,
         ),
     >,
-    // Selectable code/text preview editors per tab. Keyed by path/content so the
-    // inspector can preserve selection while rendering read-only preview text.
-
-    // Phase6: per-tab image-preview interaction state (scroll=zoom, drag=pan, Space=expand).
-    // Pure UI/interaction state, kept out of `AppState` like the other render caches.
-    pub(crate) preview_view: HashMap<TileId, PreviewView>,
     pub(crate) inspector_animating: bool,
+    /// Width the window gives the preview panel, which may be less than the preferred one.
+    pub(crate) inspector_width: f32,
     pub(crate) last_viewport_size: Option<gpui::Size<gpui::Pixels>>,
     pub(crate) window_resize_suppress_until: Option<Instant>,
-    // Transient: last cursor position while panning the preview image.
-    pub(crate) preview_drag: Option<gpui::Point<gpui::Pixels>>,
-    /// Code/text editor state for the currently focused tab's preview. `None` when the
-    /// preview is not a text/code file or has not loaded yet. Recreated when the tab or
-    /// selected file changes.
+    /// Text of the panel's preview. Kept per file, so a selection in it survives repaints.
     pub(crate) preview_editor: Option<PreviewEditor>,
     /// State for the open tag-picker overlay. `None` when closed.
     pub(crate) tag_picker_menu: Option<crate::ui::tag_picker_menu::TagPickerState>,
@@ -156,7 +153,6 @@ pub struct App {
     pub(crate) tag_picker_scroll: gpui::ScrollHandle,
     // Keyboard focus for the active overlay (fuzzy bars / modals capture keys here).
     pub(crate) overlay_focus: Option<FocusHandle>,
-    pub(crate) batch_rename_field: BatchRenameField,
     // UI-side cache of downscaled grid thumbnails, keyed by file path.
     pub(crate) thumb_textures: crate::ui::thumbnail_cache::ThumbnailCache,
     pub(crate) shell_icon_inflight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -185,10 +181,8 @@ pub struct App {
     pub(crate) icon_theme: Option<crate::icon_theme::IconThemeIndex>,
     /// Rasterised icon textures. Key = `icon_theme::icon_key()` result.
     pub(crate) icon_cache: HashMap<String, crate::icon_theme::IconState>,
-    /// Default Icons8 Liquid Glass GPU textures for files and folders.
-    pub(crate) liquid_glass: liquid_glass::LiquidGlassCache,
-    /// The active theme is light; picks icon variants that read on light surfaces.
-    pub(crate) light_surfaces: bool,
+    /// Built-in full-colour GPU textures for files and folders.
+    pub(crate) type_icons: type_icons::TypeIconCache,
     /// Dedicated channel for icon rasterisation results. Uses `Arc<RenderImage>` directly
     /// so GPUI types never enter atlas-model's `BgResult` enum.
     pub(crate) icon_tx: flume::Sender<icon_loader::IconResult>,
@@ -197,7 +191,6 @@ pub struct App {
     /// `rebuild_dock_center` calls keeps gpui animation state alive on existing panes
     /// so they don't flash when a new split or close restructures the layout.
     pub(crate) file_panel_cache: HashMap<TileId, Entity<crate::ui::pane_panel::FilePanel>>,
-    pub(crate) space_lens: HashMap<TileId, atlas_core::space_lens::SpaceLensState>,
     /// One `PaneTabsView` (tab strip + body) per tabs-like tile, embedded through
     /// `AnyView::cached` (the same pattern Zed uses). Fingerprint invalidation lets
     /// `render_tree` recalculate `pane_tabs_fp` and notify the view only when it
@@ -229,10 +222,6 @@ pub struct App {
         crate::ui::palette::PaletteKind,
         Entity<crate::ui::palette_host::PaletteHost>,
     )>,
-    // Set when a palette is dismissed with a fade: keeps its view mounted for one
-    // exit animation, then `tick_palette_close` (driven by the 60 Hz drain) tears
-    // it down.
-    pub(crate) palette_closing: Option<(crate::ui::palette::PaletteKind, Instant)>,
     pub(crate) layout_revision: u64,
     /// Short-lived visual affordances for panes that just entered through a tab
     /// create or split operation. UI-only; never persisted into AppState.
@@ -248,14 +237,11 @@ pub struct App {
     pub(crate) pane_layout_animations: HashMap<TileId, PaneLayoutAnimation>,
     pub(crate) dock_split_animations: HashMap<TileId, DockSplitAnimation>,
     /// Panes mid close-out animation: kept mounted (and in the dock) until the exit
-    /// animation elapses, then the pane is removed. Mirrors `palette_closing`.
+    /// animation elapses, then the pane is removed.
     pub(crate) pane_closing: HashMap<TileId, Instant>,
     /// Tabs mid close-out animation inside an existing tab strip. Separate from
     /// `pane_closing` so a tab close never triggers split/pane collapse motion.
     pub(crate) tab_closing: HashMap<TileId, Instant>,
-    /// Panes whose column recalculation was deferred while split/close/sidebar
-    /// animations are in flight. Flushed once animations settle.
-    pub(crate) pending_column_reflow: HashSet<TileId>,
     /// When a pane's fresh listing last appeared (tab create / navigation). Views
     /// stagger-animate item rows in only while within `ITEM_APPEAR_WINDOW` of this,
     /// so scrolling later never re-triggers the appear. Set alongside `appear_seq`.
@@ -272,24 +258,13 @@ pub struct App {
     pub(crate) miller_row_rects:
         std::cell::RefCell<HashMap<(TileId, usize), Vec<(usize, gpui::Bounds<gpui::Pixels>)>>>,
     pub(crate) details_hit: HashMap<TileId, DetailsHitModel>,
-    /// Per-pane circular row slot buffer for Details (shape on miss only).
-    pub(crate) details_row_rings: HashMap<TileId, crate::ui::views::details_ring::DetailsRowRing>,
-    /// Cross-pane immutable text cache. Panes cloned from the same directory
-    /// share shaped Details rows instead of rebuilding one cache per pane.
-    pub(crate) details_row_texts: crate::ui::views::details_ring::DetailsRowTextCache,
     pub(crate) grid_hit: HashMap<TileId, GridHitModel>,
     pub(crate) grid_hover: Option<(TileId, usize)>,
-    /// Cross-pane cold cache; hot reuse remains in each Grid surface's local ring.
-    pub(crate) file_surface_shapes:
-        crate::ui::views::grid_surface_element_deprecated::FileSurfaceShapeCache,
     pub(crate) list_hit: HashMap<TileId, GridHitModel>,
     pub(crate) list_hover: Option<(TileId, usize)>,
-    pub(crate) grid_flip_states: std::rc::Rc<
-        std::cell::RefCell<std::collections::HashMap<atlas_model::pane::TabId, GridFlipState>>,
-    >,
     pub(crate) details_hover: Option<(TileId, usize)>,
     /// Column-view row under the pointer: (pane, column, row).
-    pub(crate) miller_hover: Option<(TileId, usize, usize)>,
+    pub(crate) miller_hover: Option<(TileId, (usize, usize))>,
     pub(crate) miller_column_bounds: HashMap<(TileId, usize), gpui::Bounds<gpui::Pixels>>,
     /// User-chosen Miller column widths per (pane, column index), in zoom-independent px.
     pub(crate) miller_col_widths: HashMap<(TileId, usize), f32>,
@@ -303,7 +278,8 @@ pub struct App {
         std::cell::RefCell<crate::ui::operation_feedback::OperationFeedback>,
     pub(crate) hidden_operation_notices:
         HashMap<TileId, crate::ui::operation_feedback::HiddenResultNotice>,
-    pub(crate) toast_stack: crate::ui::overlays::toasts::ToastStack,
+    /// Notifications and transfers, in a view of their own.
+    pub(crate) activity: Option<Entity<crate::ui::overlays::activity::Activity>>,
     pub(crate) recycle_bin_full: Option<bool>,
     pub(crate) recycle_bin_status_inflight: bool,
     pub(crate) recycle_bin_status_checked: bool,
@@ -311,6 +287,9 @@ pub struct App {
     pub(crate) recycle_bin_icon_dirty: bool,
     /// Cached recursive directory sizes (invalidated on live filesystem changes).
     pub(crate) folder_size_cache: HashMap<PathBuf, u64>,
+    /// Last weight the preview showed, for as long as the new one is unknown.
+    pub(crate) kept_weight: Option<(PathBuf, u64)>,
+    pub(crate) folder_counts: folder_counts::FolderCounts,
     /// Per-pane cancel flag for any in-flight folder-size resolution job.
     pub(crate) folder_size_cancels: HashMap<TileId, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// LAN hosts discovered via WS-Discovery, mDNS/DNS-SD, and (Linux) Avahi.
@@ -336,30 +315,21 @@ pub struct App {
     pub(crate) palette_input: Option<Entity<InputState>>,
     pub(crate) ext_palette_input: Option<Entity<InputState>>,
     pub(crate) search_inputs: HashMap<TileId, Entity<InputState>>,
-    pub(crate) batch_pattern_input: Option<Entity<InputState>>,
-    pub(crate) batch_replacement_input: Option<Entity<InputState>>,
+    /// Fields of the batch rename dialog; created when it opens, cleared when it closes.
+    pub(crate) batch_form: Option<crate::ui::overlays::batch_rename::BatchForm>,
     /// Native input backing the rename-active-profile dialog.
     pub(crate) rename_profile_input: Option<Entity<InputState>>,
     pub(crate) getting_started_profile_input: Option<Entity<InputState>>,
-    /// Pointer across the setup's membership pass (0..1), for its foil sheen.
-    pub(crate) getting_started_pass_pointer: Option<f32>,
-    /// Setup view picked before the current one, and when it changed, so the
-    /// strip of view miniatures can hand its width over.
-    pub(crate) getting_started_view_change: Option<(usize, std::time::Instant)>,
-    /// Window bounds of UI the guide coach can spotlight, by anchor id.
+    /// Window bounds of UI the guide coach can point at, by anchor id.
     pub(crate) guide_anchors: HashMap<&'static str, gpui::Bounds<gpui::Pixels>>,
     /// Native input backing create/rename tag.
     pub(crate) create_tag_input: Option<Entity<InputState>>,
     pub(crate) renaming_profile_idx: Option<usize>,
-    pub(crate) settings_input: Option<Entity<InputState>>,
+    /// Something about to be gone for good, until the user says yes.
+    pub(crate) question: Option<crate::ui::overlays::confirm::Question>,
     pub(crate) theme_editor: Option<crate::ui::theme_editor::ThemeEditor>,
     pub(crate) theme_fork_error: Option<String>,
-    /// Accent override picker on the theme page; built when the page opens.
-    pub(crate) accent_picker: Option<(
-        Entity<gpui_component::color_picker::ColorPickerState>,
-        gpui::Subscription,
-    )>,
-    /// Transient state of the settings palette (selection, category, picker).
+    /// State of the Settings sheet while it is open.
     pub(crate) settings_ui: crate::ui::settings_palette::SettingsUi,
     /// System font families are relatively expensive to enumerate, so cache
     /// them after settings first opens.
@@ -375,12 +345,11 @@ pub struct App {
     pub(crate) rename_remote_input: Option<Entity<InputState>>,
     /// In-flight inline rename (one row at a time). Holds the native input being edited.
     pub(crate) rename_edit: Option<RenameEdit>,
-    /// Mirrors the rename input's edits onto the other selected files.
-    pub(crate) batch_input_sub: Option<gpui::Subscription>,
-    // Goto bar "search in content": matching file paths from the latest grep, the
-    // generation that produced them (stale batches are dropped), and the cancel flag
-    // shared with the in-flight background search.
+    // Goto bar "search in content": matching file paths, the generation that found them,
+    // the latest generation (its first batch replaces the paths; stale batches are
+    // dropped), and the cancel flag shared with the in-flight background search.
     pub(crate) content_results: Vec<PathBuf>,
+    pub(crate) content_results_gen: u64,
     pub(crate) content_gen: u64,
     pub(crate) content_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// When set, the next render applies the active profile's theme to the global
@@ -388,28 +357,24 @@ pub struct App {
     /// which `process_actions` lacks). Starts `true` so the restored profile theme
     /// is applied on first paint.
     pub(crate) theme_dirty: bool,
+    /// The operating system's current light/dark preference.
+    pub(crate) system_dark: bool,
     pub(crate) theme_preview_before: Option<String>,
-    /// A Settings theme dropdown is hover-previewing; reverted when it closes.
-    pub(crate) settings_theme_previewing: bool,
-    /// Settings hover preview of the default view, applied to the focused pane.
-    pub(crate) view_preview_before:
-        Option<(atlas_model::pane::TabId, atlas_model::settings::ViewMode)>,
     /// Settings hover preview of the icon style (committed value).
     pub(crate) icon_style_preview_before: Option<atlas_model::settings::IconStyle>,
-    /// When set, the next render applies `settings.sidebar_width` to the left dock
-    /// (per-profile sidebar width). Starts `true` so the restored width is applied
-    /// once the dock exists; set again by `switch_profile`.
-    pub(crate) sidebar_width_dirty: bool,
-    pub(crate) sidebar_render_width: Option<f32>,
-    /// Layout the sidebar shows right now. Flips halfway through the width
-    /// spring so content never snaps to icons before the panel has narrowed.
-    pub(crate) sidebar_visual_collapsed: bool,
-    /// The collapsed sidebar, shown at full width over the content while the
-    /// pointer (or a drag) rests on it (#80).
+    /// The hidden sidebar, floating over the panes while the pointer (or a drag)
+    /// rests on the window's edge (#80).
     pub(crate) sidebar_peek: bool,
-    /// Pending open or close of the peek, so passing over the rail doesn't flash it.
+    /// Windows shows no animations. Asked again each time the window comes to the front.
+    pub(crate) system_still: bool,
+    /// Kept open from a peek: it holds its place while the panes make room.
+    pub(crate) sidebar_pinned: bool,
+    /// Pending open or close of the peek, so passing over the edge doesn't flash it.
     pub(crate) sidebar_peek_task: Option<gpui::Task<()>>,
     pub(crate) sidebar_width_animating: bool,
+    /// The window is too narrow for a sidebar beside the panes: it only ever floats.
+    pub(crate) sidebar_squeezed: bool,
+    /// The peeking sidebar still lies over the panes, on its way in or out.
 
     // ── Windows OLE drag-and-drop ──────────────────────────────────────────
     // Raw HWND value (isize). Extracted once in App::new from gpui's
@@ -428,12 +393,6 @@ pub struct App {
     // (Open with, Send to, 7-Zip, Properties, …). `None` if the worker failed.
     #[cfg(windows)]
     pub(crate) shell_menu: Option<crate::shell_menu::ShellMenuHandle>,
-    // Open right-click menu state: Atlas items + (Windows) native shell items.
-    // `None` when closed. Cross-platform; on non-Windows only Atlas items show.
-    pub(crate) dropped_in_background: bool,
-
-    // Sidebar interaction model for monolithic custom element rendering
-    pub(crate) sidebar_hit_model: Option<SidebarHitModel>,
 
     pub(crate) was_inactive: bool,
     pub(crate) inactive_since: Option<Instant>,
@@ -444,14 +403,10 @@ pub struct App {
     /// Last-known native items per selection kind + deferred invoke (instant open).
     #[cfg(windows)]
     pub(crate) ctx_native: crate::ui::shell_context_menu::NativeMenuCache,
-    pub(crate) suppress_next_shell_ctx_menu: bool,
     /// When `NewFolder` is invoked, stores (tile, path) so the FS-watcher result
     /// can auto-select that entry once it appears in the listing.
     pub(crate) pending_select: Option<(TileId, PathBuf)>,
     /// Batch rename: the new paths to re-select once the renamed listing lands.
-    /// Batch rename mirror carets blink from this instant (reset on every edit).
-    pub(crate) batch_blink_origin: std::time::Instant,
-    pub(crate) batch_blink_visible: bool,
     pub(crate) pending_batch_select: Option<(TileId, Vec<PathBuf>, std::time::Instant)>,
     /// Details-view column widths, shared across all panes.
     pub(crate) col_widths: ColWidths,
@@ -479,7 +434,7 @@ pub struct App {
     pub(crate) type_filters: HashMap<TileId, HashSet<String>>,
     /// Per-pane active size-category filters for the Details view.
     /// Empty set = no filter.
-    pub(crate) size_filters: HashMap<TileId, HashSet<crate::ui::size_filter_menu::SizeFilter>>,
+    pub(crate) size_filters: HashMap<TileId, HashSet<crate::ui::file_filter::SizeFilter>>,
     pub(crate) file_filter_projections:
         HashMap<TileId, crate::ui::file_filter::FileFilterProjection>,
     // ── Details type-filter overlay ───────────────────────────────────────
@@ -491,13 +446,14 @@ pub struct App {
     pub(crate) type_filter_sub: Option<gpui::Subscription>,
     /// State for the open breadcrumb-chevron overlay. `None` when closed.
     pub(crate) breadcrumb_menu: Option<crate::ui::breadcrumb_menu::BreadcrumbMenuState>,
+    /// Reads the folders of the menu about to open.
+    pub(crate) breadcrumb_menu_task: Option<gpui::Task<()>>,
     /// Search input inside the breadcrumb-chevron overlay.
     pub(crate) breadcrumb_menu_input: Option<Entity<InputState>>,
     /// Subscription that notifies on input changes so the overlay repaints.
     pub(crate) breadcrumb_menu_sub: Option<gpui::Subscription>,
     // ── Details size-filter overlay ───────────────────────────────────────
     /// State for the open size-filter overlay. `None` when closed.
-    pub(crate) size_filter_menu: Option<crate::ui::size_filter_menu::SizeFilterMenuState>,
     // ── Drag-hover navigation ─────────────────────────────────────────────
     /// Finder-style hover-to-navigate state (updated each animation frame while a drag is live).
     pub(crate) drag_hover: crate::ui::drag_hover::DragHoverState,
@@ -508,6 +464,8 @@ pub struct App {
     /// Window-space bounds of each pane view, used for edge-scroll + tag-drop detection.
     pub(crate) pane_view_bounds: HashMap<TileId, gpui::Bounds<gpui::Pixels>>,
     pub(crate) dock_root_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    /// Pane rectangles of the frame being drawn, for the shadows under them.
+    pub(crate) dock_cards: Vec<gpui::Bounds<gpui::Pixels>>,
     pub(crate) dock_linear_bounds: HashMap<TileId, gpui::Bounds<gpui::Pixels>>,
     pub(crate) dock_resize: Option<DockResizeState>,
     pub(crate) sidebar_resize: Option<SidebarResizeState>,
@@ -516,7 +474,6 @@ pub struct App {
     /// The sidebar is a separate entity (not a pane), so it can't use the
     /// row-based pane edge-scroll; this drives `ScrollHandle` by pixels instead.
     pub(crate) sidebar_scroll_region: Option<(gpui::Bounds<gpui::Pixels>, gpui::ScrollHandle)>,
-    pub(crate) atlas_launcher_profiles_anchor: gpui::Point<gpui::Pixels>,
     /// Panes whose `location` changed via `navigate_to` but whose `PaneSignal`
     /// has not been notified yet. Flushed by `flush_dirty_panes` from any path
     /// that holds a `Context` after navigating (drops, drag-hover tick).
@@ -657,6 +614,7 @@ impl DockSplitAnimation {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn closing(from: Vec<f32>, closing_ix: usize) -> Self {
         Self::closing_many(from, &[closing_ix])
     }
@@ -850,14 +808,6 @@ pub(crate) fn normalize_split_shares_allow_zero(shares: &mut [f32]) {
     for share in shares {
         *share = (*share * scale).max(0.0);
     }
-}
-
-fn split_spring(t: f32) -> f32 {
-    let omega: f32 = 22.0;
-    let zeta: f32 = 0.68;
-    let wd = omega * (1.0 - zeta * zeta).sqrt();
-    let e = (-zeta * omega * t).exp();
-    1.0 - e * ((wd * t).cos() + (zeta * omega / wd) * (wd * t).sin())
 }
 
 #[cfg(test)]
@@ -1101,6 +1051,9 @@ pub(crate) struct ColWidths {
     pub(crate) reference_width: Option<f32>,
 }
 
+/// Narrowest readable name, size, date and kind, at zoom 1.
+pub(crate) const COLUMN_MIN: [f32; 4] = [150.0, 68.0, 96.0, 72.0];
+
 impl ColWidths {
     pub(crate) fn projected(self, available: f32) -> Self {
         let factor = self
@@ -1116,17 +1069,31 @@ impl ColWidths {
         }
     }
 
-    pub(crate) fn resize(&mut self, column: &str, pixels: f32, available: f32) {
+    /// Moves the right edge of a column. The next one on screen gives or takes the space.
+    pub(crate) fn resize(
+        &mut self,
+        column: &str,
+        order: [DetailsColumn; 3],
+        pixels: f32,
+        available: f32,
+    ) {
         if !available.is_finite() || available <= 0.0 {
             return;
         }
-        let index = match column {
-            "name" => 0,
-            "size" => 1,
-            "modified" => 2,
-            "type" => 3,
-            _ => return,
+        let slot = |column| match column {
+            DetailsColumn::Size => 1,
+            DetailsColumn::Modified => 2,
+            DetailsColumn::Type => 3,
         };
+        let on_screen = [0, slot(order[0]), slot(order[1]), slot(order[2])];
+        let Some(place) = std::iter::once("name")
+            .chain(order.map(DetailsColumn::key))
+            .position(|key| key == column)
+        else {
+            return;
+        };
+        let index = on_screen[place];
+        let neighbor = on_screen[if place < 3 { place + 1 } else { place - 1 }];
         let projected = self.projected(available);
         let mut values = [
             projected.name,
@@ -1140,11 +1107,9 @@ impl ColWidths {
                 *value *= available / total;
             }
         }
-        let neighbor = if index < 3 { index + 1 } else { index - 1 };
         let combined = values[index] + values[neighbor];
-        let minima: [f32; 4] = [120.0, 46.0, 92.0, 56.0];
-        let minimum = minima[index].min(combined * 0.5);
-        let maximum = (combined - minima[neighbor]).max(minimum);
+        let minimum = COLUMN_MIN[index].min(combined * 0.5);
+        let maximum = (combined - COLUMN_MIN[neighbor]).max(minimum);
         values[index] = pixels.clamp_lenient(minimum, maximum);
         values[neighbor] = combined - values[index];
         self.name = values[0];
@@ -1179,7 +1144,7 @@ pub(crate) enum DetailsColumn {
 }
 
 impl DetailsColumn {
-    pub(crate) const DEFAULT_ORDER: [Self; 3] = [Self::Size, Self::Modified, Self::Type];
+    pub(crate) const DEFAULT_ORDER: [Self; 3] = [Self::Modified, Self::Size, Self::Type];
 
     pub(crate) fn key(self) -> &'static str {
         match self {
@@ -1237,68 +1202,10 @@ pub(crate) struct InspectorResizeState {
     pub(crate) start_width: f32,
 }
 
-/// Per-tab interaction state for the inspector image preview. `zoom` is a multiplier
-/// over the fit-to-panel size (1.0 = fit). `expanded` widens the inspector to most of
-/// the window (toggled with Space). Reset on each new selection (except `expanded`,
-/// which persists so browsing in the big view keeps it open).
-#[derive(Clone, Copy)]
-pub(crate) struct PreviewView {
-    pub(crate) zoom: f32,
-    pub(crate) pan_x: f32,
-    pub(crate) pan_y: f32,
-    pub(crate) expanded: bool,
-    pub(crate) details_open: bool,
-    pub(crate) viewport: Option<gpui::Bounds<gpui::Pixels>>,
-    pub(crate) minimap_drag: bool,
-    /// Multi-selection carousel: front card index, pointer-down x while
-    /// swiping, current swipe offset and accumulated wheel delta.
-    pub(crate) stack_index: usize,
-    pub(crate) stack_drag: Option<f32>,
-    pub(crate) stack_dx: f32,
-    pub(crate) stack_wheel: f32,
-}
-
-impl Default for PreviewView {
-    fn default() -> Self {
-        Self {
-            zoom: 1.0,
-            pan_x: 0.0,
-            pan_y: 0.0,
-            expanded: false,
-            details_open: false,
-            viewport: None,
-            minimap_drag: false,
-            stack_index: 0,
-            stack_drag: None,
-            stack_dx: 0.0,
-            stack_wheel: 0.0,
-        }
-    }
-}
-
-/// Per-tab code/text editor state for the inspector preview. Holds the native
-/// `InputState` in code-editor mode, the source path for saving, a dirty flag
-/// (set on any change), whether the editor is in editable mode, and the language
-/// token (so the toolbar can display it).
+/// Text shown by a preview: read-only, selectable, with its syntax colours.
 pub(crate) struct PreviewEditor {
-    /// The gpui-component `InputState` in `code_editor(lang)` mode.
     pub(crate) state: Entity<InputState>,
-    /// Absolute path of the file being previewed/edited.
     pub(crate) path: PathBuf,
-    /// Most recent text content, kept current by the Change subscription.
-    /// Used by `SavePreviewFile` without needing `cx`.
-    pub(crate) cached_text: String,
-    /// True when the content has changed since last save (or since load).
-    pub(crate) dirty: bool,
-    /// When false the editor is rendered `.disabled(true)` — read-only with highlight.
-    pub(crate) editing: bool,
-    /// Current line-number visibility (mirrors the profile pref). The render path
-    /// syncs this into the `InputState` when `ln_needs_sync` is set.
-    pub(crate) line_numbers: bool,
-    /// Set by `TogglePreviewLineNumbers`; cleared by the render after syncing.
-    pub(crate) ln_needs_sync: bool,
-    /// Change subscription — kept alive as long as the editor is open.
-    pub(crate) _sub: gpui::Subscription,
 }
 
 /// In-flight inline rename of a single row in the focused pane.
@@ -1332,36 +1239,6 @@ pub struct RubberDrag {
     pub(crate) edge_intent: Option<crate::ui::edge_autoscroll::EdgeDirection>,
     pub(crate) edge_intent_origin_y: Option<gpui::Pixels>,
     pub(crate) last_scroll_frame: Option<std::time::Instant>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum SidebarHit {
-    SectionHeader(usize),
-    NavRow(std::path::PathBuf),
-    VirtualNavRow(atlas_model::location::Location),
-    TagRow(atlas_model::tag_cache::TagId),
-    DriveRow(std::path::PathBuf),
-    CloudRow(std::path::PathBuf),
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct SidebarHitModel {
-    pub(crate) bounds: gpui::Bounds<gpui::Pixels>,
-    pub(crate) zones: Vec<(gpui::Bounds<gpui::Pixels>, SidebarHit)>,
-}
-
-impl SidebarHitModel {
-    pub(crate) fn hit(&self, pos: gpui::Point<gpui::Pixels>) -> Option<SidebarHit> {
-        if !self.bounds.contains(&pos) {
-            return None;
-        }
-        for (rect, hit) in &self.zones {
-            if rect.contains(&pos) {
-                return Some(hit.clone());
-            }
-        }
-        None
-    }
 }
 
 #[derive(Clone)]
@@ -1468,15 +1345,6 @@ pub enum RubberTarget {
     Dropzone,
 }
 
-// Phase5: pub(crate) so the gpui inspector module (crate::ui::inspector) can reuse
-// the same debounce as the legacy egui sync path.
-pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(90);
-/// How often the foreground loop drains background results. Keep this out of the
-/// display-refresh path: waking the UI thread at 60 Hz made window moves stutter on
-/// Windows even when there was no work to paint.
-// How long a palette's exit animation runs before its view is torn down. Must be ≥
-// `palette::PALETTE_CLOSE_MS` so the fade-out completes (it reaches opacity 0 first).
-const PALETTE_CLOSE_FINALIZE: Duration = Duration::from_millis(150);
 // How long a pane's close-out animation runs before it's removed from the dock.
 pub(crate) const PANE_CLOSE_FINALIZE: Duration = DockSplitAnimation::CLOSE_DURATION;
 pub(crate) const TAB_CLOSE_FINALIZE: Duration = Duration::from_millis(crate::ui::motion::TAB_MS);
@@ -1506,6 +1374,11 @@ pub(crate) fn scroll_smooth_params(smoothness: f32) -> (f32, f32) {
 pub(crate) const ITEM_APPEAR_WINDOW: Duration = Duration::from_millis(150);
 
 impl App {
+    /// Nothing moves: the user, or Windows itself, prefers it so.
+    pub(crate) fn still(&self) -> bool {
+        self.state.settings.disable_animations || self.system_still
+    }
+
     /// True while any dock split, close, tab, or sidebar animation is actively playing.
     pub(crate) fn is_pane_or_dock_animating(&self) -> bool {
         !self.dock_split_animations.is_empty()
@@ -1514,24 +1387,6 @@ impl App {
             || !self.tab_closing.is_empty()
             || self.sidebar_width_animating
             || self.inspector_animating
-    }
-
-    /// Record a pane whose column calculation changed during an animation, deferring
-    /// its `notify_pane` until the motion settles to eliminate prepaint frame spikes.
-    pub(crate) fn defer_column_reflow(&mut self, pane_id: TileId) {
-        self.pending_column_reflow.insert(pane_id);
-    }
-
-    /// Flush any deferred column reflows once animations finish.
-    pub(crate) fn flush_pending_column_reflows(&mut self, cx: &mut gpui::Context<Self>) {
-        if self.pending_column_reflow.is_empty() {
-            return;
-        }
-        let pending: Vec<TileId> = self.pending_column_reflow.drain().collect();
-        crate::perf::event(|| format!("column_reflow.flush panes={}", pending.len()));
-        for pane_id in pending {
-            self.notify_pane(pane_id, cx);
-        }
     }
 
     /// Notify only the signal entity for `pane_id`. The `PaneContentView` for that
@@ -1544,8 +1399,6 @@ impl App {
         }
     }
 
-    /// Notify all pane signals at once — used for global changes (settings, theme,
-    /// icon cache updates) that affect every pane simultaneously.
     /// Selection fill/text colors for `pane`. Unfocused panes use a neutral,
     /// unemphasized selection (macOS-style) so the active pane is obvious.
     pub(crate) fn selection_colors(
@@ -1556,11 +1409,15 @@ impl App {
         fg: gpui::Hsla,
         muted: gpui::Hsla,
     ) -> (gpui::Hsla, gpui::Hsla) {
-        if pane == self.state.focused_tile {
-            (accent, accent_fg)
-        } else {
-            (muted.opacity(0.30), fg)
+        if pane != self.state.focused_tile {
+            return (muted.opacity(0.30), fg);
         }
+        // White text on the plain accent is hard to read at this size: macOS darkens it too.
+        let mut fill = accent;
+        if accent_fg.lightness > accent.lightness {
+            fill.lightness *= 0.8;
+        }
+        (fill, accent_fg)
     }
 
     /// Repaint the previously and newly focused panes after a focus change.
@@ -1575,6 +1432,8 @@ impl App {
         self.notify_pane(focused, cx);
     }
 
+    /// Notify all pane signals at once — used for global changes (settings, theme,
+    /// icon cache updates) that affect every pane simultaneously.
     pub(crate) fn notify_all_panes(&self, cx: &mut gpui::Context<Self>) {
         let _perf = crate::perf::span_detail("notify_all_panes", || {
             format!("signals={}", self.pane_signals.len())
@@ -1641,7 +1500,7 @@ impl App {
     // work; the arming machinery stays live so re-enabling is one call site.
     #[allow(dead_code)]
     pub(crate) fn pane_item_appear_seq(&self, pane_id: TileId) -> Option<u64> {
-        if self.state.settings.disable_animations {
+        if self.still() {
             return None;
         }
         let started = self.pane_items_appear.get(&pane_id)?;
@@ -1672,21 +1531,43 @@ impl App {
             .retain(|_, animation| animation.is_alive());
     }
 
-    /// (Re)launch the goto bar's content search for the current query + directory.
-    /// Cancels any in-flight search, bumps the generation so its stale results are
-    /// ignored, and spawns a fresh grep that streams matches back via `tx`.
-    pub(crate) fn relaunch_content_search(&mut self, cx: &mut gpui::Context<Self>) {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
+    /// Cancels the goto bar's content search, if any, and forgets what it found.
+    pub(crate) fn clear_content_search(&mut self) {
+        self.cancel_content_search();
+        self.content_results_gen = self.content_gen;
+        self.content_results.clear();
+    }
+
+    /// Bumps the generation, so what an in-flight search still sends is ignored.
+    fn cancel_content_search(&mut self) {
         if let Some(c) = self.content_cancel.take() {
-            c.store(true, Ordering::Relaxed);
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.content_gen = self.content_gen.wrapping_add(1);
-        self.content_results.clear();
+    }
+
+    /// (Re)launch the goto bar's content search for the current query + directory.
+    /// Cancels any in-flight search and spawns a fresh grep that streams matches back
+    /// via `tx`. The previous matches stay listed until its first answer.
+    pub(crate) fn relaunch_content_search(&mut self, cx: &mut gpui::Context<Self>) {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        /// Closes the search with an empty batch: it has answered, even without a match.
+        struct Answered(flume::Sender<BgResult>, u64);
+        impl Drop for Answered {
+            fn drop(&mut self) {
+                let _ = self.0.send(BgResult::ContentResults {
+                    gen: self.1,
+                    paths: Vec::new(),
+                });
+            }
+        }
         let query = self.state.overlay.goto_state.query.clone();
-        if query.trim().is_empty() {
+        if query.trim().is_empty() || !self.state.profiles.active().search_in_content {
+            self.clear_content_search();
             return;
         }
+        self.cancel_content_search();
         let root = self
             .state
             .active_tab_data()
@@ -1695,7 +1576,7 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         self.content_cancel = Some(cancel.clone());
         let gen = self.content_gen;
-        let tx = self.tx.clone();
+        let answered = Answered(self.tx.clone(), gen);
         cx.spawn(async move |this, cx| {
             smol::Timer::after(Duration::from_millis(150)).await;
             let _ = this.update(cx, |app, _| {
@@ -1703,7 +1584,7 @@ impl App {
                     return;
                 }
                 atlas_core::search::content::search_content(root, query, cancel, move |path| {
-                    let _ = tx.send(BgResult::ContentResults {
+                    let _ = answered.0.send(BgResult::ContentResults {
                         gen,
                         paths: vec![path],
                     });
@@ -1721,6 +1602,7 @@ impl App {
         &self,
         paths: Vec<PathBuf>,
         archive_items: Option<Vec<(PathBuf, PathBuf)>>,
+        picture: Option<crate::ui::drag::DragPicture>,
     ) {
         let Some(hwnd) = self.hwnd else { return };
         let queue = self.dnd.as_ref().map(|d| d.action_queue.clone());
@@ -1752,34 +1634,7 @@ impl App {
         if paths.is_empty() && archive_items.as_ref().is_none_or(std::vec::Vec::is_empty) {
             return;
         }
-        crate::dnd::windows::trigger_drag(hwnd, paths, archive_items, queue);
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn trigger_os_drag_copy_only(&self, paths: Vec<PathBuf>) {
-        let Some(hwnd) = self.hwnd else { return };
-        let queue = self.dnd.as_ref().map(|d| d.action_queue.clone());
-        let (paths, stale): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.exists());
-        if !stale.is_empty() {
-            if let Some(q) = queue
-                .as_ref()
-                .and_then(|q| q.lock().or_else(atlas_model::sync::recover).ok())
-            {
-                let mut q = q;
-                for p in &stale {
-                    q.push(crate::dnd::windows::DndEvent::Error(
-                        rust_i18n::t!(
-                            "app_path_not_exists",
-                            path = p.file_name().unwrap_or_default().to_string_lossy()
-                        )
-                        .to_string(),
-                    ));
-                }
-            }
-        }
-        if !paths.is_empty() {
-            crate::dnd::windows::trigger_drag_copy_only(hwnd, paths);
-        }
+        crate::dnd::windows::trigger_drag(hwnd, paths, archive_items, queue, picture);
     }
 
     /// Record a pane's window-space bounds so the OLE drop target can route external
@@ -1814,7 +1669,7 @@ impl App {
         }
     }
 
-    /// Re-list every tab touched by a finished background operation.
+    /// Reads again all that these tabs show.
     pub(crate) fn refresh_tabs(&mut self, tabs: Vec<TileId>) {
         for tab_id in tabs {
             if let Some(tab_data) = self.tab_data_for(tab_id) {
@@ -1826,6 +1681,16 @@ impl App {
             // Miller cascades hold their own listings; without this they'd show
             // pre-operation contents until the next manual re-init.
             self.refresh_miller_columns(tab_id);
+            // The same goes for the folders unfolded in the tree. One folded back is read
+            // when it opens again.
+            let Some(ts) = self.state.tab_states.get_mut(&tab_id) else {
+                continue;
+            };
+            let tree = &mut ts.tree;
+            tree.children.retain(|path, _| tree.expanded.contains(path));
+            for folder in tree.children.keys().cloned().collect::<Vec<_>>() {
+                self.spawn_list_tree(tab_id, folder);
+            }
         }
     }
 
@@ -2145,6 +2010,7 @@ impl App {
                         }
                     }
                 }
+                self.settle_columns(tile);
                 return;
             }
             let cursor = match ts.selection.keyboard_cursor {
@@ -2179,21 +2045,7 @@ impl App {
         } else {
             paths
         };
-
-        if target_paths.is_empty() {
-            return;
-        }
-
-        #[cfg(windows)]
-        {
-            if let Some(first) = target_paths.first() {
-                crate::ui::shell_context_menu::show_properties(first);
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            self.open_properties(target_paths);
-        }
+        self.open_properties(target_paths);
     }
 
     /// Open the shell or background context menu anchored to the focused pane.
@@ -2205,19 +2057,21 @@ impl App {
         let tile = self.state.focused_tile;
         let paths = self.selected_paths();
         let anchor = self
-            .pane_view_bounds
-            .iter()
-            .find_map(|(id, b)| (*id == tile).then_some(b.center()))
-            .unwrap_or_else(|| gpui::point(gpui::px(200.0), gpui::px(200.0)));
+            .selected_item_rect(tile)
+            .or_else(|| self.pane_view_bounds.get(&tile).copied())
+            .or_else(|| self.pane_layout_bounds.get(&tile).copied())
+            .map_or_else(Default::default, |place| place.center());
 
         if paths.is_empty() {
             let active_dir = self
-                .tab_data_for(tile)
-                .and_then(|t| t.location.fs_dir().map(std::path::Path::to_path_buf));
+                .effective_pane_location(tile)
+                .and_then(|at| at.fs_dir().map(std::path::Path::to_path_buf));
             self.open_background_ctx_menu(active_dir, anchor, window, cx);
         } else {
             self.open_ctx_menu(paths, anchor, window, cx);
         }
+        // From the keyboard, the first row is highlighted from the start.
+        self.ctx_step(true, cx);
     }
 
     pub(crate) fn select_first_visible(&mut self, tile: TileId) {
@@ -2336,6 +2190,7 @@ impl App {
     /// autosave is on; a disabled toggle means the user wants the last manual/
     /// theme-triggered save to stick instead of silently overwriting it on exit.
     pub fn save_on_quit(&mut self) {
+        self.save_theme_now();
         self.close_native_vault(true);
         self.vault = None;
         // The receiving process owns the transferred session. The acknowledged
@@ -2366,12 +2221,6 @@ impl App {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BatchRenameField {
-    Pattern,
-    Replacement,
-}
-
 /// Build the one-time migration payload for a fresh tag database: every tag that
 /// previously lived only in profile config (globals + each profile's own tags).
 fn collect_tag_migration(
@@ -2385,6 +2234,7 @@ fn collect_tag_migration(
             name: tag.name.clone(),
             color: tag.color,
             profile: None,
+            files: 0,
         });
     }
     for profile in &profiles.profiles {
@@ -2394,22 +2244,11 @@ fn collect_tag_migration(
                 name: tag.name.clone(),
                 color: tag.color,
                 profile: Some(profile.name.clone()),
+                files: 0,
             });
         }
     }
     out
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ActiveGridAnimation {
-    pub(crate) start_time: std::time::Instant,
-    pub(crate) start_offset: gpui::Point<f32>,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct GridFlipState {
-    pub(crate) last_unscrolled_origins: std::collections::HashMap<usize, gpui::Point<f32>>,
-    pub(crate) animations: std::collections::HashMap<usize, ActiveGridAnimation>,
 }
 
 /// Column-major Left: previous column, same row; no wrap past the first column.

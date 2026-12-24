@@ -73,8 +73,6 @@ pub enum Action {
     Paste {
         dest: PathBuf,
     },
-    /// Resolve the pending transfer-conflict dialog. `None` cancels.
-    ResolveTransferConflict(Option<atlas_model::ops::ConflictPolicy>),
     /// Fully-specified transfer (used by the OLE drop queue, which knows the
     /// origin and kind); `Move`/`CopyTo` below are convenience forms.
     Transfer(atlas_model::ops::TransferRequest),
@@ -165,15 +163,8 @@ pub enum Action {
         tile: TabId,
         column: usize,
         idx: usize,
-        shift: bool,
-        ctrl: bool,
     },
     MillerActivate {
-        tile: TabId,
-        column: usize,
-        idx: usize,
-    },
-    MillerToggleSelect {
         tile: TabId,
         column: usize,
         idx: usize,
@@ -184,6 +175,8 @@ pub enum Action {
     /// Switch the active profile's theme by registered theme name.
     SetTheme(String),
     PreviewTheme(String),
+    /// Follow the system's light/dark mode, or pin one of the two.
+    SetAppearance(atlas_model::settings::Appearance),
     SetSort {
         col: SortColumn,
         dir: SortDir,
@@ -223,8 +216,9 @@ pub enum Action {
     ToggleBranchViewFocused,
     CloseOverlays,
     ToggleInspector,
+    /// Show the selected item large, over the window, or put it away.
+    ToggleQuickLook,
     ToggleSidebar,
-    ToggleSidebarCollapsed,
     OpenBatchRename,
     OpenConverter,
     OpenSettings,
@@ -254,8 +248,6 @@ pub enum Action {
     StopGuideCoach,
     /// Download + activate an Open VSX icon theme (`icon-manager.download-*` command id).
     DownloadIconTheme(String),
-    /// Dissolve the first-run setup into the app (animated close).
-    FinishGettingStarted,
     CloseGettingStarted,
     OpenExtManager,
     /// Manually persist settings/session/profiles now, regardless of the
@@ -343,10 +335,6 @@ pub enum Action {
         pane: PaneId,
         tag: TagId,
     },
-    OpenSpaceLens {
-        pane: PaneId,
-        path: PathBuf,
-    },
     // ── Removable disks (udisks2) ──
     /// Mount a block device (e.g. `/dev/sdb1`) via udisksctl, then navigate to it.
     MountDevice(String),
@@ -378,19 +366,4 @@ pub enum Action {
     Cloud(crate::app::cloud::CloudAction),
     // ── Extensions ──
     Ext(crate::app::ext::ExtAction),
-    // ── Preview editor ──
-    /// Save the current preview editor's content back to its source file.
-    SavePreviewFile,
-    /// Toggle the preview editor between read-only (disabled) and editable mode.
-    /// The preference is persisted per profile.
-    TogglePreviewEditMode,
-    /// Toggle line-number gutter in the preview code editor.
-    /// The preference is persisted per profile.
-    TogglePreviewLineNumbers,
-    /// Zoom in on the previewed image (same factor as scroll-zoom).
-    PreviewZoomIn,
-    /// Zoom out on the previewed image.
-    PreviewZoomOut,
-    /// Reset the previewed image to fit-in-panel zoom and center pan.
-    PreviewZoomFit,
 }

@@ -172,6 +172,7 @@ pub fn run(directory: PathBuf) -> anyhow::Result<()> {
                     capture(&app, &directory, "native-image-preview", w, cx)?;
                     // Saving while unlocked must sanitize paths before writing JSON.
                     app.update(cx, |app, _| { app.save(); });
+                    atlas_core::util::config::flush();
                     let config = directory.join("config");
                     for filename in ["session.json", "profiles.json"] {
                         if let Ok(text)=std::fs::read_to_string(config.join(filename)) {

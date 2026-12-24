@@ -1,22 +1,22 @@
 //! `PaletteHost`: hosts the open palette in its own gpui view.
 //!
-//! A palette's open animation (`with_animation`) calls
-//! `window.request_animation_frame()` each frame. That notify targets the *current
-//! view* being painted — so if the panel is painted inside `App`'s own render, every
-//! animation frame re-renders `App` and, through `cx.observe(&app)` in `FilePanel`
-//! (`pane_panel.rs`), every file pane rebuilds its thumbnail grid. That is what made
-//! opening the goto feel laggy.
+//! A palette's springs ask for a new frame for as long as they move. That notify targets
+//! the *current view* being painted — so if the panel is painted inside `App`'s own
+//! render, every animation frame re-renders `App` and, through `cx.observe(&app)` in
+//! `FilePanel` (`pane_panel.rs`), every file pane rebuilds its thumbnail grid. That is
+//! what made opening the goto feel laggy.
 //!
 //! Hosting the panel in this dedicated view moves the per-frame notify onto
-//! `PaletteHost` instead: the open animation only re-renders this overlay, leaving
+//! `PaletteHost` instead: the springs only re-render this overlay, leaving
 //! `App` and the panes untouched. We own no overlay state — `render` delegates
 //! straight to `App::render_palette_layer` through a weak handle (same pattern as
 //! `FilePanel`).
 //!
-//! Two things drive our re-renders so the list stays live:
+//! Three things drive our re-renders so the list stays live:
 //!   * `cx.subscribe` to the input's `InputEvent::Change` — typed queries refresh the
 //!     results (the input lives in our element tree, so we own its refresh).
-//!   * `cx.observe(&app)` — streamed index results / state changes stay visible.
+//!   * `App::notify_palette` — the selection moved, or a search found something.
+//!   * `cx.observe(&app)` — state changes stay visible.
 
 use crate::app::App;
 use crate::ui::palette::PaletteKind;
@@ -45,9 +45,8 @@ impl PaletteHost {
             }
         })
         .detach();
-        // App repaint (streamed index results, state changes) → re-render. The open
-        // animation notifies us directly via `request_animation_frame`, so it does
-        // not go through here (and thus never re-renders App or the panes).
+        // App repaint (state changes) → re-render. The springs notify us directly, so
+        // they do not go through here (and thus never re-render App or the panes).
         cx.observe(&app, |this: &mut Self, _, cx| {
             if !this.is_rendering {
                 cx.notify();
@@ -78,6 +77,13 @@ impl Render for PaletteHost {
 }
 
 impl App {
+    /// Redraws the open palette and nothing else. Not for the palette's own render.
+    pub(crate) fn notify_palette(&self, cx: &mut Context<Self>) {
+        if let Some((_, host)) = &self.palette_host {
+            host.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     /// Get-or-create the cached palette host view (mirrors `ensure_dock`). Cleared
     /// to `None` on open and close (`actions.rs`) so each open remounts a fresh view
     /// and replays the open animation; reopening with a different kind replaces it.

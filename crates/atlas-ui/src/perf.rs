@@ -360,9 +360,6 @@ pub(crate) fn count(_name: &'static str) {}
 pub(crate) fn count_by(_name: &'static str, _amount: u64) {}
 
 #[cfg(not(any(feature = "perf-log", feature = "tracy")))]
-pub(crate) fn time_us(_name: &'static str, _us: u64) {}
-
-#[cfg(not(any(feature = "perf-log", feature = "tracy")))]
 pub(crate) fn frame_summary(_frame: u64, _detail: impl FnOnce() -> String) {}
 
 #[cfg(not(any(feature = "perf-log", feature = "tracy")))]

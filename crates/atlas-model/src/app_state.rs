@@ -1,6 +1,6 @@
 #![allow(dead_code)] // reason: retained API surface not exercised by every GPUI flow yet
 use crate::layout_tree::{Container, Tile, TileId, Tree};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
@@ -21,11 +21,8 @@ pub enum FsChange {
 
 pub enum BgResult {
     IconKeysReady(Vec<String>),
-    DirTypeLabels {
-        tab: TabId,
-        op_id: u64,
-        labels: Vec<String>,
-    },
+    /// Items per folder, with the change date each count was taken at.
+    FolderCounts(Vec<(PathBuf, Option<std::time::SystemTime>, Option<u32>)>),
     /// Folder picked asynchronously for "Extract to..." on archive files.
     ExtractArchivesTo {
         archives: Vec<PathBuf>,
@@ -33,8 +30,9 @@ pub enum BgResult {
     },
     /// Payload stays in the isolated conversion session; this wakes the UI drain.
     ConversionWake,
-    /// Private-folder payload stays in the session-only UI channel.
-    VaultWake,
+    /// Nothing to apply: what a dialog reads on its own (a private folder at work, a folder
+    /// being counted) has moved on.
+    DialogWake,
     WatcherDisabled(PathBuf),
     VolumeSnapshot(Vec<(PathBuf, u32)>),
     PreviewDelayElapsed {
@@ -89,7 +87,7 @@ pub enum BgResult {
     TreeListed {
         tab: TabId,
         path: PathBuf,
-        entries: Vec<FileEntry>,
+        entries: Result<Vec<FileEntry>, String>,
     },
     PreviewMetadataReady {
         tab: TabId,
@@ -503,8 +501,13 @@ impl AppState {
         self.tab_states.get_mut(&self.focused_tile)
     }
 
+    /// The selected rows of the pane in use.
+    pub fn chosen(&self) -> Option<&HashSet<usize>> {
+        let (tab, data) = self.active_tab_state().zip(self.active_tab_data())?;
+        Some(tab.chosen(&data.view_mode))
+    }
+
     /// Paths of the currently selected entries in the focused tab (handles Miller).
-    /// Mirrors what the inspector's `SelectionSummary` displays.
     pub fn selected_paths(&self) -> Vec<PathBuf> {
         let Some(ts) = self.active_tab_state() else {
             return Vec::new();

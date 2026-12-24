@@ -162,9 +162,6 @@ pub fn run(directory: PathBuf) -> anyhow::Result<()> {
                         for (row, y) in &hit.presented_rows {
                             anyhow::ensure!((*y - *row as f32 * hit.row_h).abs() < 0.1, "duplicate rows overlap at row {row}");
                         }
-                        let ring = &app.details_row_rings[&pane];
-                        anyhow::ensure!(ring.collect_rows(hit.start_idx, hit.end_idx).len() == hit.end_idx - hit.start_idx,
-                            "visible rows are missing without pointer input");
                         anyhow::ensure!(matches!(app.tab_drop_command(pane), Some(DragHoverDropCommand::TransferTo(path))
                             if path == PathBuf::from("remote:drive-one")));
                         anyhow::ensure!(matches!(app.folder_drop_command(pane, Path::new("nested")), DragHoverDropCommand::TransferTo(path)
@@ -278,7 +275,7 @@ pub fn run(directory: PathBuf) -> anyhow::Result<()> {
                         if id == "drive-one" && remote_path == source && local_path == fixtures.join("dragged.txt"))),
                         "cloud drag lost its source account or used the local engine");
                     app.update(cx, |app, _| {
-                        let payload = crate::ui::root::DraggedCloudFiles { account: "drive-one".into(), account_label: "Drive A".into(), paths: vec![source.clone().into()] };
+                        let payload = crate::ui::root::DraggedCloudFiles { account: "drive-one".into(), paths: vec![source.clone().into()] };
                         assert!(app.copy_cloud_files_to(&payload, Path::new("remote:drive-two/folder")));
                     });
                     anyhow::ensure!(rx.try_iter().any(|command| matches!(command,

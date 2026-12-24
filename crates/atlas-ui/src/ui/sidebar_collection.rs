@@ -5,6 +5,9 @@ use crate::{
     ui::{
         dg::motion::{PresenceMotion, RowMotion},
         icons::{theme_icon, AtlasIcon},
+        rem_px,
+        sidebar_ink::{ICON, ICON_GAP},
+        sidebar_rows::ROW_INSET,
     },
 };
 use gpui::{
@@ -117,19 +120,33 @@ impl RenderOnce for ReferenceCollection {
                     .remove(&sample.value.path)
                     .expect("live reference has content")
             } else {
+                let icon = if self.horizontal { 38.0 } else { ICON };
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_2()
-                    .text_sm()
                     .text_color(self.color)
-                    .when(self.horizontal, |row| {
-                        row.w(px(extent)).min_h(crate::ui::rem_px(74.0)).flex_col()
+                    .map(|row| {
+                        if self.horizontal {
+                            row.flex_col()
+                                .w(px(extent))
+                                .pt(rem_px(8.0))
+                                .gap(rem_px(7.0))
+                                .text_size(rem_px(11.0))
+                        } else {
+                            row.w_full()
+                                .h(px(extent))
+                                .px(rem_px(ROW_INSET))
+                                .gap(rem_px(ICON_GAP))
+                        }
                     })
-                    .when(!self.horizontal, |row| row.w_full().h(px(extent)))
-                    .child(theme_icon(self.icon, 16.0, self.color, self.windows))
-                    .child(div().min_w_0().truncate().child(sample.value.label))
+                    .child(theme_icon(self.icon, icon, self.color, self.windows))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w_full()
+                            .truncate()
+                            .child(sample.value.label),
+                    )
                     .into_any_element()
             };
             list = list.child(

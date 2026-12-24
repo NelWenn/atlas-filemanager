@@ -1,4 +1,4 @@
-//! Breadcrumb-chevron folder menu.
+//! Folders beside a step of the path, listed by the chevron before it.
 
 use crate::app::App;
 use crate::input::action::Action;
@@ -7,43 +7,34 @@ use crate::ui::drag_hover::{
     DragHoverKind,
 };
 use crate::ui::file_icons::FileIconRef;
-use crate::ui::icons::{icon as atlas_icon, AtlasIcon};
-use atlas_model::file_entry::FileKind;
+use crate::ui::icons::file_type_icon;
+use crate::ui::{kit, rem_px, BASE_PX};
 use atlas_model::location::Location;
 use atlas_model::pane::TabId;
 use gpui::prelude::*;
-use gpui::AnimationExt as _;
-use gpui::ColorExt as _;
 use gpui::{
-    div, px, AnyElement, Context, Focusable, InteractiveElement, KeyDownEvent, MouseButton,
-    ParentElement, Pixels, Point, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Window,
+    div, img, px, size, AnyElement, Bounds, Context, Focusable as _, KeyDownEvent, Pixels, Point,
+    Role, ScrollHandle, SharedString, Window,
 };
-use gpui_component::scroll::ScrollableElement;
-use gpui_component::StyledExt as _;
-use gpui_component::{h_flex, v_flex, ActiveTheme, ElementExt};
-use std::path::PathBuf;
+use gpui_component::input::InputEvent;
+use gpui_component::{ActiveTheme as _, ElementExt as _};
+use std::path::{Path, PathBuf};
 
-const W: f32 = 280.0;
-const ROW_H: f32 = 28.0;
-const MAX_H: f32 = 520.0;
-const SCROLLBAR_GUTTER: f32 = 16.0;
+/// Longest list a picker shows without a search line; typing brings the line up anyway.
+pub(crate) const SHORT_LIST: usize = 12;
 
 pub(crate) struct BreadcrumbMenuState {
-    pub pane: TabId,
-    pub anchor: Point<Pixels>,
-    pub items: Vec<BreadcrumbMenuItem>,
-    pub selected: usize,
-    pub scroll: ScrollHandle,
-    pub scroll_to_selected: bool,
+    pane: TabId,
+    anchor: Point<Pixels>,
+    folders: Vec<Folder>,
+    selected: Option<usize>,
+    scroll: ScrollHandle,
 }
 
 #[derive(Clone)]
-pub(crate) struct BreadcrumbMenuItem {
-    pub label: String,
-    pub path: PathBuf,
-    pub is_dir: bool,
-    pub icon: FileIconRef,
+struct Folder {
+    name: SharedString,
+    icon: FileIconRef,
 }
 
 impl App {
@@ -57,55 +48,101 @@ impl App {
     ) {
         self.close_ctx_menu(cx);
         self.close_type_filter_menu(cx);
-        let mut items = breadcrumb_items(dir);
-        let icon_refs = items
-            .iter()
-            .map(|item| item.icon.clone())
-            .collect::<Vec<_>>();
-        for icon in &icon_refs {
-            self.maybe_request_file_icon(icon);
+        let hidden = self.state.settings.show_hidden;
+        let from = self.effective_pane_location(pane);
+        let found = cx.background_spawn(async move { subfolders(&dir, hidden) });
+        self.breadcrumb_menu_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let folders = found.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // A slow disk may answer once the pane has gone elsewhere.
+                if this.effective_pane_location(pane) == from {
+                    this.show_breadcrumb_menu(pane, folders, anchor, window, cx);
+                }
+            });
+        }));
+    }
+
+    fn show_breadcrumb_menu(
+        &mut self,
+        pane: TabId,
+        folders: Vec<Folder>,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for folder in &folders {
+            self.maybe_request_file_icon(&folder.icon);
         }
         let input = crate::ui::text_input::single_line(
             window,
             cx,
-            rust_i18n::t!("breadcrumb_filter_folders").into_owned(),
+            rust_i18n::t!("breadcrumb_filter_folders"),
             "",
         );
         window.focus(&input.read(cx).focus_handle(cx), cx);
-        self.breadcrumb_menu_sub = Some(cx.subscribe(
-            &input,
-            |this, _input, ev: &gpui_component::input::InputEvent, cx| {
-                if matches!(ev, gpui_component::input::InputEvent::Change) {
+        self.breadcrumb_menu_sub =
+            Some(cx.subscribe(&input, |this, input, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let typed = !input.read(cx).value().is_empty();
                     if let Some(menu) = this.breadcrumb_menu.as_mut() {
-                        menu.selected = 0;
-                        menu.scroll_to_selected = true;
+                        menu.selected = typed.then_some(0);
+                        menu.scroll.set_offset(Point::default());
                     }
                     cx.notify();
                 }
-            },
-        ));
+            }));
         self.breadcrumb_menu_input = Some(input);
+        let scroll = ScrollHandle::new();
+        let (ease, boost) = crate::app::scroll_smooth_params(self.state.settings.scroll_smoothness);
+        scroll.set_smooth(ease, boost);
         self.breadcrumb_menu = Some(BreadcrumbMenuState {
             pane,
             anchor,
-            items: {
-                items.shrink_to_fit();
-                items
-            },
-            selected: 0,
-            scroll: ScrollHandle::new(),
-            scroll_to_selected: true,
+            folders,
+            selected: None,
+            scroll,
         });
         cx.notify();
     }
 
     pub(crate) fn close_breadcrumb_menu(&mut self, cx: &mut Context<Self>) {
-        self.pending_drag_hover_targets
-            .retain(|target| !matches!(target.id, DragHoverId::BreadcrumbMenu(_, _)));
+        self.forget_breadcrumb_targets();
         self.breadcrumb_menu = None;
         self.breadcrumb_menu_input = None;
         self.breadcrumb_menu_sub = None;
+        self.breadcrumb_menu_task = None;
         cx.notify();
+    }
+
+    fn forget_breadcrumb_targets(&mut self) {
+        self.pending_drag_hover_targets
+            .retain(|target| !matches!(target.id, DragHoverId::BreadcrumbMenu(_, _)));
+    }
+
+    /// Folders that answer to what was typed, best first.
+    fn breadcrumb_matches(&mut self, cx: &Context<Self>) -> Vec<Folder> {
+        let (Some(menu), Some(input)) = (&self.breadcrumb_menu, &self.breadcrumb_menu_input) else {
+            return Vec::new();
+        };
+        let query = input.read(cx).value().to_lowercase();
+        self.fuzzy_scorer
+            .rank(
+                &query,
+                menu.folders.iter().map(|folder| folder.name.as_ref()),
+            )
+            .into_iter()
+            .map(|ix| menu.folders[ix].clone())
+            .collect()
+    }
+
+    /// Icon of a file or folder as the lists draw it, at its own proportions.
+    pub(crate) fn menu_file_icon(&self, file: &FileIconRef, window: &Window) -> AnyElement {
+        let side = rem_px(16.0);
+        let edge = f32::from(side.to_pixels(window.rem_size()));
+        match self.file_icon(file).texture_for_size(edge) {
+            Some(texture) => img(texture).size(side).flex_none().into_any_element(),
+            None => file_type_icon(&file.kind, file.extension.as_deref(), 16.0),
+        }
     }
 
     pub(crate) fn render_breadcrumb_menu_layer(
@@ -113,356 +150,184 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.pending_drag_hover_targets
-            .retain(|target| !matches!(target.id, DragHoverId::BreadcrumbMenu(_, _)));
-        let Some(state) = self.breadcrumb_menu.as_ref() else {
-            return div().into_any_element();
+        self.forget_breadcrumb_targets();
+        let folders = self.breadcrumb_matches(cx);
+        let (Some(menu), Some(input)) = (&self.breadcrumb_menu, &self.breadcrumb_menu_input) else {
+            return gpui::Empty.into_any_element();
         };
-        let pane = state.pane;
-        let anchor = state.anchor;
-        let items = state.items.clone();
-        let query = self
-            .breadcrumb_menu_input
-            .as_ref()
-            .map(|input| input.read(cx).value().to_string().to_lowercase())
-            .unwrap_or_default();
-        let order = self
-            .fuzzy_scorer
-            .rank(&query, items.iter().map(|item| item.label.as_str()));
-        let visible = order
-            .into_iter()
-            .map(|i| items[i].clone())
-            .collect::<Vec<_>>();
-        let selected = if visible.is_empty() {
-            0
-        } else {
-            let state = self.breadcrumb_menu.as_mut().unwrap();
-            if state.selected >= visible.len() {
-                state.selected = visible.len() - 1;
-                state.scroll_to_selected = true;
-            }
-            state.selected
-        };
-        let scroll = self.breadcrumb_menu.as_ref().unwrap().scroll.clone();
-        let (smooth_ease, smooth_boost) =
-            crate::app::scroll_smooth_params(self.state.settings.scroll_smoothness);
-        scroll.set_smooth(smooth_ease, smooth_boost);
-        if self
-            .breadcrumb_menu
-            .as_ref()
-            .is_some_and(|state| state.scroll_to_selected)
-        {
-            scroll.scroll_to_item(selected);
-            self.breadcrumb_menu.as_mut().unwrap().scroll_to_selected = false;
-        }
-
-        let (fg, muted, border) = {
-            let t = cx.theme();
-            (t.popover_foreground, t.muted_foreground, t.border)
-        };
-        let win = window.bounds().size;
-        let input_h = 40.0;
-        let list_h = ((visible.len().max(1) as f32) * ROW_H + 8.0).min(MAX_H);
-        let panel_h = input_h + list_h;
-        let ww = f32::from(win.width);
-        let wh = f32::from(win.height);
-        let left = f32::from(anchor.x).min((ww - W - 6.0).max(6.0)).max(6.0);
-        let top = f32::from(anchor.y)
-            .min((wh - panel_h - 6.0).max(6.0))
-            .max(6.0);
-        let input = self.breadcrumb_menu_input.clone();
+        let ink = kit::ink(cx);
+        let pane = menu.pane;
+        let here = self.effective_pane_location(pane);
+        let here = here.as_ref().and_then(Location::fs_dir);
         let view = cx.entity();
-
-        let rows = if visible.is_empty() {
-            vec![div()
-                .h(px(ROW_H))
-                .px_2()
-                .flex()
-                .items_center()
-                .text_color(muted)
-                .child("No matches")
-                .into_any_element()]
-        } else {
-            visible
-                .into_iter()
-                .enumerate()
-                .map(|(index, item)| {
-                    let icon = self.file_icon(&item.icon).element(16.0, muted);
-                    let path = item.path.clone();
-                    let is_dir = item.is_dir;
-                    let v = view.clone();
-                    let drop_v = view.clone();
-                    let drop_v_external = view.clone();
-                    let mut row = breadcrumb_row(item.label, icon, fg, border, index == selected)
-                        .on_mouse_move({
-                            let v = view.clone();
-                            move |_, _, cx| {
-                                v.update(cx, |this, cx| {
-                                    if let Some(state) = this.breadcrumb_menu.as_mut() {
-                                        state.selected = index;
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        })
-                        .on_mouse_down(MouseButton::Left, {
-                            let path = path.clone();
-                            move |_, _, cx| {
-                                let path = path.clone();
-                                v.update(cx, |this, cx| {
-                                    this.close_breadcrumb_menu(cx);
-                                    this.activate_breadcrumb_item(pane, path, is_dir);
-                                    cx.notify();
-                                });
-                            }
-                        });
-                    if is_dir {
-                        let hover_path = path.clone();
-                        let drop_target = path.clone();
-                        let drop_target_external = path.clone();
-                        row = row
-                            .on_prepaint_child(drag_hover_recorder_with_drop(
-                                DragHoverId::BreadcrumbMenu(pane, hover_path.clone()),
-                                DragHoverKind::Folder,
-                                DragHoverCommand::Process(Action::NavigateLocation {
-                                    tab: pane,
-                                    location: Location::Directory(hover_path.clone()),
-                                }),
-                                DragHoverDropCommand::TransferTo(hover_path),
-                                &view,
-                            ))
-                            .on_drop::<crate::ui::root::DraggedFiles>(move |d, _window, cx| {
-                                let paths = d.paths.clone();
-                                drop_v.update(cx, |this, cx| {
-                                    this.close_breadcrumb_menu(cx);
-                                    this.execute_drag_hover_drop_command(
-                                        DragHoverDropCommand::TransferTo(drop_target.clone()),
-                                        paths,
-                                        true,
-                                    );
-                                    cx.notify();
-                                });
-                            })
-                            .on_drop::<gpui::ExternalPaths>(move |paths, _window, cx| {
-                                let paths = paths.paths().to_vec();
-                                drop_v_external.update(cx, |this, cx| {
-                                    this.close_breadcrumb_menu(cx);
-                                    this.execute_drag_hover_drop_command(
-                                        DragHoverDropCommand::TransferTo(
-                                            drop_target_external.clone(),
-                                        ),
-                                        paths,
-                                        false,
-                                    );
-                                    cx.notify();
-                                });
-                            });
-                    }
-                    row.into_any_element()
-                })
-                .collect()
-        };
-
-        let input_row = input.as_ref().map(|state| {
-            h_flex()
-                .w_full()
-                .px_2()
-                .py_1()
-                .gap_2()
-                .items_center()
-                .border_b_1()
-                .border_color(border)
-                .child(atlas_icon(AtlasIcon::Search, 14.0, muted))
-                .child(div().flex_1().child(crate::ui::text_input::flat(state)))
-        });
-
-        let close_view = view.clone();
-        gpui::deferred(
-            div()
-                .id("breadcrumb-menu-scrim")
-                .absolute()
-                .inset_0()
-                .size_full()
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    close_view.update(cx, |this, cx| {
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(folders.len().max(1));
+        // ponytail: every folder is laid out; window the list if thousands ever feel slow.
+        for (row, folder) in folders.iter().enumerate() {
+            let current = menu.selected == Some(row);
+            let path = folder.icon.path.clone();
+            let transfer = |from_atlas: bool| {
+                let (view, target) = (view.clone(), path.clone());
+                move |paths: Vec<PathBuf>, cx: &mut gpui::App| {
+                    view.update(cx, |this, cx| {
                         this.close_breadcrumb_menu(cx);
-                    });
-                })
-                .child(
-                    v_flex()
-                        .id("breadcrumb-menu-panel")
-                        .absolute()
-                        .left(px(left))
-                        .top(px(top))
-                        .w(px(W))
-                        .h(px(panel_h))
-                        .popover_style(cx)
-                        .text_color(fg)
-                        .occlude()
-                        .overflow_hidden()
-                        .children(input_row)
-                        .child(
-                            div()
-                                .relative()
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .child(
-                                    v_flex()
-                                        .id("breadcrumb-menu-list")
-                                        .size_full()
-                                        .overflow_y_scroll()
-                                        .track_scroll(&scroll)
-                                        .py_1()
-                                        .pr(px(SCROLLBAR_GUTTER))
-                                        .children(rows),
-                                )
-                                .vertical_scrollbar(&scroll),
-                        ),
-                )
-                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                    if this.handle_breadcrumb_menu_key(ev, cx) {
-                        cx.stop_propagation();
+                        this.execute_drag_hover_drop_command(
+                            DragHoverDropCommand::TransferTo(target.clone()),
+                            paths,
+                            from_atlas,
+                        );
                         cx.notify();
-                    }
+                    });
+                }
+            };
+            let (from_atlas, from_outside) = (transfer(true), transfer(false));
+            rows.push(
+                kit::menu_follow(
+                    kit::menu_row(("breadcrumb-menu-row", row), current, true, cx),
+                    row,
+                    |this: &mut Self| this.breadcrumb_menu.as_mut().map(|menu| &mut menu.selected),
+                    cx,
+                )
+                .role(Role::MenuItem)
+                .aria_label(folder.name.clone())
+                .aria_selected(current)
+                .child(kit::menu_tick(
+                    here.is_some_and(|here| here.starts_with(&path)),
+                    if current {
+                        cx.theme().accent_foreground
+                    } else {
+                        cx.theme().popover_foreground
+                    },
+                ))
+                .child(self.menu_file_icon(&folder.icon, window))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .child(folder.name.clone()),
+                )
+                .on_click(cx.listener({
+                    let path = path.clone();
+                    move |this, _, _, cx| this.enter_breadcrumb_folder(path.clone(), cx)
                 }))
-                .with_animation(
-                    "breadcrumb-menu-appear",
-                    gpui_component::animation::dropdown_animation(),
-                    gpui_component::animation::dropdown_appear,
-                ),
-        )
-        .into_any_element()
+                .on_prepaint_child(drag_hover_recorder_with_drop(
+                    DragHoverId::BreadcrumbMenu(pane, path.clone()),
+                    DragHoverKind::Folder,
+                    DragHoverCommand::Process(Action::NavigateLocation {
+                        tab: pane,
+                        location: Location::Directory(path.clone()),
+                    }),
+                    DragHoverDropCommand::TransferTo(path.clone()),
+                    &view,
+                ))
+                .on_drop::<crate::ui::root::DraggedFiles>(move |dragged, _, cx| {
+                    from_atlas(dragged.paths.clone(), cx);
+                })
+                .on_drop::<gpui::ExternalPaths>(move |dragged, _, cx| {
+                    from_outside(dragged.paths().to_vec(), cx);
+                })
+                .into_any_element(),
+            );
+        }
+        if folders.is_empty() {
+            rows.push(
+                kit::menu_row("breadcrumb-menu-none", false, true, cx)
+                    .text_color(ink.muted)
+                    .child(rust_i18n::t!("palette_no_results").into_owned())
+                    .into_any_element(),
+            );
+        }
+        let searching = !input.read(cx).value().is_empty() || menu.folders.len() > SHORT_LIST;
+        let list = kit::menu_list(&menu.scroll, rows);
+        let search = kit::menu_search(input, searching, cx);
+        // ponytail: 7 px a character sizes the panel well enough; measure the names if it shows.
+        let names = menu
+            .folders
+            .iter()
+            .map(|folder| folder.name.chars().count());
+        let width = (80.0 + 7.0 * names.max().unwrap_or(0) as f32).clamp(260.0, 380.0);
+        // The chevrons stand in the middle of the top bar, wherever the click fell on them.
+        let zoom = f32::from(window.rem_size()) / BASE_PX;
+        let bar = px(crate::ui::dock::GUTTER + kit::TOOLBAR_HEIGHT * zoom);
+        let mut at = menu.anchor;
+        if at.y < bar {
+            at.y = bar - px(kit::TOOLBAR_HEIGHT * zoom / 2.0);
+        }
+        let trigger = Bounds::centered_at(at, size(px(28.0 * zoom), px(28.0 * zoom)));
+        let instant = self.still();
+        let panel = kit::menu_panel("breadcrumb-menu", instant, window, cx)
+            .role(Role::Menu)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if this.handle_breadcrumb_menu_key(ev, cx) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(search)
+            .child(list);
+        let close = cx.listener(|this, _, _, cx| this.close_breadcrumb_menu(cx));
+        kit::picker(panel, trigger, width, window, close)
     }
 
     fn handle_breadcrumb_menu_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        let query = self
-            .breadcrumb_menu_input
-            .as_ref()
-            .map(|input| input.read(cx).value().to_string().to_lowercase())
-            .unwrap_or_default();
-        let Some(state) = self.breadcrumb_menu.as_mut() else {
+        let folders = self.breadcrumb_matches(cx);
+        let Some(menu) = self.breadcrumb_menu.as_mut() else {
             return false;
         };
-        let order = self
-            .fuzzy_scorer
-            .rank(&query, state.items.iter().map(|item| item.label.as_str()));
-        let visible = order
-            .into_iter()
-            .map(|i| state.items[i].clone())
-            .collect::<Vec<_>>();
-
         match ev.keystroke.key.as_str() {
             "escape" => self.close_breadcrumb_menu(cx),
-            "down" if !visible.is_empty() => {
-                state.selected = (state.selected + 1) % visible.len();
-                state.scroll_to_selected = true;
-            }
-            "up" if !visible.is_empty() => {
-                state.selected = (state.selected + visible.len() - 1) % visible.len();
-                state.scroll_to_selected = true;
+            key @ ("down" | "up") => {
+                menu.selected = kit::menu_step(folders.len(), menu.selected, key == "down");
+                if let Some(row) = menu.selected {
+                    menu.scroll.scroll_to_item(row);
+                }
             }
             "enter" => {
-                let Some(item) = visible.get(state.selected).cloned() else {
-                    return true;
-                };
-                let pane = state.pane;
-                self.close_breadcrumb_menu(cx);
-                self.activate_breadcrumb_item(pane, item.path, item.is_dir);
+                if let Some(folder) = menu.selected.and_then(|row| folders.get(row)) {
+                    self.enter_breadcrumb_folder(folder.icon.path.clone(), cx);
+                }
             }
-            "down" | "up" => {}
             _ => return false,
         }
         true
     }
 
-    fn activate_breadcrumb_item(&mut self, pane: TabId, path: PathBuf, is_dir: bool) {
+    fn enter_breadcrumb_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(pane) = self.breadcrumb_menu.as_ref().map(|menu| menu.pane) else {
+            return;
+        };
+        self.close_breadcrumb_menu(cx);
         self.state.focused_tile = pane;
-        self.process_actions(vec![if is_dir {
-            Action::NavigateLocation {
-                tab: pane,
-                location: Location::Directory(path),
-            }
-        } else {
-            Action::Open(vec![path])
+        self.process_actions(vec![Action::NavigateLocation {
+            tab: pane,
+            location: Location::Directory(path),
         }]);
     }
 }
 
-fn breadcrumb_items(dir: PathBuf) -> Vec<BreadcrumbMenuItem> {
-    let Ok(read_dir) = std::fs::read_dir(dir) else {
+/// Asks the disk: never call it while rendering.
+fn subfolders(dir: &Path, hidden: bool) -> Vec<Folder> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut items = read_dir
+    let mut folders: Vec<Folder> = entries
         .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let path = entry.path();
-            let name = path.file_name()?.to_string_lossy().into_owned();
-            let file_type = entry.file_type().ok()?;
-            let is_dir = file_type.is_dir();
-            if !is_dir {
-                return None;
-            }
-            let kind = if is_dir {
-                FileKind::Dir
-            } else {
-                FileKind::File
-            };
-            let extension = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.to_ascii_lowercase());
-            Some(BreadcrumbMenuItem {
-                label: name,
-                path: path.clone(),
-                is_dir,
-                icon: FileIconRef {
-                    path,
-                    kind,
-                    extension: extension.map(gpui::SharedString::from),
-                },
-            })
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| atlas_core::fs::list::is_listed(entry, hidden))
+        .map(|entry| Folder {
+            name: crate::ui::humanize::folder_name(&entry.path()).into(),
+            icon: App::file_icon_ref_for_path(entry.path(), true),
         })
-        .collect::<Vec<_>>();
-    items.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
-    });
-    items
-}
-
-fn breadcrumb_row(
-    label: String,
-    icon: AnyElement,
-    fg: gpui::Hsla,
-    border: gpui::Hsla,
-    selected: bool,
-) -> gpui::Stateful<gpui::Div> {
-    h_flex()
-        .id(SharedString::from(format!("breadcrumb-menu-row-{label}")))
-        .h(px(ROW_H))
-        .px_2()
-        .gap_2()
-        .items_center()
-        .cursor_pointer()
-        .when(selected, move |s| s.bg(border.opacity(0.5)))
-        .hover(move |s| s.bg(border.opacity(0.5)))
-        .child(icon)
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .text_color(fg)
-                .child(SharedString::from(label)),
-        )
+        .collect();
+    folders.sort_by(|a, b| atlas_core::fs::list::natural_cmp(&a.name, &b.name));
+    folders
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn chevron_menu_contains_only_immediate_subfolders() {
+    fn chevron_menu_contains_only_immediate_visible_subfolders() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -471,20 +336,22 @@ mod tests {
             std::env::temp_dir().join(format!("atlas-breadcrumbs-{}-{stamp}", std::process::id()));
         std::fs::create_dir_all(root.join("Beta/nested")).unwrap();
         std::fs::create_dir(root.join("alpha")).unwrap();
+        std::fs::create_dir(root.join(".hidden")).unwrap();
         std::fs::write(root.join("file.txt"), "fixture").unwrap();
-        let items = breadcrumb_items(root.clone());
+        let folders = subfolders(&root, false);
         assert_eq!(
-            items
+            folders
                 .iter()
-                .map(|item| item.label.as_str())
+                .map(|folder| folder.name.as_ref())
                 .collect::<Vec<_>>(),
             ["alpha", "Beta"]
         );
-        assert!(items
+        assert!(folders
             .iter()
-            .all(|item| item.is_dir && item.path.parent() == Some(root.as_path())));
+            .all(|folder| folder.icon.path.parent() == Some(root.as_path())));
+        assert_eq!(subfolders(&root, true).len(), 3);
         std::fs::remove_file(root.join("file.txt")).unwrap();
-        for dir in ["Beta/nested", "Beta", "alpha", ""] {
+        for dir in ["Beta/nested", "Beta", "alpha", ".hidden", ""] {
             std::fs::remove_dir(root.join(dir)).unwrap();
         }
     }

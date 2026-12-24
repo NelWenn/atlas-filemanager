@@ -1,10 +1,10 @@
 use crate::app::App;
 use crate::input::action::{Action, SelectionMove};
+use crate::ui::settings_palette::Category;
 use atlas_model::file_entry::FileKind;
 use atlas_model::layout_tree::Tile;
 use atlas_model::settings::ViewMode;
 use std::path::PathBuf;
-use std::time::Instant;
 
 fn goto_prefill_for_dir(dir: &std::path::Path) -> String {
     let mut text = dir.display().to_string();
@@ -20,16 +20,8 @@ impl App {
         let dir = self
             .effective_pane_location(tile)
             .and_then(|loc| loc.fs_dir().map(|p| p.to_path_buf()));
-        if let Some(dir) = dir {
-            if let Some(tab) = self.state.tab_states.get_mut(&tile) {
-                tab.path_edit.editing = false;
-                tab.path_edit.focus = false;
-            }
-            self.goto_prefill = Some(goto_prefill_for_dir(&dir));
-            self.process_actions(vec![Action::OpenGotoBar]);
-        } else {
-            self.process_actions(vec![Action::EditLocation(tile)]);
-        }
+        self.goto_prefill = dir.map(|dir| goto_prefill_for_dir(&dir));
+        self.process_actions(vec![Action::OpenGotoBar]);
     }
 
     fn clear_focused_selection(&mut self) -> bool {
@@ -68,27 +60,8 @@ impl App {
                 Action::NavigateForward(tab_id) => self.navigate_forward(tab_id),
                 Action::NavigateUp(tab_id) => self.navigate_up(tab_id),
                 Action::EditLocation(tab_id) => {
-                    if self
-                        .effective_pane_location(tab_id)
-                        .as_ref()
-                        .and_then(|loc| loc.fs_dir())
-                        .is_some()
-                    {
-                        self.activate_tab(tab_id);
-                        self.open_location_finder_or_editor();
-                        continue;
-                    }
-                    let path = self
-                        .effective_pane_location(tab_id)
-                        .map(|loc| loc.display_path());
-                    if let (Some(path), Some(tab_state)) =
-                        (path, self.state.tab_states.get_mut(&tab_id))
-                    {
-                        tab_state.path_edit.text = path.to_string_lossy().into_owned();
-                        tab_state.path_edit.editing = true;
-                        tab_state.path_edit.focus = true;
-                        tab_state.path_edit.error = None;
-                    }
+                    self.activate_tab(tab_id);
+                    self.open_location_finder_or_editor();
                 }
                 Action::NewTab(pane_id) => self.new_tab(pane_id),
                 Action::NewTabFocused => {
@@ -165,13 +138,7 @@ impl App {
                 Action::ToggleHidden => {
                     self.state.settings.show_hidden = !self.state.settings.show_hidden;
                     atlas_core::util::config::save_settings(&self.state.settings);
-                    let tab_id = self.state.focused_tile;
-                    if let Some(tab_data) = self.tab_data_for(tab_id) {
-                        let loc = tab_data.location.clone();
-                        let col = tab_data.sort_col.clone();
-                        let dir = tab_data.sort_dir.clone();
-                        self.dispatch_list(tab_id, loc, col, dir);
-                    }
+                    self.refresh_tabs(self.state.all_pane_tile_ids());
                 }
                 Action::ToggleInspector => {
                     // One window-level panel that follows the focused pane; the
@@ -183,18 +150,25 @@ impl App {
                     self.dirty_panes.extend(self.state.all_pane_tile_ids());
                     self.state
                         .for_each_tab_data_mut(|tab| tab.preview_enabled = false);
+                    #[cfg(feature = "provider-host")]
                     if !show {
-                        self.collapse_preview_expanded();
-                        #[cfg(feature = "provider-host")]
                         for tile in self.state.all_pane_tile_ids() {
                             let _ = self
                                 .cloud_tx
                                 .send(atlas_core::cloud::CloudCmd::CancelPreview { tab: tile });
-                            self.state.clear_preview(tile);
+                            // What was still on its way will not come; the rest can stay.
+                            let preview = &self.state.preview;
+                            if preview.paths.get(&tile) != preview.result_paths.get(&tile) {
+                                self.state.clear_preview(tile);
+                            }
                         }
                     }
                     atlas_core::util::config::save_profiles(&self.state.profiles);
                     atlas_core::util::config::save_settings(&self.state.settings);
+                }
+                Action::ToggleQuickLook => {
+                    self.quick_look_open =
+                        !self.quick_look_open && !self.state.selected_paths().is_empty();
                 }
                 Action::ToggleVimMode => {
                     self.state.settings.vim_mode = !self.state.settings.vim_mode;
@@ -203,34 +177,32 @@ impl App {
                     atlas_core::util::config::save_profiles(&self.state.profiles);
                     atlas_core::util::config::save_settings(&self.state.settings);
                 }
+                Action::ToggleSidebar if self.sidebar_squeezed => {
+                    self.sidebar_peek = !self.sidebar_peek;
+                    self.sidebar_peek_task = None;
+                }
                 Action::ToggleSidebar => {
-                    self.state.settings.show_sidebar = !self.state.settings.show_sidebar;
+                    let open = !self.sidebar_open();
+                    self.state.settings.show_sidebar = open;
+                    self.state.settings.sidebar_collapsed = false;
+                    // A peeking sidebar stays put when it is kept open.
+                    self.sidebar_pinned = open && self.sidebar_peek;
+                    self.sidebar_peek = false;
+                    self.sidebar_peek_task = None;
                     atlas_core::util::config::save_settings(&self.state.settings);
                 }
                 Action::SetSidebarPeek(open) => {
                     self.sidebar_peek_task = None;
-                    self.sidebar_peek = open && self.state.settings.sidebar_collapsed;
-                }
-                Action::ToggleSidebarCollapsed => {
-                    self.state.settings.sidebar_collapsed = !self.state.settings.sidebar_collapsed;
-                    self.sidebar_peek = false;
-                    self.sidebar_peek_task = None;
-                    self.sidebar_width_dirty = true;
-                    atlas_core::util::config::save_settings(&self.state.settings);
+                    self.sidebar_peek = open && !self.sidebar_open();
                 }
                 Action::OpenSettings => {
                     if !self.state.overlay.show_settings {
-                        self.settings_ui = crate::ui::settings_palette::SettingsUi::default();
+                        self.open_settings(Category::General, None);
                     }
-                    self.state.overlay.show_settings = true;
                 }
                 Action::OpenSettingAt(id) => {
-                    self.settings_cancel_drill();
-                    let category = crate::ui::settings_palette::find(id).map(|def| def.category);
-                    self.settings_ui = crate::ui::settings_palette::SettingsUi::opened_at(category);
-                    self.settings_ui.focus_id = Some(id);
-                    self.settings_input = None;
-                    self.state.overlay.show_settings = true;
+                    let page = crate::ui::settings_palette::find(id).map(|def| def.category);
+                    self.open_settings(page.unwrap_or_default(), Some(id));
                 }
                 Action::ToggleSetting(id) => {
                     if let Some(crate::ui::settings_palette::Control::Toggle { get, set, .. }) =
@@ -242,14 +214,7 @@ impl App {
                         self.dirty_all_panes = true;
                     }
                 }
-                Action::OpenSettingsAbout => {
-                    self.settings_cancel_drill();
-                    self.settings_ui = crate::ui::settings_palette::SettingsUi::opened_at(Some(
-                        crate::ui::settings_palette::Category::About,
-                    ));
-                    self.settings_input = None;
-                    self.state.overlay.show_settings = true;
-                }
+                Action::OpenSettingsAbout => self.open_settings(Category::About, None),
                 Action::ActivateLicense => {
                     let key = crate::app::ops::read_system_clipboard(|clipboard| {
                         clipboard.get_text().ok()
@@ -341,9 +306,6 @@ impl App {
                     self.getting_started_profile_input = None;
                     self.state.overlay.show_getting_started = true;
                     self.state.overlay.getting_started_step = 0;
-                    self.state.overlay.getting_started_from_step = 0;
-                    self.state.overlay.getting_started_step_since = Some(Instant::now());
-                    self.state.overlay.getting_started_exit_since = None;
                 }
                 Action::OpenGuide(topic) => {
                     self.state.overlay.guide_topic = topic;
@@ -354,12 +316,7 @@ impl App {
                 }
                 Action::StartGuideCoach(topic) => {
                     self.state.overlay.show_guide = false;
-                    self.state.overlay.guide_coach = Some(atlas_model::overlay::GuideCoach {
-                        topic,
-                        step: 0,
-                        base: u64::MAX,
-                        since: Instant::now(),
-                    });
+                    self.guide_set_step(topic, 0);
                 }
                 Action::StopGuideCoach => {
                     self.state.overlay.guide_coach = None;
@@ -373,14 +330,6 @@ impl App {
                 }
                 Action::SetGuideTopic(topic) => {
                     self.state.overlay.guide_topic = topic;
-                }
-                Action::FinishGettingStarted => {
-                    if self.state.settings.disable_animations {
-                        self.close_getting_started();
-                    } else if self.state.overlay.getting_started_exit_since.is_none() {
-                        self.mark_getting_started_seen();
-                        self.state.overlay.getting_started_exit_since = Some(Instant::now());
-                    }
                 }
                 Action::CloseGettingStarted => self.close_getting_started(),
                 Action::SaveSession => {
@@ -426,21 +375,18 @@ impl App {
                     self.breadcrumb_menu = None;
                     self.breadcrumb_menu_input = None;
                     self.breadcrumb_menu_sub = None;
+                    self.breadcrumb_menu_task = None;
                     if self.state.overlay.show_settings {
-                        self.state.overlay.show_settings = false;
-                        self.settings_input = None;
+                        self.close_settings_state();
                     }
                     self.state.overlay.show_guide = false;
-                    // Goto dismisses with a fade-out: keep its view + input mounted and
-                    // start the exit animation; `tick_palette_close` drops them when it
-                    // finishes. If it was already closing, leave the in-flight fade.
                     if self.state.overlay.show_goto_bar {
                         self.goto_service_generation
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         self.goto_service_inflight = None;
                         self.state.overlay.show_goto_bar = false;
-                        self.palette_closing =
-                            Some((crate::ui::palette::PaletteKind::Goto, Instant::now()));
+                        self.goto_input = None;
+                        self.clear_content_search();
                     }
                     if self.state.overlay.show_palette {
                         self.restore_theme_preview();
@@ -450,25 +396,16 @@ impl App {
                     self.command_shortcut_capture = None;
 
                     // Close the extension manager sheet if open.
-                    if self.state.ext.show_manager {
-                        self.state.ext.show_manager = false;
-                        self.ext_manager_input = None;
-                    }
+                    self.close_ext_manager();
 
                     self.state.overlay.show_ext_palette = false;
                     self.ext_palette_input = None;
                     if let Some(tx) = self.state.overlay.ext_palette_reply.take() {
                         let _ = tx.send(String::new()); // Unblock WASM on Esc
                     }
-                    // Keep the host mounted only for the goto's exit fade; otherwise
-                    // drop it so the next open remounts fresh.
-                    if self.palette_closing.is_none() {
-                        self.palette_host = None;
-                    }
+                    self.palette_host = None;
 
-                    // Esc also collapses an expanded image preview.
-                    let preview_collapsed = self.collapse_preview_expanded();
-                    if !had_overlay && !preview_collapsed {
+                    if !had_overlay {
                         self.clear_focused_selection();
                     }
                 }
@@ -493,8 +430,7 @@ impl App {
                     self.goto_snapshot = Default::default();
                     self.goto_service_inflight = None;
                     self.goto_service_failed = None;
-                    // Cancel any in-flight exit fade and start fresh.
-                    self.palette_closing = None;
+                    self.clear_content_search();
                     self.goto_input = None;
                     self.palette_host = None;
                     if self.goto_prefill.is_some() {
@@ -530,8 +466,7 @@ impl App {
                     self.state.overlay.palette_state.reset();
                     self.palette_input = None;
                     self.command_shortcut_capture = None;
-                    // Hard-dismiss the goto (no fade) when switching to the palette.
-                    self.palette_closing = None;
+                    self.clear_content_search();
                     self.goto_input = None;
                     self.palette_host = None;
                 }
@@ -607,30 +542,14 @@ impl App {
                         _ => None,
                     };
                     if let Some((show_files, show_folders)) = toggled {
-                        if let Some(ts) = self.state.tab_states.get_mut(&tile) {
+                        self.mutate_tab(tile, |ts| {
                             ts.set_visibility(show_files, show_folders);
                             ts.refresh_miller_visibility();
-                            // Drop selection entries that just became invisible so
-                            // keyboard/file ops can't act on hidden items.
-                            let entries = &ts.entries;
-                            let kind_visible = |i: usize| {
-                                entries.get(i).is_some_and(|e| {
-                                    if matches!(e.kind(), FileKind::Dir) {
-                                        show_folders
-                                    } else {
-                                        show_files
-                                    }
-                                })
-                            };
-                            ts.selection.selected.retain(|&i| kind_visible(i));
-                            if ts
-                                .selection
-                                .keyboard_cursor
-                                .is_some_and(|i| !kind_visible(i))
-                            {
-                                ts.selection.keyboard_cursor = None;
-                                ts.selection.selection_anchor = None;
-                            }
+                        });
+                        // What just went out of sight can no longer be acted on.
+                        let visible = self.flat_visible_indices(tile);
+                        if let Some(ts) = self.state.tab_states.get_mut(&tile) {
+                            ts.selection.retain_visible(&visible);
                         }
                     }
                 }
@@ -667,6 +586,8 @@ impl App {
                             ts.entries = std::sync::Arc::new([]);
                             ts.entries_version = ts.entries_version.wrapping_add(1);
                             ts.visible_valid = false;
+                            // Another list, filling in as it is read.
+                            ts.pending_appear = true;
                         }
                         self.process_actions([Action::Refresh(tile)]);
                     }
@@ -690,19 +611,11 @@ impl App {
                 Action::ClosePalette => {
                     self.restore_theme_preview();
                     self.state.overlay.show_palette = false;
-                    self.palette_closing = None;
                     self.palette_input = None;
                     self.command_shortcut_capture = None;
                     self.palette_host = None;
                 }
-                Action::Refresh(tab_id) => {
-                    if let Some(tab_data) = self.tab_data_for(tab_id) {
-                        let loc = tab_data.location.clone();
-                        let col = tab_data.sort_col.clone();
-                        let dir = tab_data.sort_dir.clone();
-                        self.dispatch_list(tab_id, loc, col, dir);
-                    }
-                }
+                Action::Refresh(tab_id) => self.refresh_tabs(vec![tab_id]),
                 Action::Select {
                     tile,
                     idx,
@@ -745,22 +658,9 @@ impl App {
                         .find_tabs_container(focused)
                         .or_else(|| self.state.find_any_tabs_container())
                         .unwrap_or(focused);
-                    let dirs: Vec<PathBuf> = self
-                        .state
-                        .tab_states
-                        .get(&focused)
-                        .map(|ts| {
-                            ts.selection
-                                .selected
-                                .iter()
-                                .filter_map(|&idx| {
-                                    ts.entries.get(idx).and_then(|entry| {
-                                        matches!(entry.kind(), FileKind::Dir).then(|| entry.path())
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let chosen = self.selected_rename_files(focused).into_iter();
+                    let dirs = chosen.filter(|(_, kind)| *kind == FileKind::Dir);
+                    let dirs: Vec<PathBuf> = dirs.map(|(path, _)| path).collect();
                     for path in dirs {
                         self.new_tab_with_path(pane, path);
                     }
@@ -800,6 +700,7 @@ impl App {
                                 col.selection.selected = visible.iter().copied().collect();
                                 col.selection.keyboard_cursor = visible.first().copied();
                             }
+                            self.settle_columns(tile);
                             continue;
                         }
                         ts.selection.selected = flat_visible.iter().copied().collect();
@@ -837,17 +738,15 @@ impl App {
                 }
                 Action::SetGroupBy(mode) => {
                     let tile = self.state.focused_tile;
+                    let nested = self.tab_data_for(tile).is_some_and(|pane| {
+                        matches!(pane.view_mode, ViewMode::Tree | ViewMode::Miller)
+                    });
+                    if nested && mode != atlas_model::tab::GroupBy::None {
+                        self.set_pane_view_mode(tile, ViewMode::Details);
+                    }
                     if let Some(Tile::Pane(pane)) = self.state.pane_tree.tiles.get_mut(tile) {
                         pane.group_by = mode;
                         pane.collapsed_groups.clear();
-                        if mode != atlas_model::tab::GroupBy::None
-                            && !matches!(
-                                pane.view_mode,
-                                ViewMode::Details | ViewMode::List | ViewMode::Grid
-                            )
-                        {
-                            pane.view_mode = ViewMode::Details;
-                        }
                     }
                     if let Some(ts) = self.state.tab_states.get_mut(&tile) {
                         ts.set_grouping(mode, Default::default());
@@ -1060,22 +959,23 @@ impl App {
                                     .state
                                     .tab_states
                                     .get(&tile)
-                                    .and_then(|ts| ts.entries.iter().find(|e| e.path() == *p))
+                                    .and_then(|ts| ts.entries.iter().find(|e| e.is_at(p)))
                                     .is_some_and(|e| {
                                         matches!(e.kind(), atlas_model::file_entry::FileKind::Dir)
                                     });
                                 (path_str, is_dir)
                             })
                             .collect();
-                        if !entries.is_empty() {
-                            let _ = self
+                        // Few services keep what is deleted there.
+                        self.confirm_deletion(&paths, |this| {
+                            let _ = this
                                 .cloud_tx
                                 .send(atlas_core::cloud::CloudCmd::DeleteRemote {
                                     id: remote_id,
                                     entries,
                                     parent: current_path,
                                 });
-                        }
+                        });
                         continue;
                     }
                     self.delete_files(paths, to_trash);
@@ -1156,47 +1056,31 @@ impl App {
                         }]);
                         continue;
                     }
-                    let target_dir = self
-                        .state
-                        .active_tab_data()
-                        .and_then(|t| t.location.fs_dir().map(PathBuf::from))
-                        .or_else(dirs::home_dir);
-                    if let Some(dir) = target_dir {
-                        let tile = self.state.focused_tile;
-                        let name = unique_child_name(&dir, &rust_i18n::t!("root_new_folder"));
-                        let path = dir.join(&name);
-                        self.pending_select = Some((tile, path.clone()));
-                        self.pending_rename = Some((tile, path, true));
-                        self.process_actions([Action::CreateFolder { parent: dir, name }]);
+                    let here = self.focused_location().and_then(|here| here.fs_dir());
+                    if let Some(dir) = here.map(PathBuf::from).or_else(dirs::home_dir) {
+                        self.create_in(dir, true);
                     }
                 }
                 Action::CreateFile { parent, name } => {
                     #[cfg(feature = "provider-host")]
-                    if let Some((remote_id, current_path)) = self.focused_remote_tab() {
+                    if let Some((remote_id, _)) = self.focused_remote_tab() {
                         let parent_str = parent.to_string_lossy().replace('\\', "/");
                         let file_path = if parent_str.is_empty() {
                             name.clone()
                         } else {
                             format!("{}/{}", parent_str.trim_end_matches('/'), name)
                         };
-                        let tmp = std::env::temp_dir().join(format!(
-                            "atlas_new_{}_{}_{}",
-                            std::process::id(),
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis(),
-                            name
-                        ));
-                        let _ = std::fs::write(&tmp, b"");
+                        // Always the same empty file, sent under the new one's name.
+                        let empty = std::env::temp_dir().join("atlas_new_file");
+                        let _ = std::fs::write(&empty, b"");
                         let _ = self
                             .cloud_tx
                             .send(atlas_core::cloud::CloudCmd::EnqueueUpload {
                                 id: remote_id,
-                                local_path: tmp,
+                                local_path: empty,
                                 remote_path: file_path,
                                 label: name,
-                                delete_source: true,
+                                delete_source: false,
                             });
                         continue;
                     }
@@ -1241,18 +1125,9 @@ impl App {
                         }]);
                         continue;
                     }
-                    let target_dir = self
-                        .state
-                        .active_tab_data()
-                        .and_then(|t| t.location.fs_dir().map(PathBuf::from))
-                        .or_else(dirs::home_dir);
-                    if let Some(dir) = target_dir {
-                        let tile = self.state.focused_tile;
-                        let name = unique_child_name(&dir, &rust_i18n::t!("root_new_file"));
-                        let path = dir.join(&name);
-                        self.pending_select = Some((tile, path.clone()));
-                        self.pending_rename = Some((tile, path, true));
-                        self.process_actions([Action::CreateFile { parent: dir, name }]);
+                    let here = self.focused_location().and_then(|here| here.fs_dir());
+                    if let Some(dir) = here.map(PathBuf::from).or_else(dirs::home_dir) {
+                        self.create_in(dir, false);
                     }
                 }
                 Action::RenameFocused => {
@@ -1269,6 +1144,10 @@ impl App {
                         let idx = selection
                             .keyboard_cursor
                             .or_else(|| selection.selected.iter().copied().next())?;
+                        // Tree selection indexes visible tree rows, not the flat listing.
+                        if self.selection_is_tree(tile) {
+                            return ts.selection_path(true, idx);
+                        }
                         entries.get(idx).map(|entry| entry.path())
                     });
                     if let Some(path) = path {
@@ -1355,67 +1234,17 @@ impl App {
                 }
                 Action::OpenSelectedDirInRightSplit | Action::OpenSelectedDirInBottomSplit => {
                     let focused = self.state.focused_tile;
-                    let path = self
-                        .state
-                        .tab_states
-                        .get_mut(&focused)
-                        .and_then(|ts| {
-                            // 1. From selected
-                            let from_selected = ts.selection.selected.iter().find_map(|&idx| {
-                                ts.entries.get(idx).map(|entry| {
-                                    if entry.kind() == FileKind::Dir {
-                                        entry.path()
-                                    } else {
-                                        entry
-                                            .path()
-                                            .parent()
-                                            .map(std::path::Path::to_path_buf)
-                                            .unwrap_or_else(|| entry.path())
-                                    }
-                                })
-                            });
-                            if from_selected.is_some() {
-                                return from_selected;
-                            }
-                            // 2. From keyboard cursor
-                            if let Some(idx) = ts.selection.keyboard_cursor {
-                                if let Some(entry) = ts.entries.get(idx) {
-                                    return Some(if entry.kind() == FileKind::Dir {
-                                        entry.path()
-                                    } else {
-                                        entry
-                                            .path()
-                                            .parent()
-                                            .map(std::path::Path::to_path_buf)
-                                            .unwrap_or_else(|| entry.path())
-                                    });
-                                }
-                            }
-                            // 3. From in-place fuzzy filter visible entries
-                            if ts.search.active {
-                                if let Some(&idx) = ts.visible_indices().first() {
-                                    if let Some(entry) = ts.entries.get(idx) {
-                                        return Some(if entry.kind() == FileKind::Dir {
-                                            entry.path()
-                                        } else {
-                                            entry
-                                                .path()
-                                                .parent()
-                                                .map(std::path::Path::to_path_buf)
-                                                .unwrap_or_else(|| entry.path())
-                                        });
-                                    }
-                                }
-                            }
-                            None
+                    let chosen = self.selected_rename_files(focused).into_iter().next();
+                    let path = chosen
+                        .and_then(|(path, kind)| match kind {
+                            FileKind::Dir => Some(path),
+                            _ => path.parent().map(std::path::Path::to_path_buf),
                         })
                         .or_else(|| {
-                            // 4. From active tab's location
-                            self.state
-                                .active_tab_data()
-                                .and_then(|tab| tab.location.fs_dir().map(PathBuf::from))
-                                .or_else(dirs::home_dir)
-                        });
+                            let here = self.effective_pane_location(focused)?;
+                            here.fs_dir().map(std::path::Path::to_path_buf)
+                        })
+                        .or_else(dirs::home_dir);
                     if let Some(path) = path {
                         let tabs_id = self
                             .state
@@ -1482,7 +1311,6 @@ impl App {
                     }
                     self.paste_files(dest);
                 }
-                Action::ResolveTransferConflict(policy) => self.apply_transfer_resolution(policy),
                 Action::Transfer(req) => self.request_transfer(req),
                 // gpui drop handlers: `Move` carries an internal drag,
                 // `CopyTo` external paths dropped onto the window.
@@ -1497,17 +1325,8 @@ impl App {
                 Action::OpenConverter => self.open_converter(),
                 Action::OpenBatchRename => {
                     let tile = self.state.focused_tile;
-                    // Same path as F2: the cursor row becomes the live input.
-                    let path = self.state.tab_states.get(&tile).and_then(|ts| {
-                        let idx = ts
-                            .selection
-                            .keyboard_cursor
-                            .or_else(|| ts.selection.selected.iter().copied().min())?;
-                        Some(ts.entries.get(idx)?.path())
-                    });
-                    if let Some(path) = path {
-                        self.pending_rename = Some((tile, path, false));
-                    }
+                    let files = self.selected_rename_files(tile);
+                    self.open_batch_rename(tile, files);
                 }
                 Action::SplitHorizontalFocused => {
                     let tabs_id = self
@@ -1549,6 +1368,7 @@ impl App {
                                 col.selection.selected =
                                     all.difference(&col.selection.selected).copied().collect();
                             }
+                            self.settle_columns(tile);
                             continue;
                         }
                         // Invert over the *visible* set (SelectAll already does),
@@ -1579,14 +1399,9 @@ impl App {
                         self.spawn_miller_list(tile, loc);
                     }
                 }
-                Action::MillerSelect {
-                    tile,
-                    column,
-                    idx,
-                    shift,
-                    ctrl,
-                } => {
-                    self.miller_select(tile, column, idx, shift, ctrl);
+                Action::MillerSelect { tile, column, idx } => {
+                    self.activate_tab(tile);
+                    self.miller_select(tile, column, idx);
                 }
                 Action::MillerActivate { tile, column, idx } => {
                     let info = self
@@ -1602,14 +1417,12 @@ impl App {
                             || (archive_root.is_none()
                                 && atlas_core::fs::archive::is_archive_path(&path))
                         {
-                            self.miller_select(tile, column, idx, false, false);
+                            self.activate_tab(tile);
+                            self.miller_select(tile, column, idx);
                         } else {
                             self.activate_file_path(tile, path, archive_root);
                         }
                     }
-                }
-                Action::MillerToggleSelect { tile, column, idx } => {
-                    self.miller_select(tile, column, idx, false, true);
                 }
                 Action::FocusNextPane => {
                     let panes: Vec<_> = self
@@ -1655,6 +1468,7 @@ impl App {
                 }
                 Action::SetTheme(name) => self.set_theme(name),
                 Action::PreviewTheme(name) => self.preview_theme(name),
+                Action::SetAppearance(appearance) => self.set_appearance(appearance),
                 Action::SwitchProfile(idx) => self.switch_profile(idx),
                 Action::CreateProfile(name) => self.create_profile(name),
                 Action::RenameActiveProfile(name) => self.rename_active_profile(name),
@@ -1668,12 +1482,13 @@ impl App {
                 Action::OpenRenameProfileAt(index) => {
                     self.rename_profile_input = None;
                     self.renaming_profile_idx = Some(index);
-                    self.state.profile_ui.confirming_delete_profile = None;
                     self.state.overlay.renaming_profile = true;
                 }
                 Action::DuplicateProfile(index) => self.duplicate_profile(index),
-                Action::DeleteActiveProfile => self.delete_active_profile(),
-                Action::DeleteProfile(index) => self.delete_profile(index),
+                Action::DeleteActiveProfile => {
+                    self.ask_to_delete_profile(self.state.profiles.active_idx);
+                }
+                Action::DeleteProfile(index) => self.ask_to_delete_profile(index),
                 Action::ToggleSidebarSection(i) => {
                     if let Some(section) =
                         self.state.profiles.active_mut().sidebar_sections.get_mut(i)
@@ -1804,13 +1619,24 @@ impl App {
                     self.create_tag_input = None;
                 }
                 Action::DeleteTag(tag) => {
-                    self.state.tag_cache.defs.retain(|d| d.id != tag);
-                    for tags in self.state.tag_cache.for_path.values_mut() {
-                        tags.retain(|t| *t != tag);
-                    }
-                    let _ = self
-                        .tag_db_tx
-                        .send(atlas_core::fs::tag_db::TagDbCmd::DeleteTag(tag));
+                    let defs = &self.state.tag_cache.defs;
+                    let Some(def) = defs.iter().find(|def| def.id == tag) else {
+                        continue;
+                    };
+                    self.confirm(
+                        rust_i18n::t!("confirm_delete_tag", name = def.name.clone()),
+                        rust_i18n::t!("confirm_delete_tag_note"),
+                        rust_i18n::t!("cleanup_delete"),
+                        move |this| {
+                            this.state.tag_cache.defs.retain(|d| d.id != tag);
+                            for tags in this.state.tag_cache.for_path.values_mut() {
+                                tags.retain(|t| *t != tag);
+                            }
+                            let _ = this
+                                .tag_db_tx
+                                .send(atlas_core::fs::tag_db::TagDbCmd::DeleteTag(tag));
+                        },
+                    );
                 }
                 Action::AssignTagToFiles { tag, paths } => {
                     // Only real filesystem paths belong in the tag DB: archive/remote
@@ -1852,7 +1678,6 @@ impl App {
                         .send(atlas_core::fs::tag_db::TagDbCmd::QueryPathsForTag(tag));
                 }
                 Action::OpenTagResults { pane, tag } => self.open_tag_results(pane, tag),
-                Action::OpenSpaceLens { pane, path } => self.open_space_lens(pane, path),
                 Action::ZoomIn => {
                     self.state.settings.global_zoom =
                         (self.state.settings.global_zoom * 1.1).min(3.0);
@@ -1891,77 +1716,6 @@ impl App {
                 #[cfg(feature = "provider-host")]
                 Action::Cloud(c) => self.handle_cloud_action(c),
                 Action::Ext(e) => self.handle_ext_action(e),
-
-                // ── Preview editor ────────────────────────────────────────────
-                Action::SavePreviewFile => {
-                    if let Some(editor) = &mut self.preview_editor {
-                        if editor.path.to_string_lossy().starts_with("remote-preview:") {
-                            continue;
-                        }
-                        if editor.dirty {
-                            // `cached_text` is kept current by the InputState Change
-                            // subscription; no `cx` needed here.
-                            let text = editor.cached_text.clone();
-                            let path = editor.path.clone();
-                            editor.dirty = false;
-                            // Write on a blocking thread so the UI stays responsive.
-                            let rt = self.rt.clone();
-                            rt.spawn(async move {
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    #[allow(clippy::disallowed_methods)]
-                                    let _ = std::fs::write(&path, text.as_bytes());
-                                })
-                                .await;
-                            });
-                        }
-                    }
-                }
-                Action::TogglePreviewEditMode => {
-                    use atlas_model::profiles::PreviewFeature;
-                    let mut prefs = self.state.profiles.active().scoped::<PreviewFeature>();
-                    prefs.edit_mode = !prefs.edit_mode;
-                    // Update the live editor state; the render uses editor.editing.
-                    if let Some(editor) = &mut self.preview_editor {
-                        editor.editing = prefs.edit_mode;
-                    }
-                    self.state
-                        .profiles
-                        .active_mut()
-                        .set_scoped::<PreviewFeature>(&prefs);
-                    atlas_core::util::config::save_profiles(&self.state.profiles);
-                }
-                Action::TogglePreviewLineNumbers => {
-                    use atlas_model::profiles::PreviewFeature;
-                    let mut prefs = self.state.profiles.active().scoped::<PreviewFeature>();
-                    prefs.show_line_numbers = !prefs.show_line_numbers;
-                    // Mark the live editor so render_text_preview syncs InputState.
-                    if let Some(editor) = &mut self.preview_editor {
-                        editor.line_numbers = prefs.show_line_numbers;
-                        editor.ln_needs_sync = true;
-                    }
-                    self.state
-                        .profiles
-                        .active_mut()
-                        .set_scoped::<PreviewFeature>(&prefs);
-                    atlas_core::util::config::save_profiles(&self.state.profiles);
-                }
-                Action::PreviewZoomIn => {
-                    let tab = self.state.focused_tile;
-                    let v = self.preview_view.entry(tab).or_default();
-                    v.zoom = (v.zoom * 1.25).clamp(0.1, 48.0);
-                }
-                Action::PreviewZoomOut => {
-                    let tab = self.state.focused_tile;
-                    let v = self.preview_view.entry(tab).or_default();
-                    v.zoom = (v.zoom / 1.25).clamp(0.1, 48.0);
-                }
-                Action::PreviewZoomFit => {
-                    let tab = self.state.focused_tile;
-                    let v = self.preview_view.entry(tab).or_default();
-                    v.zoom = 1.0;
-                    v.pan_x = 0.0;
-                    v.pan_y = 0.0;
-                }
             }
         }
     }
@@ -1976,6 +1730,25 @@ fn unique_child_name(dir: &std::path::Path, base: &str) -> String {
 }
 
 impl App {
+    /// Create a folder or a file with a free name in `dir`, select it and ask for its name.
+    pub(crate) fn create_in(&mut self, dir: PathBuf, folder: bool) {
+        let tile = self.state.focused_tile;
+        let base = if folder {
+            rust_i18n::t!("root_new_folder")
+        } else {
+            rust_i18n::t!("root_new_file")
+        };
+        let name = unique_child_name(&dir, &base);
+        let path = dir.join(&name);
+        self.pending_select = Some((tile, path.clone()));
+        self.pending_rename = Some((tile, path, true));
+        self.process_actions([if folder {
+            Action::CreateFolder { parent: dir, name }
+        } else {
+            Action::CreateFile { parent: dir, name }
+        }]);
+    }
+
     fn copy_paths_as_text(&mut self, paths: &[PathBuf]) {
         if paths.is_empty() {
             return;
@@ -2029,20 +1802,17 @@ impl App {
     }
 
     pub(crate) fn paste_focused(&mut self) {
-        if self
-            .state
-            .active_tab_data()
-            .map_or(false, |t| t.location.is_archive())
-        {
+        let here = self.focused_location();
+        if here.is_some_and(|here| here.is_archive()) {
             self.toast_error(rust_i18n::t!("root_paste_archive_error").into());
             return;
         }
-        let dest = self.state.active_tab_data().and_then(|t| {
-            if let Some(p) = t.location.fs_dir() {
+        let dest = here.and_then(|here| {
+            if let Some(p) = here.fs_dir() {
                 return Some(p.to_path_buf());
             }
             #[cfg(feature = "provider-host")]
-            if matches!(t.location, atlas_model::location::Location::Remote { .. }) {
+            if matches!(here, atlas_model::location::Location::Remote { .. }) {
                 return Some(PathBuf::new());
             }
             None
@@ -2058,7 +1828,7 @@ impl App {
             self.transfer_tab_to_window(data, true);
         }
         #[cfg(not(windows))]
-        self.toast_error("Tab detach through OLE is available on Windows".to_owned());
+        self.toast_error(rust_i18n::t!("tab_detach_unavailable").into_owned());
     }
 
     #[cfg(windows)]
@@ -2124,6 +1894,7 @@ impl App {
                     .stderr(std::process::Stdio::null());
                 use std::os::windows::process::CommandExt;
                 command.creation_flags(0x00000008 | 0x00000200);
+                atlas_core::util::config::flush();
                 let spawned = command.spawn().map_err(|error| error.to_string());
                 let launched = spawned.is_ok();
                 std::thread::spawn(move || {
@@ -2194,13 +1965,14 @@ impl App {
             cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
         }
 
+        atlas_core::util::config::flush();
         match cmd.spawn() {
             Ok(_) => {
                 tracing::info!(exe = ?exe, target = ?target_dir, "spawned new Atlas window");
             }
             Err(err) => {
                 tracing::error!(exe = ?exe, target = ?target_dir, ?err, "failed to spawn new Atlas window");
-                self.toast_error(format!("Failed to open new window: {err}"));
+                self.toast_error(rust_i18n::t!("window_open_failed", error = err).into_owned());
             }
         }
     }
@@ -2325,6 +2097,8 @@ impl App {
         let Some(ts) = self.state.tab_states.get_mut(&tile) else {
             return;
         };
+        // The same words typed again choose their first result again.
+        ts.search.answered.clear();
         if let Some(entries) = ts.search.original_entries.take() {
             ts.set_entries(entries);
         }

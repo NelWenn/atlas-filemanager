@@ -1,7 +1,8 @@
 #![allow(dead_code)] // reason: retained API surface not exercised by every GPUI flow yet
 use crate::ops::TransferConflictState;
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Shared state for the fuzzy palettes (goto bar, command palette, ext palette):
 /// query text, the highlighted row, and a scroll-into-view request.
@@ -12,12 +13,8 @@ pub struct FuzzyOverlayState {
     pub query: String,
     pub selected_idx: usize,
     pub scroll_to_selected: bool,
-    /// Wall-clock start of the open tween (set on reset/open).
-    pub opening_started_at: Option<std::time::Instant>,
-    /// Tab toggle: show every item's description line, not just the selected one's.
+    /// Tab toggle: show every item's description, not just the selected one's.
     pub expanded: bool,
-    /// Section ids the user collapsed via their headers.
-    pub collapsed_sections: std::collections::HashSet<String>,
 }
 
 impl FuzzyOverlayState {
@@ -25,9 +22,7 @@ impl FuzzyOverlayState {
         self.query.clear();
         self.selected_idx = 0;
         self.scroll_to_selected = false;
-        self.opening_started_at = Some(std::time::Instant::now());
         self.expanded = false;
-        self.collapsed_sections.clear();
     }
 }
 
@@ -37,6 +32,8 @@ impl FuzzyOverlayState {
 pub struct PropertyRow {
     pub name: String,
     pub path: PathBuf,
+    /// Where it was before it went to the Recycle Bin.
+    pub origin: Option<PathBuf>,
     pub kind: crate::file_entry::FileKind,
     pub size: Option<u64>,
     pub created: Option<SystemTime>,
@@ -62,13 +59,22 @@ pub struct UnixPermissions {
     pub edited_mode: u32,
 }
 
-/// Cross-platform "Properties" overlay state (F3 #15) — the non-Windows
-/// counterpart to the native shell Properties dialog. Rows are stat'd up front
-/// so the overlay doesn't touch the filesystem on every render.
+/// "Properties" window state. Rows are stat'd up front so the overlay doesn't
+/// touch the filesystem on every render.
 #[derive(Debug, Clone, Default)]
 pub struct PropertiesState {
     pub rows: Vec<PropertyRow>,
+    /// What the folders among the rows hold, growing while a thread counts it.
+    pub content: Option<std::sync::Arc<FolderContent>>,
     pub saving: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct FolderContent {
+    pub bytes: AtomicU64,
+    pub items: AtomicU64,
+    pub counted: AtomicBool,
+    pub cancel: AtomicBool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,19 +83,46 @@ pub enum ToastKind {
     Info,
 }
 
+/// A message that shows itself and leaves on its own.
 #[derive(Debug, Clone)]
 pub struct Toast {
+    pub id: u64,
+    /// What happened, as a first sentence or line; the rest explains it.
     pub message: String,
     pub kind: ToastKind,
-    pub created_at: Instant,
+    /// Label of a button, and the page it opens.
+    pub link: Option<(String, String)>,
+    pub expires_at: Instant,
+    /// The pointer rests on it: time stops.
+    pub held: bool,
 }
 
 impl Toast {
     pub fn new(message: String, kind: ToastKind) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let life = match kind {
+            ToastKind::Info => Duration::from_secs(4),
+            ToastKind::Error => Duration::from_secs(10),
+        };
         Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             message,
             kind,
-            created_at: Instant::now(),
+            link: None,
+            expires_at: Instant::now() + life,
+            held: false,
+        }
+    }
+
+    pub fn alive(&self, now: Instant) -> bool {
+        self.held || now < self.expires_at
+    }
+
+    /// Nobody loses a message the moment they stop pointing at it.
+    pub fn hold(&mut self, held: bool, now: Instant) {
+        self.held = held;
+        if !held {
+            self.expires_at = self.expires_at.max(now + Duration::from_secs(2));
         }
     }
 }
@@ -101,8 +134,6 @@ pub struct GuideCoach {
     pub step: usize,
     /// Fingerprint of the state the current step watches (`u64::MAX` = capture on next frame).
     pub base: u64,
-    /// When the current step began; drives its entrance and spotlight.
-    pub since: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -117,12 +148,6 @@ pub struct OverlayState {
     /// Interactive coach: the guide topic being practised and its current step.
     pub guide_coach: Option<GuideCoach>,
     pub getting_started_step: usize,
-    /// When the current setup chapter opened; drives its entrance choreography.
-    pub getting_started_step_since: Option<std::time::Instant>,
-    /// Chapter the setup came from, so the ambient light travels between them.
-    pub getting_started_from_step: usize,
-    /// Set while the setup dissolves into the app.
-    pub getting_started_exit_since: Option<std::time::Instant>,
     pub goto_state: FuzzyOverlayState,
     pub palette_state: FuzzyOverlayState,
     pub show_ext_palette: bool,
@@ -134,7 +159,7 @@ pub struct OverlayState {
     pub show_analyzer: bool,
     /// The rename-active-profile dialog is open.
     pub renaming_profile: bool,
-    /// File-operation messages to show to the user as dismissible toasts.
+    /// Messages on screen, oldest first.
     pub op_errors: std::collections::VecDeque<Toast>,
     /// Cross-platform "Properties" overlay (F3 #15). `None` when closed.
     pub properties: Option<PropertiesState>,

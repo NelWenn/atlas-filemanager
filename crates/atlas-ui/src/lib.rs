@@ -88,7 +88,6 @@ gpui::actions!(
         OpenPalette,
         OpenGotoBar,
         OpenSearchInPlace,
-        TogglePreviewExpanded,
         ToggleInspector,
         ToggleSidebar,
         ToggleHidden,
@@ -271,11 +270,10 @@ pub fn run_with_options(
     // Kick off independent startup I/O and asset decoding in parallel with
     // Direct3D 11 / DirectWrite initialization so they finish for free while
     // the GPU device comes up.
-    atlas_core::fs::mounts::warm_drives(crate::ui_wake::wake);
-    atlas_core::fs::paths::warm_wsl_roots(crate::ui_wake::wake);
-    let liquid_glass =
-        crate::app::liquid_glass::LiquidGlassCache::start_prewarm(crate::ui_wake::wake);
-    let shared_liquid_glass = liquid_glass.clone();
+    atlas_core::fs::mounts::warm_drives(crate::ui_wake::redraw);
+    atlas_core::fs::paths::warm_wsl_roots(crate::ui_wake::redraw);
+    let type_icons = crate::app::type_icons::TypeIconCache::start_prewarm(crate::ui_wake::redraw);
+    let shared_type_icons = type_icons.clone();
     let preload_session =
         initial_paths.is_empty() && std::env::var_os("ATLAS_TAB_TRANSFER_TOKEN").is_none();
     let startup_io = std::thread::Builder::new()
@@ -284,12 +282,8 @@ pub fn run_with_options(
         // never overflows the UI layout recursion and overlaps DX11 init.
         .stack_size(4 * 1024 * 1024)
         .spawn(move || {
-            let settings = atlas_core::util::config::load_settings();
-            let lang = settings
-                .language
-                .clone()
-                .unwrap_or_else(|| "en".to_string());
-            rust_i18n::set_locale(&lang);
+            let settings = load_settings();
+            set_language(settings.language.as_deref().unwrap_or("en"));
             let _ = rust_i18n::available_locales!();
             let profiles = atlas_core::util::config::load_profiles();
             let restored_tree = if preload_session {
@@ -311,7 +305,7 @@ pub fn run_with_options(
                 cloud_remotes,
                 #[cfg(feature = "provider-host")]
                 network_shares,
-                liquid_glass,
+                type_icons,
             }
         });
     tracing::info!(
@@ -382,34 +376,7 @@ pub fn run_with_options(
             "startup: themes"
         );
 
-        cx.bind_keys([
-            #[cfg(target_os = "macos")]
-            KeyBinding::new("cmd-q", Quit, None),
-            #[cfg(not(target_os = "macos"))]
-            KeyBinding::new("ctrl-q", Quit, None),
-            KeyBinding::new("up", NavUp, Some("Atlas")),
-            KeyBinding::new("down", NavDown, Some("Atlas")),
-            KeyBinding::new("shift-up", ExtendUp, Some("Atlas")),
-            KeyBinding::new("shift-down", ExtendDown, Some("Atlas")),
-            KeyBinding::new("home", NavHome, Some("Atlas")),
-            KeyBinding::new("end", NavEnd, Some("Atlas")),
-            KeyBinding::new("pageup", NavPageUp, Some("Atlas")),
-            KeyBinding::new("pagedown", NavPageDown, Some("Atlas")),
-            KeyBinding::new("ctrl-tab", NextTab, Some("Atlas")),
-            KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Atlas")),
-            // Phase D: overlays / panels / toggles.
-            KeyBinding::new("ctrl-f", OpenSearchInPlace, Some("Atlas")),
-            KeyBinding::new("escape", CloseOverlays, Some("Atlas")),
-            // Phase D: pane structure.
-            KeyBinding::new("alt-tab", FocusNextPane, Some("Atlas")),
-            // Phase D: history / location / refresh.
-            KeyBinding::new("ctrl-r", RefreshTab, Some("Atlas")),
-            KeyBinding::new("ctrl-l", EditLocation, Some("Atlas")),
-            KeyBinding::new("alt-up", NavParent, Some("Atlas")),
-            // Open/rename/refresh and file clipboard keys resolve through the
-            // profile command registry, so remapping removes the old binding.
-            // Text input clipboard bindings remain owned by Input context.
-        ]);
+        bind_shortcuts(cx);
         cx.on_action(|_: &Quit, cx: &mut GpuiApp| {
             // Keep copied files available to other apps after Atlas exits.
             #[cfg(windows)]
@@ -427,7 +394,7 @@ pub fn run_with_options(
                 cx,
                 handle.clone(),
                 preloaded,
-                shared_liquid_glass.clone(),
+                shared_type_icons.clone(),
                 app_started,
                 initial_paths,
                 hidden_preview_lab,
@@ -455,12 +422,12 @@ pub fn run_with_options(
                 let _ = ipc_tx.send(paths);
             });
             let ipc_handle = handle.clone();
-            let ipc_liquid_glass = shared_liquid_glass;
+            let ipc_type_icons = shared_type_icons;
             cx.spawn(async move |cx| {
                 while let Ok(paths) = ipc_rx.recv_async().await {
                     let opened_at = Instant::now();
                     let rt_handle = ipc_handle.clone();
-                    let lg = ipc_liquid_glass.clone();
+                    let lg = ipc_type_icons.clone();
                     let _ = cx.update(move |cx| {
                         let preloaded = load_warm_preloaded(paths.is_empty(), lg.clone());
                         open_atlas_window(
@@ -495,12 +462,100 @@ pub fn run_with_options(
     });
 }
 
+/// The shortcuts that never change. The others are looked up in the commands of the profile.
+pub(crate) fn bind_shortcuts(cx: &mut GpuiApp) {
+    cx.bind_keys([
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-q", Quit, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("up", NavUp, Some("Atlas")),
+        KeyBinding::new("down", NavDown, Some("Atlas")),
+        KeyBinding::new("shift-up", ExtendUp, Some("Atlas")),
+        KeyBinding::new("shift-down", ExtendDown, Some("Atlas")),
+        KeyBinding::new("home", NavHome, Some("Atlas")),
+        KeyBinding::new("end", NavEnd, Some("Atlas")),
+        KeyBinding::new("pageup", NavPageUp, Some("Atlas")),
+        KeyBinding::new("pagedown", NavPageDown, Some("Atlas")),
+        KeyBinding::new("ctrl-tab", NextTab, Some("Atlas")),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Atlas")),
+        // Phase D: overlays / panels / toggles.
+        KeyBinding::new("ctrl-f", OpenSearchInPlace, Some("Atlas")),
+        KeyBinding::new("escape", CloseOverlays, Some("Atlas")),
+        // Phase D: pane structure.
+        KeyBinding::new("alt-tab", FocusNextPane, Some("Atlas")),
+        // Phase D: history / location / refresh.
+        KeyBinding::new("ctrl-r", RefreshTab, Some("Atlas")),
+        KeyBinding::new("ctrl-l", EditLocation, Some("Atlas")),
+        KeyBinding::new("alt-up", NavParent, Some("Atlas")),
+        // Open/rename/refresh and file clipboard keys resolve through the
+        // profile command registry, so remapping removes the old binding.
+        // Text input clipboard bindings remain owned by Input context.
+    ]);
+}
+
+/// The saved settings, in the system's language until another one is chosen.
+/// The app and the component kit each keep the language of the interface.
+pub(crate) fn set_language(code: &str) {
+    rust_i18n::set_locale(code);
+    gpui_component::set_locale(code);
+    crate::ui::humanize::name_places();
+}
+
+fn load_settings() -> atlas_model::settings::Settings {
+    let mut settings = atlas_core::util::config::load_settings();
+    settings.language.get_or_insert_with(|| {
+        closest_language(&sys_locale::get_locale().unwrap_or_default()).to_string()
+    });
+    settings
+}
+
+/// The closest language to the system's among those Atlas is translated to.
+fn closest_language(system: &str) -> &'static str {
+    let codes = || {
+        crate::ui::settings_palette::LANGUAGES
+            .iter()
+            .map(|(code, _)| *code)
+    };
+    let mut tag = system.replace('_', "-");
+    if tag.starts_with("zh") && ["Hant", "TW", "HK", "MO"].iter().any(|t| tag.contains(t)) {
+        return "zh-TW";
+    }
+    loop {
+        if let Some(code) = codes().find(|code| code.eq_ignore_ascii_case(&tag)) {
+            return code;
+        }
+        let Some(end) = tag.rfind('-') else { break };
+        tag.truncate(end);
+    }
+    codes()
+        .find(|code| code.split('-').next() == Some(tag.as_str()))
+        .unwrap_or("en")
+}
+
+#[cfg(test)]
+#[test]
+fn starts_in_the_closest_language() {
+    for (system, expected) in [
+        ("fr-FR", "fr"),
+        ("fr_CA.UTF-8", "fr"),
+        ("pt-PT", "pt-BR"),
+        ("zh-Hans-CN", "zh-CN"),
+        ("zh-HK", "zh-TW"),
+        ("en-GB", "en"),
+        ("eo", "en"),
+        ("", "en"),
+    ] {
+        assert_eq!(closest_language(system), expected, "{system}");
+    }
+}
+
 #[cfg(windows)]
 fn load_warm_preloaded(
     restore_session: bool,
-    liquid_glass: crate::app::liquid_glass::LiquidGlassCache,
+    type_icons: crate::app::type_icons::TypeIconCache,
 ) -> app::PreloadedStartup {
-    let settings = atlas_core::util::config::load_settings();
+    let settings = load_settings();
     let profiles = atlas_core::util::config::load_profiles();
     let restored_tree = if restore_session {
         atlas_core::util::config::load_session()
@@ -521,7 +576,7 @@ fn load_warm_preloaded(
         cloud_remotes,
         #[cfg(feature = "provider-host")]
         network_shares,
-        liquid_glass,
+        type_icons,
     }
 }
 
@@ -530,7 +585,7 @@ fn open_atlas_window(
     cx: &mut GpuiApp,
     handle: tokio::runtime::Handle,
     preloaded: Option<app::PreloadedStartup>,
-    fallback_liquid_glass: crate::app::liquid_glass::LiquidGlassCache,
+    fallback_type_icons: crate::app::type_icons::TypeIconCache,
     app_started: Instant,
     initial_paths: Vec<std::path::PathBuf>,
     hidden_preview_lab: bool,
@@ -569,7 +624,8 @@ fn open_atlas_window(
             }
         },
         window_bounds: Some(WindowBounds::centered(size(px(1280.), px(800.)), cx)),
-        window_min_size: Some(size(px(900.), px(560.))),
+        // A third of a laptop's screen, so that every snap layout stays on offer.
+        window_min_size: Some(size(px(480.), px(360.))),
         app_id: Some("atlas".to_string()),
         ..Default::default()
     };
@@ -594,7 +650,7 @@ fn open_atlas_window(
                     cx,
                 )
             } else {
-                let settings = atlas_core::util::config::load_settings();
+                let settings = load_settings();
                 let profiles = atlas_core::util::config::load_profiles();
                 let preload_session = initial_paths.is_empty()
                     && std::env::var_os("ATLAS_TAB_TRANSFER_TOKEN").is_none();
@@ -619,7 +675,7 @@ fn open_atlas_window(
                         cloud_remotes,
                         #[cfg(feature = "provider-host")]
                         network_shares,
-                        liquid_glass: fallback_liquid_glass,
+                        type_icons: fallback_type_icons,
                     },
                     app_started,
                     initial_paths,
@@ -636,8 +692,6 @@ fn open_atlas_window(
                 app.apply_active_theme(window, cx);
             }
         });
-        #[cfg(feature = "conversion-lab")]
-        crate::ui::converter::lab::install(&view, window, cx);
         #[cfg(feature = "ui-lab")]
         crate::ui::preview_lab::install(&view, window, cx);
         app::App::schedule_startup_cleanup(cx);
@@ -700,15 +754,12 @@ fn open_atlas_window(
             allowed
         });
         cx.on_app_quit(move |cx| {
-            #[cfg(feature = "conversion-lab")]
-            if std::env::var_os("ATLAS_CONVERSION_LAB").is_some() {
-                return std::future::ready(());
-            }
             #[cfg(feature = "ui-lab")]
             if std::env::var_os("ATLAS_PREVIEW_LAB").is_some() {
                 return std::future::ready(());
             }
             weak_app.update(cx, |app, _cx| app.save_on_quit()).ok();
+            atlas_core::util::config::flush();
             // OS end-session exits the process from inside gpui, so this,
             // not the end of `main`, is the last orderly point.
             #[cfg(windows)]

@@ -11,9 +11,7 @@
 use crate::app::App;
 use crate::ui::inspector::rgba_to_render_image;
 use atlas_model::app_state::BgResult;
-use gpui::ColorExt as _;
-use gpui::{point, px, size, Bounds, Corners, Pixels, Point, RenderImage};
-use gpui_component::ActiveTheme as _;
+use gpui::{point, px, size, Bounds, Corners, Pixels, RenderImage};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,12 +27,10 @@ pub enum ThumbState {
     Missing,
 }
 
-/// Longest edge (px) of the decoded thumbnail. Generous vs. the largest zoom step so
-/// it still looks crisp, but a tiny fraction of a full-res photo's pixels.
-// With global zoom (up to 3x) stacked on per-pane thumbnail size (up to
-// 384px), a cell can now render well past this cap and look soft. 256 halves the
-// worst-case blur cheaply; a fully dynamic decode resolution is a bigger change.
-const THUMB_MAX_EDGE: u32 = 256;
+/// Longest edge (px) of the decoded thumbnail: sharp in the default cards on a 200 %
+/// display and in cards twice as large at 100 %. The cache is bounded in bytes.
+// ponytail: one size for all; decode per card size if giant cards look soft.
+pub(crate) const THUMB_MAX_EDGE: u32 = 384;
 
 /// Max concurrent *extension* thumbnailer processes (ffmpeg/magick/…). A large folder
 /// of videos must not spawn hundreds of processes at once; over-cap requests are simply
@@ -46,7 +42,7 @@ pub(crate) const MAX_EXT_THUMB_INFLIGHT: usize = 8;
 /// directory listing while preventing a burst of hundreds of simultaneous decodes.
 pub(crate) const MAX_NATIVE_THUMB_INFLIGHT: usize = 16;
 
-/// Aspect-fit without upscaling; leave ten percent of the slot height as air.
+/// Aspect-fit without upscaling.
 pub(crate) fn thumbnail_size(
     natural_w: f32,
     natural_h: f32,
@@ -54,7 +50,7 @@ pub(crate) fn thumbnail_size(
     slot_h: f32,
 ) -> (f32, f32) {
     let scale = (slot_w.max(0.0) / natural_w.max(1.0))
-        .min(slot_h.max(0.0) * 0.90 / natural_h.max(1.0))
+        .min(slot_h.max(0.0) / natural_h.max(1.0))
         .min(1.0);
     (
         (natural_w * scale).round().max(1.0),
@@ -83,61 +79,33 @@ pub(crate) fn contain_bounds(texture: &RenderImage, slot: Bounds<Pixels>) -> Bou
     }
 }
 
-/// Shared by retained and DG surfaces: every preview texture (including PDF,
-/// video, RAW and extension previews) gets the same inner one-pixel outline.
-pub(crate) fn paint_thumbnail(
+/// A picture or document preview, whole, centred in `slot`: rounded corners, a hairline
+/// and a soft shadow, so a white page stands out on a light tile. Returns its bounds.
+pub(crate) fn paint_preview(
     window: &mut gpui::Window,
-    cx: &gpui::App,
     texture: &Arc<RenderImage>,
-    center: Point<Pixels>,
-    slot_w: f32,
-    slot_h: f32,
-) {
-    paint_thumbnail_state(window, cx, texture, center, slot_w, slot_h, false);
-}
-
-/// Same as [`paint_thumbnail`] with a hover state. The frame is two hairlines so it
-/// reads on any theme and any image edge: an inner neutral line that separates the
-/// picture from its frame, and an outer ring tinted from the theme (foreground at
-/// rest, accent on hover).
-pub(crate) fn paint_thumbnail_state(
-    window: &mut gpui::Window,
-    cx: &gpui::App,
-    texture: &Arc<RenderImage>,
-    center: Point<Pixels>,
-    slot_w: f32,
-    slot_h: f32,
-    hovered: bool,
-) {
+    slot: Bounds<Pixels>,
+    hairline: gpui::Hsla,
+) -> Bounds<Pixels> {
     let natural = texture.size(0);
     let (width, height) = thumbnail_size(
         i32::from(natural.width) as f32,
         i32::from(natural.height) as f32,
-        slot_w,
-        slot_h,
+        f32::from(slot.size.width),
+        f32::from(slot.size.height),
     );
-    let bounds = Bounds {
-        origin: point(
-            px((f32::from(center.x) - width * 0.5).round()),
-            px((f32::from(center.y) - height * 0.5).round()),
-        ),
-        size: size(px(width), px(height)),
-    };
-    let corners = Corners::all(px(3.0));
-    let _ = window.paint_image(bounds, bounds, corners, texture.clone(), 0, false);
-    let theme = cx.theme();
-    let dark = theme.is_dark();
-    let inner = gpui::black().opacity(if dark { 0.35 } else { 0.12 });
-    window.paint_quad(gpui::outline(bounds, inner, Default::default()).corner_radii(corners));
-    let ring_bounds = bounds.dilate(px(1.0));
-    let ring = if hovered {
-        theme.accent.opacity(if dark { 0.75 } else { 0.65 })
-    } else {
-        theme.foreground.opacity(if dark { 0.16 } else { 0.14 })
-    };
-    window.paint_quad(
-        gpui::outline(ring_bounds, ring, Default::default()).corner_radii(Corners::all(px(4.0))),
-    );
+    let bounds = Bounds::centered_at(slot.center(), size(px(width), px(height)));
+    let corners = Corners::all(px(4.0));
+    // Pictures draw above every other shape of their layer: the hairline needs its own.
+    window.paint_layer(bounds, |window| {
+        window.paint_drop_shadows(bounds, corners, &crate::ui::kit::art_shadow());
+        let _ = window.paint_image(bounds, bounds, corners, texture.clone(), 0, false);
+    });
+    window.paint_layer(bounds, |window| {
+        window
+            .paint_quad(gpui::outline(bounds, hairline, Default::default()).corner_radii(corners));
+    });
+    bounds
 }
 
 #[cfg(test)]
@@ -146,7 +114,7 @@ mod geometry_tests {
     #[test]
     fn landscape_portrait_and_small_previews_keep_their_proportions() {
         assert_eq!(thumbnail_size(400.0, 200.0, 100.0, 100.0), (100.0, 50.0));
-        assert_eq!(thumbnail_size(200.0, 400.0, 100.0, 100.0), (45.0, 90.0));
+        assert_eq!(thumbnail_size(200.0, 400.0, 100.0, 100.0), (50.0, 100.0));
         assert_eq!(thumbnail_size(20.0, 10.0, 100.0, 100.0), (20.0, 10.0));
     }
 }
@@ -273,6 +241,7 @@ impl App {
                 medium: imgs[1].clone(),
                 large: imgs[2].clone(),
                 full: imgs[3].clone(),
+                huge: None,
             })),
             // Compact per-file icon: the 64px tier serves every larger size.
             2 => Some(Arc::new(crate::icon_theme::MultiResIcon {
@@ -280,6 +249,7 @@ impl App {
                 medium: imgs[1].clone(),
                 large: imgs[1].clone(),
                 full: imgs[1].clone(),
+                huge: None,
             })),
             _ => None,
         };

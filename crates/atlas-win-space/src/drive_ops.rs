@@ -7,7 +7,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_DRIVE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetDriveTypeW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -127,13 +127,20 @@ pub fn drive_capabilities(root: &Path) -> DriveCapabilities {
     }
 }
 
+/// Why a drive stays where it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EjectError {
+    /// Another program still has files open on it.
+    InUse,
+    /// The Win32 error behind it.
+    Failed(u32),
+}
+
 /// Safely lock, dismount, and eject a removable or USB volume.
-pub fn eject_drive(root: &Path) -> Result<(), String> {
-    let letter =
-        drive_letter_from_root(root).ok_or_else(|| "Not a valid drive letter.".to_string())?;
-    if is_system_drive(letter) {
-        return Err("Cannot eject the Windows system drive.".to_string());
-    }
+pub fn eject_drive(root: &Path) -> Result<(), EjectError> {
+    let letter = drive_letter_from_root(root)
+        .filter(|letter| !is_system_drive(*letter))
+        .ok_or(EjectError::Failed(ERROR_INVALID_DRIVE))?;
 
     let device = super::wide(OsStr::new(&format!(r"\\.\{letter}:")));
     let handle = unsafe {
@@ -148,10 +155,7 @@ pub fn eject_drive(root: &Path) -> Result<(), String> {
         )
     };
     if handle == INVALID_HANDLE_VALUE {
-        let err = unsafe { GetLastError() };
-        return Err(format!(
-            "Could not open drive {letter}: (Win32 error {err})."
-        ));
+        return Err(EjectError::Failed(unsafe { GetLastError() }));
     }
     let handle = super::Handle(handle);
 
@@ -178,9 +182,7 @@ pub fn eject_drive(root: &Path) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(120));
     }
     if !locked {
-        return Err(format!(
-            "Drive {letter}: is currently in use by another program. Close open files and try again."
-        ));
+        return Err(EjectError::InUse);
     }
 
     let dismounted = unsafe {
@@ -196,10 +198,7 @@ pub fn eject_drive(root: &Path) -> Result<(), String> {
         )
     };
     if dismounted == 0 {
-        let err = unsafe { GetLastError() };
-        return Err(format!(
-            "Failed to dismount drive {letter}: (Win32 error {err})."
-        ));
+        return Err(EjectError::Failed(unsafe { GetLastError() }));
     }
 
     let allow_removal = PREVENT_MEDIA_REMOVAL {
@@ -258,13 +257,13 @@ fn invoke_shell_eject_verb(letter: char) -> bool {
 }
 
 /// Open the native Windows Format Drive dialog (`SHFormatDrive`) for `root` on
-/// a background thread so the modal dialog never blocks the UI loop.
-pub fn format_drive(owner_hwnd: isize, root: &Path) -> Result<(), String> {
-    let letter =
-        drive_letter_from_root(root).ok_or_else(|| "Not a valid drive letter.".to_string())?;
-    if is_system_drive(letter) {
-        return Err("Cannot format the Windows system drive.".to_string());
-    }
+/// a background thread so the modal dialog never blocks the UI loop. `false` when there is
+/// nothing to format there.
+pub fn format_drive(owner_hwnd: isize, root: &Path) -> bool {
+    let Some(letter) = drive_letter_from_root(root).filter(|letter| !is_system_drive(*letter))
+    else {
+        return false;
+    };
     let drive_index = (letter as u8 - b'A') as u32;
     std::thread::Builder::new()
         .name(format!("atlas-format-{letter}"))
@@ -281,6 +280,5 @@ pub fn format_drive(owner_hwnd: isize, root: &Path) -> Result<(), String> {
                 let _ = unsafe { func(owner_hwnd, drive_index, SHFMT_ID_DEFAULT, 0) };
             }
         })
-        .map_err(|e| e.to_string())?;
-    Ok(())
+        .is_ok()
 }

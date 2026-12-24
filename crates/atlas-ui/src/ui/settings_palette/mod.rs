@@ -1,29 +1,32 @@
-//! Settings palette: every preference is declared once in [`SETTINGS`] —
-//! category, icon, i18n title/description, search keywords and a typed
-//! [`Control`] (switch, slider, segmented, searchable choice, action, page).
-//!
-//! `render.rs` turns the table into a command-palette–style surface: fuzzy
-//! search, category pills, keyboard model (↑↓ move, ←→ adjust, Enter change,
-//! Tab category, Esc back) and drill-in pickers with live preview. Every
-//! mutation funnels through [`App::commit_settings`], so persistence and the
-//! per-profile workspace snapshot can no longer drift per row.
+//! Settings: every preference is declared once in [`SETTINGS`] (page, group, i18n title,
+//! search keywords and a typed [`Control`]) and `render.rs` lays the table out as a
+//! System Settings sheet. Every change funnels through [`App::commit_settings`], so
+//! persistence and the per-profile workspace snapshot never drift per row.
 
 mod render;
 
+pub(crate) use render::{
+    accent_if, centred, footer, line, push_button, ring, scroll_page, section, window_art,
+};
+
+use crate::app::theme::paired_theme;
 use crate::app::App;
 use crate::input::action::Action;
 use crate::ui::icons::AtlasIcon;
+use crate::ui::kit::hue;
+use crate::ui::palette::ShortcutCommand;
+use crate::ui::theme_editor::ColorField;
 use atlas_model::file_entry::{SortColumn, SortDir};
-use atlas_model::settings::{
-    CharacterKeyAction, IconStyle, InspectorPlacement, Settings, ViewMode,
-};
-use gpui::{Hsla, SharedString};
+use atlas_model::profiles::DEFAULT_THEME;
+use atlas_model::settings::{Appearance, CharacterKeyAction, IconStyle, Settings, ViewMode};
+use gpui::{Entity, ScrollHandle, SharedString, Subscription, Task};
+use gpui_component::input::InputState;
 use std::sync::LazyLock;
 
-/// Top-level grouping, shown as pills under the search row and as section
-/// headers in the unfiltered list.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// The pages, as listed on the left of the sheet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum Category {
+    #[default]
     General,
     Appearance,
     Files,
@@ -43,7 +46,7 @@ impl Category {
     ];
 
     pub(crate) fn title(self) -> SharedString {
-        rust_i18n::t!(match self {
+        t(match self {
             Self::General => "sp_cat_general",
             Self::Appearance => "sp_cat_appearance",
             Self::Files => "sp_cat_files",
@@ -51,32 +54,30 @@ impl Category {
             Self::Performance => "sp_cat_performance",
             Self::About => "sp_cat_about",
         })
-        .to_string()
-        .into()
     }
 
-    pub(crate) const fn icon(self) -> AtlasIcon {
+    const fn tile(self) -> (AtlasIcon, u32) {
         match self {
-            Self::General => AtlasIcon::Gear,
-            Self::Appearance => AtlasIcon::Palette,
-            Self::Files => AtlasIcon::Folder,
-            Self::Layout => AtlasIcon::AppWindow,
-            Self::Performance => AtlasIcon::Gauge,
-            Self::About => AtlasIcon::Info,
+            Self::General => (AtlasIcon::Gear, hue::GRAY),
+            Self::Appearance => (AtlasIcon::Palette, hue::INDIGO),
+            Self::Files => (AtlasIcon::Folder, hue::BLUE),
+            Self::Layout => (AtlasIcon::SidebarSimple, hue::ORANGE),
+            Self::Performance => (AtlasIcon::Gauge, hue::GREEN),
+            Self::About => (AtlasIcon::Info, hue::GRAY),
         }
     }
 }
 
-/// One entry of a drill-in picker.
+/// One entry of a pop-up list or of the theme page.
 pub(crate) struct ChoiceOption {
-    pub id: SharedString,
-    pub label: SharedString,
-    /// Muted text after the label ("Recommended", "Glass").
-    pub detail: Option<SharedString>,
-    /// Render the label in this font family (font picker).
-    pub font: Option<SharedString>,
-    /// Background / accent / foreground dots (theme picker).
-    pub swatch: Option<[Hsla; 3]>,
+    id: SharedString,
+    label: SharedString,
+    /// Muted text at the far end ("Download").
+    detail: Option<SharedString>,
+    /// Spell the label in this font family (font list).
+    font: Option<SharedString>,
+    /// What a window looks like in this theme.
+    window: Option<render::WindowColors>,
 }
 
 impl ChoiceOption {
@@ -86,7 +87,7 @@ impl ChoiceOption {
             label: label.into(),
             detail: None,
             font: None,
-            swatch: None,
+            window: None,
         }
     }
 }
@@ -97,6 +98,19 @@ pub(crate) enum Unit {
     /// Stored as a 0..=1 fraction, shown ×100.
     Percent,
     Mb,
+}
+
+impl Unit {
+    fn text(self, value: f32) -> String {
+        match self {
+            Self::Px => format!("{value:.0} px"),
+            Self::Percent => {
+                rust_i18n::t!("sp_unit_percent", value = format!("{:.0}", value * 100.0))
+                    .into_owned()
+            }
+            Self::Mb => rust_i18n::t!("sp_unit_mb", value = format!("{value:.0}")).into_owned(),
+        }
+    }
 }
 
 pub(crate) struct Slider {
@@ -121,14 +135,16 @@ impl Slider {
     pub(crate) fn fraction(&self, value: f32) -> f32 {
         ((value - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
     }
+}
 
-    pub(crate) fn format(&self, value: f32) -> String {
-        match self.unit {
-            Unit::Px => format!("{value:.0} px"),
-            Unit::Percent => format!("{:.0}%", value * 100.0),
-            Unit::Mb => format!("{value:.0} MB"),
-        }
-    }
+/// How a [`Control::Segmented`] is drawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    Bar,
+    /// Light, dark or both, as small windows.
+    Windows,
+    /// The accent colours, as dots.
+    Colors,
 }
 
 pub(crate) enum Control {
@@ -138,18 +154,21 @@ pub(crate) enum Control {
         default: Option<fn(&Settings) -> bool>,
     },
     Slider(Slider),
-    /// Two to five short options rendered inline (optionally with icons).
+    /// A few short options, all in sight.
     Segmented {
+        look: Look,
         labels: fn() -> Vec<SharedString>,
         icons: &'static [AtlasIcon],
         get: fn(&App) -> usize,
         set: fn(&mut App, usize),
         default: Option<fn(&Settings) -> usize>,
     },
-    /// Searchable drill-in list. `preview(Some(id))` shows an option live,
-    /// `preview(None)` reverts; `pick` commits (and clears its preview state).
+    /// Pop-up list. `options` runs once, when it opens; `label` is the current one.
+    /// `preview(Some(id))` shows an option live, `preview(None)` reverts; `pick`
+    /// commits (and clears its preview state).
     Choice {
         options: fn(&mut App, &gpui::App) -> Vec<ChoiceOption>,
+        label: fn(&App) -> SharedString,
         current: fn(&App) -> SharedString,
         pick: fn(&mut App, &str),
         preview: Option<fn(&mut App, Option<&str>)>,
@@ -162,16 +181,16 @@ pub(crate) enum Control {
     Info {
         value: fn(&App) -> SharedString,
     },
-    /// Drill into a full custom page (theme editor, shortcut editor).
-    /// `searchable` pages keep the search row live and filter their list.
-    Page {
-        searchable: bool,
-    },
+    /// A page of its own (theme editor, shortcuts).
+    Page,
 }
 
 pub(crate) struct SettingDef {
     pub id: &'static str,
     pub category: Category,
+    /// Neighbours with the same group share a tile. An `sp_group_…` key is also the
+    /// heading over it; anything else only parts tiles.
+    pub group: &'static str,
     pub icon: AtlasIcon,
     /// i18n key.
     pub title: &'static str,
@@ -184,32 +203,42 @@ pub(crate) struct SettingDef {
 
 impl SettingDef {
     pub(crate) fn title(&self) -> SharedString {
-        rust_i18n::t!(self.title).to_string().into()
+        t(self.title)
     }
 
     pub(crate) fn desc(&self) -> Option<SharedString> {
-        self.desc.map(|key| rust_i18n::t!(key).to_string().into())
+        self.desc.map(t)
+    }
+
+    fn heading(&self) -> Option<SharedString> {
+        self.group.starts_with("sp_group_").then(|| t(self.group))
+    }
+
+    /// Themes are chosen on a page of cards, every other list in a pop-up.
+    fn opens_page(&self) -> bool {
+        matches!(self.control, Control::Page) || self.id == "theme"
     }
 
     /// Literal match for the secondary fields: every query word must occur in
-    /// the title, keywords, description or category. Fuzzy matching is kept to
+    /// the title, keywords, description, heading or page. Fuzzy matching is kept to
     /// titles only — scattered subsequences over long keyword strings matched
     /// nearly everything.
     pub(crate) fn words_match(&self, query: &str) -> bool {
-        let haystack = format!(
-            "{} {} {} {}",
+        let haystack = as_typed(&format!(
+            "{} {} {} {} {}",
             self.title(),
             self.keywords,
             self.desc().unwrap_or_default(),
+            self.heading().unwrap_or_default(),
             self.category.title()
-        )
-        .to_lowercase();
+        ));
+        let query = as_typed(query);
         let mut words = query.split_whitespace().peekable();
-        words.peek().is_some() && words.all(|word| haystack.contains(&word.to_lowercase()))
+        words.peek().is_some() && words.all(|word| haystack.contains(word))
     }
 
-    /// Whether the live value differs from a fresh install (shows the dot and
-    /// enables reset). Settings without a meaningful default never report.
+    /// Whether the live value differs from a fresh install (offers the reset).
+    /// Settings without a meaningful default never report.
     pub(crate) fn is_modified(&self, app: &App, defaults: &Settings) -> bool {
         match &self.control {
             Control::Toggle {
@@ -217,10 +246,9 @@ impl SettingDef {
                 default: Some(d),
                 ..
             } => get(app) != d(defaults),
-            Control::Slider(s) => s.default.is_some_and(|d| {
-                (s.get)(app) - d(defaults) > s.step * 0.5
-                    || d(defaults) - (s.get)(app) > s.step * 0.5
-            }),
+            Control::Slider(s) => s
+                .default
+                .is_some_and(|d| ((s.get)(app) - d(defaults)).abs() > s.step * 0.5),
             Control::Segmented {
                 get,
                 default: Some(d),
@@ -265,27 +293,18 @@ impl SettingDef {
 }
 
 /// Short current-value text ("On", "45%", "Atlas Ember") for list badges.
-pub(crate) fn value_label(def: &SettingDef, app: &mut App, cx: &gpui::App) -> Option<SharedString> {
+pub(crate) fn value_label(
+    def: &SettingDef,
+    app: &mut App,
+    _cx: &gpui::App,
+) -> Option<SharedString> {
     match &def.control {
         Control::Toggle { get, .. } => Some(t(if get(app) { "sp_on" } else { "sp_off" })),
-        Control::Slider(slider) => Some(slider.format((slider.get)(app)).into()),
+        Control::Slider(slider) => Some(slider.unit.text((slider.get)(app)).into()),
         Control::Segmented { labels, get, .. } => labels().get(get(app)).cloned(),
-        Control::Choice {
-            options, current, ..
-        } => {
-            let current = current(app);
-            if current.is_empty() {
-                return None;
-            }
-            Some(
-                options(app, cx)
-                    .into_iter()
-                    .find(|o| o.id == current)
-                    .map_or(current, |o| o.label),
-            )
-        }
+        Control::Choice { label, .. } => Some(label(app)),
         Control::Info { value } => Some(value(app)),
-        Control::Action { .. } | Control::Page { .. } => None,
+        Control::Action { .. } | Control::Page => None,
     }
 }
 
@@ -293,51 +312,65 @@ pub(crate) fn find(id: &str) -> Option<&'static SettingDef> {
     SETTINGS.iter().find(|def| def.id == id)
 }
 
-/// Transient UI state of the open settings palette (reset on every open).
+/// State of the open sheet, dropped with it.
 #[derive(Default)]
 pub(crate) struct SettingsUi {
-    /// Index into the visible setting rows (headers excluded).
-    pub selected: usize,
-    pub category: Option<Category>,
-    pub drill: Option<Drill>,
-    /// Slider being dragged and, for non-live sliders, its pending value.
-    pub drag: Option<(&'static str, Option<f32>)>,
-    /// Switch that just flipped; only it animates its knob.
-    pub animate: Option<&'static str>,
-    pub scroll_to_selected: bool,
-    pub last_query: String,
-    /// Select (and scroll to) this setting on the next render.
+    host: Option<Entity<render::SettingsHost>>,
+    /// The search field. It keeps the keyboard, so typing always searches.
+    search: Option<(Entity<InputState>, Subscription)>,
+    query: String,
+    pub category: Category,
+    /// Row the arrows reached; `None` while they still walk the list of pages.
+    pub selected: Option<&'static str>,
+    /// Ids of the rows drawn last, top to bottom.
+    pub rows: Vec<&'static str>,
+    /// Scroll what the keyboard is on into view, once.
+    reveal: bool,
+    /// Go to this setting on the next render.
     pub focus_id: Option<&'static str>,
-    /// Setting ids of the rows rendered this frame, in order (keyboard target).
-    pub visible: Vec<&'static str>,
-    /// Virtualised picker list (font families can number in the hundreds).
-    pub options_scroll: gpui::UniformListScrollHandle,
-    /// Live-preview restore value for previews without their own slot
-    /// (language, font family).
-    pub preview_before: Option<String>,
-    /// Window bounds of each choice chip as last painted — the dropdown
-    /// anchors under its chip.
-    /// Main query to put back into the search field on the next render
-    /// (leaving a searchable page).
-    pub restore_query: Option<String>,
-    pub choice_anchors: std::rc::Rc<
-        std::cell::RefCell<std::collections::HashMap<&'static str, gpui::Bounds<gpui::Pixels>>>,
-    >,
+    pub drill: Option<Drill>,
+    /// Counts the sub-pages entered and left, so each comes with its own slide.
+    visit: usize,
+    back: bool,
+    /// Slider being dragged and, for non-live sliders, its pending value.
+    drag: Option<(&'static str, Option<f32>)>,
+    /// Value to restore for previews without their own slot (language, font family).
+    preview_before: Option<String>,
+    /// The accent is being mixed by hand, even if it equals one of the presets.
+    pub custom_accent: bool,
+    pub color: Option<ColorField>,
+    scroll: ScrollHandle,
+    pub page_scroll: ScrollHandle,
+    list_scroll: gpui::UniformListScrollHandle,
 }
 
+/// An open pop-up list, or the sub-page that slid in.
 pub(crate) struct Drill {
     pub setting: &'static str,
-    /// Dropdown's own search field (choices only; pages keep the main input).
-    pub input: Option<gpui::Entity<gpui_component::input::InputState>>,
-    pub _input_sub: Option<gpui::Subscription>,
-    /// Main-list query, restored when leaving a searchable page.
-    pub outer_query: Option<String>,
-    pub selected: usize,
-    pub last_query: String,
-    /// Option currently shown live, so previews only re-run on change.
-    pub previewed: Option<SharedString>,
-    /// Option ids rendered this frame, in order.
-    pub visible: Vec<SharedString>,
+    /// Its own search field, when it is long enough to need one.
+    pub input: Option<Entity<InputState>>,
+    _typed: Option<Subscription>,
+    /// What it offers, gathered once when it opens.
+    options: Vec<ChoiceOption>,
+    commands: Vec<ShortcutCommand>,
+    /// Indices of the options or commands that match the search, in order.
+    shown: Vec<usize>,
+    /// Index into `shown`.
+    selected: usize,
+    /// Option shown live right now, so previews only run on change.
+    previewed: Option<SharedString>,
+    /// Waits for the highlight to settle before previewing.
+    preview: Option<Task<()>>,
+}
+
+impl Drill {
+    fn is_page(&self) -> bool {
+        find(self.setting).is_some_and(SettingDef::opens_page)
+    }
+
+    fn option(&self, index: usize) -> Option<&ChoiceOption> {
+        self.options.get(*self.shown.get(index)?)
+    }
 }
 
 /// UI languages with a locale file, shown in their own name.
@@ -361,33 +394,58 @@ pub(crate) const LANGUAGES: &[(&str, &str)] = &[
     ("zh-TW", "繁體中文"),
 ];
 
-const VIEW_MODES: [(ViewMode, &str, AtlasIcon); 5] = [
-    (
-        ViewMode::Details,
-        "settings_view_details_btn",
-        AtlasIcon::Details,
-    ),
-    (ViewMode::Grid, "settings_view_grid_btn", AtlasIcon::Grid),
-    (ViewMode::List, "settings_view_list_btn", AtlasIcon::List),
-    (
-        ViewMode::Miller,
-        "settings_view_miller_btn",
-        AtlasIcon::Columns,
-    ),
-    (
-        ViewMode::Tree,
-        "settings_view_tree_btn",
-        AtlasIcon::TreeStructure,
-    ),
+const APPEARANCES: [(Appearance, &str); 3] = [
+    (Appearance::Auto, "sp_appearance_auto"),
+    (Appearance::Light, "sp_appearance_light"),
+    (Appearance::Dark, "sp_appearance_dark"),
+];
+
+/// The accents of System Settings. The theme's own comes before them, a hand-mixed
+/// one after.
+const ACCENTS: [(u32, &str); 8] = [
+    (hue::BLUE, "sp_accent_blue"),
+    (hue::PURPLE, "sp_accent_purple"),
+    (hue::PINK, "sp_accent_pink"),
+    (hue::RED, "sp_accent_red"),
+    (hue::ORANGE, "sp_accent_orange"),
+    (hue::GREEN, "sp_accent_green"),
+    (hue::TEAL, "sp_accent_teal"),
+    (hue::GRAY, "sp_accent_graphite"),
+];
+
+fn accent_index(app: &App) -> usize {
+    let custom = ACCENTS.len() + 1;
+    match app.state.settings.accent_override.as_deref() {
+        _ if app.settings_ui.custom_accent => custom,
+        None => 0,
+        Some(hex) => ACCENTS
+            .iter()
+            .position(|(hue, _)| hex.eq_ignore_ascii_case(&format!("#{hue:06X}")))
+            .map_or(custom, |index| index + 1),
+    }
+}
+
+/// In the order of the switcher over the files.
+const VIEW_MODES: [(ViewMode, &str); 5] = [
+    (ViewMode::Grid, "settings_view_grid_btn"),
+    (ViewMode::Details, "settings_view_details_btn"),
+    (ViewMode::Miller, "settings_view_miller_btn"),
+    (ViewMode::List, "settings_view_list_btn"),
+    (ViewMode::Tree, "settings_view_tree_btn"),
 ];
 
 const VIEW_ICONS: [AtlasIcon; 5] = [
-    AtlasIcon::Details,
     AtlasIcon::Grid,
-    AtlasIcon::List,
+    AtlasIcon::Details,
     AtlasIcon::Columns,
+    AtlasIcon::List,
     AtlasIcon::TreeStructure,
 ];
+
+/// Index of `value` in a table of choices; the first one when it is not there.
+fn position<T: PartialEq>(table: &[(T, &str)], value: &T) -> usize {
+    table.iter().position(|(v, _)| v == value).unwrap_or(0)
+}
 
 const ICON_STYLES: [(IconStyle, &str, &str); 3] = [
     (IconStyle::Auto, "auto", "settings_icon_style_auto"),
@@ -432,11 +490,10 @@ fn icon_data_dir() -> std::path::PathBuf {
         .join("icon-manager")
 }
 
-/// Installed icon-theme variants + the active one, scanned from disk when the
-/// icon picker opens or a download finishes (the picker reads it every frame).
+/// Installed icon-theme variants + the active one, scanned from disk when Settings
+/// opens or a download finishes.
 #[derive(Default, Clone)]
-pub(crate) struct IconInventory {
-    loaded: bool,
+struct IconInventory {
     variants: Vec<atlas_core::ext::runner::InstalledIconVariant>,
     active: Option<(String, String)>,
 }
@@ -446,7 +503,6 @@ static ICON_INVENTORY: LazyLock<std::sync::Mutex<IconInventory>> = LazyLock::new
 pub(crate) fn refresh_icon_inventory() {
     let dir = icon_data_dir();
     let inventory = IconInventory {
-        loaded: true,
         variants: atlas_core::ext::runner::installed_icon_variants(&dir),
         active: atlas_core::ext::runner::active_icon_variant(&dir),
     };
@@ -456,14 +512,6 @@ pub(crate) fn refresh_icon_inventory() {
 }
 
 fn icon_inventory() -> IconInventory {
-    let inventory = ICON_INVENTORY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    if inventory.loaded {
-        return inventory;
-    }
-    refresh_icon_inventory();
     ICON_INVENTORY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -512,23 +560,13 @@ fn active_variant_id(app: &App, inventory: &IconInventory) -> Option<String> {
         .then(|| format!("{VARIANT_PREFIX}{slug}|{rel}"))
 }
 
-const CHAR_ACTIONS: [(CharacterKeyAction, &str, &str); 3] = [
-    (CharacterKeyAction::TypeInFilter, "filter", "sp_type_filter"),
-    (
-        CharacterKeyAction::SelectTypedItem,
-        "select",
-        "sp_type_select",
-    ),
-    (
-        CharacterKeyAction::TriggerHotkey,
-        "hotkey",
-        "sp_type_hotkey",
-    ),
+const CHAR_ACTIONS: [(CharacterKeyAction, &str); 3] = [
+    (CharacterKeyAction::TypeInFilter, "sp_type_filter"),
+    (CharacterKeyAction::SelectTypedItem, "sp_type_select"),
+    (CharacterKeyAction::TriggerHotkey, "sp_type_hotkey"),
 ];
 
 /// Fonts offered first in the family picker.
-/// Listed first in the theme picker with a "Recommended" badge.
-const RECOMMENDED_THEME: &str = "Atlas Ember Glass";
 const RECOMMENDED_FONTS: [&str; 3] = ["Geist", "Segoe UI Variable", ".SystemUIFont"];
 
 /// Default sort choices (#88): keep the previous folder's order, or a fixed one.
@@ -537,12 +575,19 @@ const DEFAULT_SORTS: [(&str, Option<(SortColumn, SortDir)>); 5] = [
     ("sp_sort_keep", None),
     ("column_name", Some((SortColumn::Name, SortDir::Asc))),
     (
-        "column_modified",
+        "sp_sort_modified",
         Some((SortColumn::Modified, SortDir::Desc)),
     ),
     ("column_size", Some((SortColumn::Size, SortDir::Desc))),
     ("column_type", Some((SortColumn::Extension, SortDir::Asc))),
 ];
+
+fn sort_id(settings: &Settings) -> &'static str {
+    DEFAULT_SORTS
+        .iter()
+        .find(|(_, sort)| *sort == settings.default_sort)
+        .map_or(DEFAULT_SORTS[0].0, |(key, _)| key)
+}
 
 /// Resize presets offered for the Actions ring (px, longest edge).
 const RING_EDGES: [u32; 5] = [800, 1280, 1920, 2560, 3840];
@@ -557,6 +602,11 @@ fn t(key: &str) -> SharedString {
     rust_i18n::t!(key).to_string().into()
 }
 
+/// Printed text as a keyboard types it: a straight apostrophe, neither capitals nor accents.
+fn as_typed(text: &str) -> String {
+    atlas_model::file_entry::plain(&text.replace('’', "'"))
+}
+
 fn open_url(url: &'static str) {
     if url == crate::ui::overlays::legal::NOTICES_URL {
         crate::ui::overlays::legal::open_notices();
@@ -565,22 +615,51 @@ fn open_url(url: &'static str) {
     }
 }
 
-fn theme_swatch(config: &gpui_component::ThemeConfig) -> Option<[Hsla; 3]> {
-    let parse = |value: Option<&SharedString>| {
-        value.and_then(|hex| gpui_component::try_parse_color(hex).ok())
-    };
-    Some([
-        parse(config.colors.background.as_ref())?,
-        parse(config.colors.primary.as_ref()).or_else(|| parse(config.colors.accent.as_ref()))?,
-        parse(config.colors.foreground.as_ref())?,
-    ])
+/// The name of a theme as it is shown: "Atlas" goes without saying.
+pub(crate) fn theme_label(name: &str) -> SharedString {
+    let name = name.strip_prefix("Atlas ").unwrap_or(name);
+    let words = name.split(' ').enumerate().map(|word| match word {
+        (0, "Light") => t("sp_appearance_light"),
+        (0, "Dark") => t("sp_appearance_dark"),
+        (_, "Light") => t("theme_light"),
+        (_, "Dark") => t("theme_dark"),
+        (_, word) => word.to_owned().into(),
+    });
+    words.collect::<Vec<_>>().join(" ").into()
+}
+
+/// What the interface speaks once no list is being browsed.
+fn current_language(app: &App) -> String {
+    app.previewing("language")
+        .or_else(|| app.state.settings.language.clone())
+        .unwrap_or_else(|| rust_i18n::locale().to_string())
+}
+
+fn current_font(app: &App) -> String {
+    app.previewing("font-family")
+        .unwrap_or_else(|| app.state.settings.font_family.clone())
+}
+
+fn font_label(name: &str) -> SharedString {
+    match name {
+        ".SystemUIFont" => t("sp_font_system"),
+        name => name.to_owned().into(),
+    }
+}
+
+/// The theme in use, or the one to go back to while another is being previewed.
+fn committed_theme(app: &App) -> &str {
+    app.theme_preview_before
+        .as_deref()
+        .unwrap_or(&app.state.profiles.active().theme)
 }
 
 macro_rules! link {
-    ($id:literal, $icon:expr, $title:literal, $desc:expr, $kw:literal, $url:expr) => {
+    ($group:literal, $id:literal, $icon:expr, $title:literal, $desc:expr, $kw:literal, $url:expr) => {
         SettingDef {
             id: $id,
             category: Category::About,
+            group: $group,
             icon: $icon,
             title: $title,
             desc: $desc,
@@ -593,64 +672,410 @@ macro_rules! link {
     };
 }
 
+macro_rules! ring_action {
+    ($action:literal, $id:literal, $icon:expr, $title:literal) => {
+        SettingDef {
+            id: $id,
+            category: Category::Files,
+            group: "sp_group_ring_actions",
+            icon: $icon,
+            title: $title,
+            desc: None,
+            keywords: "ring anillo actions acciones show mostrar hide ocultar afficher masquer",
+            control: Control::Toggle {
+                get: |app| app.state.settings.ring.shows($action),
+                set: |app, on| app.state.settings.ring.set_shown($action, on),
+                default: Some(|s| s.ring.shows($action)),
+            },
+        }
+    };
+}
+
 pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
-    let mut list = vec![
-        // ── General ─────────────────────────────────────────────────────────
+    let list = vec![
+        // ── General ───────────────────────────────────────────────────────────────
         SettingDef {
             id: "language",
             category: Category::General,
+            group: "",
             icon: AtlasIcon::Translate,
             title: "settings_language",
-            desc: Some("sp_language_desc"),
-            keywords: "idioma language langue sprache locale english español",
+            desc: None,
+            keywords: "idioma language langue sprache locale english español anglais francais traduction",
             control: Control::Choice {
                 options: |_, _| {
                     LANGUAGES
                         .iter()
-                        .map(|(code, name)| {
-                            let mut option = ChoiceOption::new(*code, *name);
-                            option.detail = Some((*code).into());
-                            option
-                        })
+                        .map(|(code, name)| ChoiceOption::new(*code, *name))
                         .collect()
                 },
-                current: |app| {
-                    app.settings_ui
-                        .preview_before
-                        .clone()
-                        .filter(|_| app.settings_ui.drill.as_ref().is_some_and(|d| d.setting == "language"))
-                        .or_else(|| app.state.settings.language.clone())
-                        .unwrap_or_else(|| "en".into())
-                        .into()
+                label: |app| {
+                    let code = current_language(app);
+                    LANGUAGES
+                        .iter()
+                        .find(|(id, _)| *id == code)
+                        .map_or(code.into(), |(_, name)| (*name).into())
                 },
+                current: |app| current_language(app).into(),
                 pick: |app, code| {
                     app.settings_ui.preview_before = None;
                     app.state.settings.language = Some(code.to_string());
-                    rust_i18n::set_locale(code);
+                    crate::set_language(code);
                 },
                 preview: Some(|app, code| match code {
                     Some(code) => {
                         if app.settings_ui.preview_before.is_none() {
                             app.settings_ui.preview_before = Some(rust_i18n::locale().to_string());
                         }
-                        rust_i18n::set_locale(code);
+                        crate::set_language(code);
                     }
                     None => {
                         if let Some(before) = app.settings_ui.preview_before.take() {
-                            rust_i18n::set_locale(&before);
+                            crate::set_language(&before);
                         }
                     }
                 }),
                 default: None,
             },
         },
+        #[cfg(windows)]
+        SettingDef {
+            id: "win-e",
+            category: Category::General,
+            group: "",
+            icon: AtlasIcon::Keyboard,
+            title: "settings_win_e",
+            desc: Some("sp_win_e_desc"),
+            keywords: "win+e explorer explorador default predeterminado windows file manager explorateur defaut raccourci",
+            control: Control::Toggle {
+                get: |app| app.win_e_enabled,
+                set: |app, on| {
+                    if app.win_e_enabled == on {
+                        return;
+                    }
+                    match atlas_win_space::integration::set_win_e_enabled(on) {
+                        Ok(()) => app.win_e_enabled = on,
+                        Err(error) => app.toast_error(
+                            rust_i18n::t!("settings_win_e_error", error = error.to_string())
+                                .into_owned(),
+                        ),
+                    }
+                },
+                default: None,
+            },
+        },
+        #[cfg(windows)]
+        SettingDef {
+            id: "default-folder-handler",
+            category: Category::General,
+            group: "",
+            icon: AtlasIcon::Folder,
+            title: "settings_default_folder_handler",
+            desc: Some("sp_default_folder_handler_desc"),
+            keywords: "default file manager folders open predeterminado carpetas explorer explorador windows defaut gestionnaire fichiers explorateur ouvrir dossiers",
+            control: Control::Toggle {
+                get: |app| app.default_folder_enabled,
+                set: |app, on| {
+                    if app.default_folder_enabled == on {
+                        return;
+                    }
+                    match atlas_win_space::integration::set_default_folder_handler_enabled(
+                        on,
+                    ) {
+                        Ok(()) => app.default_folder_enabled = on,
+                        Err(error) => app.toast_error(
+                            rust_i18n::t!(
+                                "settings_default_folder_handler_error",
+                                error = error.to_string()
+                            )
+                            .into_owned(),
+                        ),
+                    }
+                },
+                default: None,
+            },
+        },
+        #[cfg(target_os = "linux")]
+        SettingDef {
+            id: "default-file-manager",
+            category: Category::General,
+            group: "",
+            icon: AtlasIcon::Folder,
+            title: "settings_default_fm",
+            desc: Some("sp_default_fm_desc"),
+            keywords: "default file manager folders open predeterminado nautilus dolphin xdg mime defaut gestionnaire fichiers ouvrir dossiers",
+            control: Control::Toggle {
+                get: |app| app.win_e_enabled,
+                set: |app, on| {
+                    if app.win_e_enabled == on {
+                        return;
+                    }
+                    match atlas_core::fs::default_file_manager::set_default(on) {
+                        Ok(()) => app.win_e_enabled = on,
+                        Err(error) => app.toast_error(
+                            rust_i18n::t!("settings_default_fm_error", error = error.to_string())
+                                .into_owned(),
+                        ),
+                    }
+                },
+                default: None,
+            },
+        },
+        SettingDef {
+            id: "autosave-session",
+            category: Category::General,
+            group: "",
+            icon: AtlasIcon::ClockCounterClockwise,
+            title: "settings_autosave_session",
+            desc: Some("sp_autosave_desc"),
+            keywords: "autosave session sesion restaurar restore tabs pestañas demarrage lancement rouvrir onglets",
+            control: Control::Toggle {
+                get: |app| app.state.settings.autosave_session,
+                set: |app, on| app.state.settings.autosave_session = on,
+                default: Some(|s| s.autosave_session),
+            },
+        },
+        SettingDef {
+            id: "shortcuts",
+            category: Category::General,
+            group: "sp_group_keyboard",
+            icon: AtlasIcon::Command,
+            title: "sp_shortcuts",
+            desc: None,
+            keywords: "shortcuts atajos keybindings teclas hotkeys remap reasignar combinacion raccourcis clavier touches",
+            control: Control::Page,
+        },
+        SettingDef {
+            id: "character-keys",
+            category: Category::General,
+            group: "sp_group_keyboard",
+            icon: AtlasIcon::Keyboard,
+            title: "settings_character_keys",
+            desc: None,
+            keywords: "typing teclear type escribir filter filtro select seleccionar hotkey saisie frappe taper filtrer selectionner",
+            control: Control::Segmented {
+                look: Look::Bar,
+                labels: || CHAR_ACTIONS.iter().map(|(_, key)| t(key)).collect(),
+                icons: &[],
+                get: |app| position(&CHAR_ACTIONS, &app.state.settings.character_key_action),
+                set: |app, idx| {
+                    if let Some((action, _)) = CHAR_ACTIONS.get(idx) {
+                        app.state.settings.character_key_action = *action;
+                        app.typed_selection = None;
+                    }
+                },
+                default: Some(|s| position(&CHAR_ACTIONS, &s.character_key_action)),
+            },
+        },
+        SettingDef {
+            id: "vim-mode",
+            category: Category::General,
+            group: "sp_group_keyboard",
+            icon: AtlasIcon::TerminalWindow,
+            title: "sp_vim",
+            desc: Some("sp_vim_desc"),
+            keywords: "vim hjkl keys teclas navigation navegacion touches clavier",
+            control: Control::Toggle {
+                get: |app| app.state.settings.vim_mode,
+                set: |app, on| {
+                    if app.state.settings.vim_mode != on {
+                        app.process_actions([Action::ToggleVimMode]);
+                    }
+                },
+                default: Some(|s| s.vim_mode),
+            },
+        },
+        // ── Appearance ────────────────────────────────────────────────────────────
+        SettingDef {
+            id: "appearance",
+            category: Category::Appearance,
+            group: "",
+            icon: AtlasIcon::Palette,
+            title: "sp_cat_appearance",
+            desc: None,
+            keywords: "appearance apariencia dark light oscuro claro sombre clair auto system mode apparence fonce nuit jour",
+            control: Control::Segmented {
+                look: Look::Windows,
+                labels: || APPEARANCES.iter().map(|(_, key)| t(key)).collect(),
+                icons: &[],
+                // A theme without a counterpart has one look: none of the three applies.
+                get: |app| match app.theme_has_one_look() {
+                    true => APPEARANCES.len(),
+                    false => position(&APPEARANCES, &app.state.settings.appearance),
+                },
+                set: |app, idx| {
+                    if let Some((appearance, _)) = APPEARANCES.get(idx) {
+                        if app.theme_has_one_look() {
+                            app.state.profiles.active_mut().theme = DEFAULT_THEME.into();
+                        }
+                        app.set_appearance(*appearance);
+                    }
+                },
+                default: None,
+            },
+        },
+        SettingDef {
+            id: "accent",
+            category: Category::Appearance,
+            group: "",
+            icon: AtlasIcon::Drop,
+            title: "sp_accent",
+            desc: None,
+            keywords: "accent color colour couleur color acento highlight tint teinte surbrillance",
+            control: Control::Segmented {
+                look: Look::Colors,
+                labels: || {
+                    std::iter::once("sp_accent_theme")
+                        .chain(ACCENTS.iter().map(|(_, key)| *key))
+                        .chain(std::iter::once("sp_accent_custom"))
+                        .map(t)
+                        .collect()
+                },
+                icons: &[],
+                get: accent_index,
+                set: |app, idx| {
+                    app.settings_ui.custom_accent = idx > ACCENTS.len();
+                    if !app.settings_ui.custom_accent {
+                        app.state.settings.accent_override = idx
+                            .checked_sub(1)
+                            .and_then(|i| ACCENTS.get(i))
+                            .map(|(hue, _)| format!("#{hue:06X}"));
+                        app.theme_dirty = true;
+                    }
+                },
+                default: None,
+            },
+        },
+        SettingDef {
+            id: "theme",
+            category: Category::Appearance,
+            group: "themes",
+            icon: AtlasIcon::Palette,
+            title: "settings_theme_preset",
+            desc: None,
+            keywords: "theme tema color colores dark light oscuro claro glass couleurs fonce sombre clair verre",
+            control: Control::Choice {
+                options: |_, cx| {
+                    let mut options: Vec<ChoiceOption> = gpui_component::ThemeRegistry::global(cx)
+                        .themes()
+                        .iter()
+                        .filter(|(name, _)| crate::app::theme::theme_is_available(name))
+                        .map(|(name, config)| ChoiceOption {
+                            window: Some(render::WindowColors::of(config)),
+                            ..ChoiceOption::new(name.clone(), theme_label(name))
+                        })
+                        .collect();
+                    // Light ones first, and the default pair ahead of the others.
+                    options.sort_by_cached_key(|o| {
+                        let dark = o.window.is_some_and(|colors| colors.dark);
+                        (dark, !crate::app::theme::is_default_pair(&o.id), o.label.clone())
+                    });
+                    options
+                },
+                label: |app| theme_label(committed_theme(app)),
+                current: |app| committed_theme(app).to_owned().into(),
+                pick: |app, name| app.set_theme(name.to_string()),
+                preview: Some(|app, name| match name {
+                    Some(name) => app.preview_theme(name.to_string()),
+                    None => app.restore_theme_preview(),
+                }),
+                default: Some(|_| DEFAULT_THEME.into()),
+            },
+        },
+        SettingDef {
+            id: "theme-editor",
+            category: Category::Appearance,
+            group: "themes",
+            icon: AtlasIcon::PencilSimple,
+            title: "sp_theme_edit",
+            desc: None,
+            keywords: "theme editor fork duplicate duplicar personalizar custom colores modifier personnaliser dupliquer couleurs",
+            control: Control::Page,
+        },
+        SettingDef {
+            id: "themes-folder",
+            category: Category::Appearance,
+            group: "themes",
+            icon: AtlasIcon::FolderOpen,
+            title: "sp_themes_folder",
+            desc: Some("sp_themes_folder_desc"),
+            keywords: "themes folder carpeta temas import importar json dossier importer",
+            control: Control::Action {
+                // Opens behind the panel; Settings stays where the user is.
+                run: |app| {
+                    let path = atlas_core::util::config::themes_dir();
+                    let pane = app.state.focused_tile;
+                    app.process_actions([Action::NewTabWithPath { pane, path }]);
+                    app.toast_info(t("sp_themes_folder_opened").to_string());
+                },
+                external: false,
+            },
+        },
+        SettingDef {
+            id: "font-family",
+            category: Category::Appearance,
+            group: "sp_group_text",
+            icon: AtlasIcon::TextAa,
+            title: "sp_font_family",
+            desc: None,
+            keywords: "font fuente tipografia typeface family familia letra police typographie caracteres ecriture",
+            control: Control::Choice {
+                options: |app, cx| {
+                    let fonts = app
+                        .settings_font_families
+                        .get_or_insert_with(|| {
+                            let mut names = cx.text_system().all_font_names();
+                            names.sort_by_key(|name| name.to_lowercase());
+                            names.dedup();
+                            std::sync::Arc::new(names.into_iter().map(SharedString::from).collect())
+                        })
+                        .clone();
+                    RECOMMENDED_FONTS
+                        .iter()
+                        .copied()
+                        .map(SharedString::from)
+                        .chain(
+                            fonts
+                                .iter()
+                                .filter(|name| !RECOMMENDED_FONTS.contains(&name.as_ref()) && !name.starts_with('.'))
+                                .cloned(),
+                        )
+                        .map(|name| ChoiceOption {
+                            font: Some(name.clone()),
+                            ..ChoiceOption::new(name.clone(), font_label(&name))
+                        })
+                        .collect()
+                },
+                label: |app| font_label(&current_font(app)),
+                current: |app| current_font(app).into(),
+                pick: |app, name| {
+                    app.settings_ui.preview_before = None;
+                    app.state.settings.font_family = name.to_string();
+                },
+                preview: Some(|app, name| match name {
+                    Some(name) => {
+                        if app.settings_ui.preview_before.is_none() {
+                            app.settings_ui.preview_before = Some(app.state.settings.font_family.clone());
+                        }
+                        app.state.settings.font_family = name.to_string();
+                    }
+                    None => {
+                        if let Some(before) = app.settings_ui.preview_before.take() {
+                            app.state.settings.font_family = before;
+                        }
+                    }
+                }),
+                default: Some(|s| s.font_family.clone().into()),
+            },
+        },
         SettingDef {
             id: "zoom",
-            category: Category::General,
+            category: Category::Appearance,
+            group: "sp_group_text",
             icon: AtlasIcon::MagnifyingGlassPlus,
             title: "settings_zoom",
-            desc: Some("sp_zoom_desc"),
-            keywords: "zoom scale escala tamaño interfaz ui",
+            desc: None,
+            keywords: "zoom scale escala tamaño interfaz ui echelle agrandir reduire taille texte",
             control: Control::Slider(Slider {
                 min: 0.5,
                 max: 3.0,
@@ -666,113 +1091,49 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             }),
         },
         SettingDef {
-            id: "autosave-session",
-            category: Category::General,
-            icon: AtlasIcon::ClockCounterClockwise,
-            title: "settings_autosave_session",
-            desc: Some("sp_autosave_desc"),
-            keywords: "autosave session sesion restaurar restore tabs pestañas",
+            id: "glass-opacity",
+            category: Category::Appearance,
+            group: "sp_group_window",
+            icon: AtlasIcon::Drop,
+            title: "settings_glass_opacity",
+            desc: Some("settings_glass_opacity_desc"),
+            keywords: "glass cristal transparency transparencia opacity opacidad blur desenfoque transparence transparent opacite flou verre",
+            control: Control::Slider(Slider {
+                min: 0.2,
+                max: 1.0,
+                step: 0.05,
+                unit: Unit::Percent,
+                get: |app| app.state.settings.glass_opacity,
+                set: |app, value| {
+                    app.state.settings.glass_opacity = value;
+                    app.theme_dirty = true;
+                },
+                default: Some(|s| s.glass_opacity),
+                live: true,
+            }),
+        },
+        SettingDef {
+            id: "animations",
+            category: Category::Appearance,
+            group: "sp_group_window",
+            icon: AtlasIcon::Sparkle,
+            title: "sp_animations",
+            desc: None,
+            keywords: "animations animaciones motion movimiento disable desactivar reduce mouvement desactiver reduire",
             control: Control::Toggle {
-                get: |app| app.state.settings.autosave_session,
-                set: |app, on| app.state.settings.autosave_session = on,
-                default: Some(|s| s.autosave_session),
-            },
-        },
-        SettingDef {
-            id: "shortcuts",
-            category: Category::General,
-            icon: AtlasIcon::Command,
-            title: "sp_shortcuts",
-            desc: Some("sp_shortcuts_desc"),
-            keywords: "shortcuts atajos keybindings teclas hotkeys remap reasignar combinacion",
-            control: Control::Page { searchable: true },
-        },
-        // ── Appearance ──────────────────────────────────────────────────────
-        SettingDef {
-            id: "theme",
-            category: Category::Appearance,
-            icon: AtlasIcon::Palette,
-            title: "settings_theme_preset",
-            desc: Some("sp_theme_desc"),
-            keywords: "theme tema color colores dark light oscuro claro glass",
-            control: Control::Choice {
-                options: |_, cx| {
-                    let registry = gpui_component::ThemeRegistry::global(cx);
-                    let mut options: Vec<ChoiceOption> = registry
-                        .themes()
-                        .iter()
-                        .filter(|(name, _)| crate::app::theme::theme_is_available(name))
-                        .map(|(name, config)| {
-                            let mut option = ChoiceOption::new(name.clone(), name.clone());
-                            option.swatch = theme_swatch(config);
-                            if name.as_ref() == RECOMMENDED_THEME {
-                                option.detail = Some(t("sp_recommended"));
-                            }
-                            option
-                        })
-                        .collect();
-                    options.sort_by(|a, b| {
-                        (a.label != RECOMMENDED_THEME, &a.label).cmp(&(b.label != RECOMMENDED_THEME, &b.label))
-                    });
-                    options
-                },
-                current: |app| {
-                    app.theme_preview_before
-                        .clone()
-                        .unwrap_or_else(|| app.state.profiles.active().theme.clone())
-                        .into()
-                },
-                pick: |app, name| {
-                    app.settings_theme_previewing = false;
-                    app.set_theme(name.to_string());
-                },
-                preview: Some(|app, name| match name {
-                    Some(name) => {
-                        app.settings_theme_previewing = true;
-                        app.preview_theme(name.to_string());
-                    }
-                    None => {
-                        app.settings_theme_previewing = false;
-                        app.restore_theme_preview();
-                    }
-                }),
-                default: Some(|_| atlas_model::profiles::DEFAULT_THEME.into()),
-            },
-        },
-        SettingDef {
-            id: "theme-editor",
-            category: Category::Appearance,
-            icon: AtlasIcon::PencilSimple,
-            title: "sp_theme_edit",
-            desc: Some("theme_fork_description"),
-            keywords: "theme editor fork duplicate duplicar personalizar custom colores",
-            control: Control::Page { searchable: false },
-        },
-        SettingDef {
-            id: "themes-folder",
-            category: Category::Appearance,
-            icon: AtlasIcon::FolderOpen,
-            title: "theme_open_folder",
-            desc: Some("sp_themes_folder_desc"),
-            keywords: "themes folder carpeta temas import importar json",
-            control: Control::Action {
-                // Opens behind the panel; Settings stays where the user is.
-                run: |app| {
-                    let path = atlas_core::util::config::themes_dir();
-                    let pane = app.state.focused_tile;
-                    app.process_actions([Action::NewTabWithPath { pane, path }]);
-                    app.toast_info(t("sp_themes_folder_opened").to_string());
-                },
-                external: false,
+                get: |app| !app.state.settings.disable_animations,
+                set: |app, on| app.state.settings.disable_animations = !on,
+                default: Some(|s| !s.disable_animations),
             },
         },
         SettingDef {
             id: "icon-style",
             category: Category::Appearance,
+            group: "sp_group_icons",
             icon: AtlasIcon::File,
             title: "settings_icon_style",
-            desc: Some("sp_icon_style_desc"),
-            keywords: "icons iconos file archivo windows theme tema estilo download descargar material catppuccin flow",
+            desc: None,
+            keywords: "icons iconos file archivo windows theme tema estilo download descargar material catppuccin flow icones fichiers telecharger",
             // One picker for every icon source: the built-in styles plus the
             // downloadable themes (picking a missing one downloads + activates it).
             control: Control::Choice {
@@ -787,12 +1148,7 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                         .collect();
                     // Installed themes, one entry per variant (Catppuccin Mocha, Latte…).
                     options.extend(inventory.variants.iter().map(|variant| {
-                        let id = variant_id(variant);
-                        let mut option = ChoiceOption::new(id.clone(), variant_label(variant));
-                        if active.as_deref() == Some(id.as_str()) {
-                            option.detail = Some(t("sp_active"));
-                        }
-                        option
+                        ChoiceOption::new(variant_id(variant), variant_label(variant))
                     }));
                     // Known themes not downloaded yet.
                     options.extend(
@@ -806,6 +1162,19 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                             }),
                     );
                     options
+                },
+                label: |app| {
+                    let inventory = icon_inventory();
+                    let style = app.icon_style_preview_before.unwrap_or(app.state.settings.icon_style);
+                    let active = active_variant_id(app, &inventory).filter(|_| style == IconStyle::Theme);
+                    inventory
+                        .variants
+                        .iter()
+                        .find(|variant| Some(variant_id(variant)) == active)
+                        .map_or_else(
+                            || t(ICON_STYLES.iter().find(|(s, ..)| *s == style).map_or("", |(.., key)| *key)),
+                            |variant| variant_label(variant).into(),
+                        )
                 },
                 current: |app| {
                     let style = app.icon_style_preview_before.unwrap_or(app.state.settings.icon_style);
@@ -864,10 +1233,11 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         SettingDef {
             id: "native-executable-icons",
             category: Category::Appearance,
+            group: "sp_group_icons",
             icon: AtlasIcon::Sparkle,
             title: "settings_native_exec_icons",
-            desc: Some("sp_native_exec_icons_desc"),
-            keywords: "icons iconos exe lnk ico url msi native nativo windows mixed mixto theme tema",
+            desc: None,
+            keywords: "icons iconos exe lnk ico url msi native nativo windows mixed mixto theme tema icones natives programmes",
             control: Control::Toggle {
                 get: |app| app.state.settings.native_executable_icons,
                 set: |app, on| {
@@ -879,209 +1249,62 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                 default: Some(|s| s.native_executable_icons),
             },
         },
-        SettingDef {
-            id: "font-family",
-            category: Category::Appearance,
-            icon: AtlasIcon::TextAa,
-            title: "sp_font_family",
-            desc: Some("sp_font_family_desc"),
-            keywords: "font fuente tipografia typeface family familia letra",
-            control: Control::Choice {
-                options: |app, cx| {
-                    let fonts = app
-                        .settings_font_families
-                        .get_or_insert_with(|| {
-                            let mut names = cx.text_system().all_font_names();
-                            names.sort_by_key(|name| name.to_lowercase());
-                            names.dedup();
-                            std::sync::Arc::new(names.into_iter().map(SharedString::from).collect())
-                        })
-                        .clone();
-                    let recommended = t("sp_recommended");
-                    let mut options: Vec<ChoiceOption> = RECOMMENDED_FONTS
-                        .iter()
-                        .map(|name| {
-                            let label = if *name == ".SystemUIFont" { t("sp_font_system") } else { (*name).into() };
-                            let mut option = ChoiceOption::new(*name, label);
-                            option.detail = Some(recommended.clone());
-                            option.font = Some((*name).into());
-                            option
-                        })
-                        .collect();
-                    options.extend(
-                        fonts
-                            .iter()
-                            .filter(|name| !RECOMMENDED_FONTS.contains(&name.as_ref()) && !name.starts_with('.'))
-                            .map(|name| {
-                                let mut option = ChoiceOption::new(name.clone(), name.clone());
-                                option.font = Some(name.clone());
-                                option
-                            }),
-                    );
-                    options
-                },
-                current: |app| {
-                    app.settings_ui
-                        .preview_before
-                        .clone()
-                        .filter(|_| app.settings_ui.drill.as_ref().is_some_and(|d| d.setting == "font-family"))
-                        .unwrap_or_else(|| app.state.settings.font_family.clone())
-                        .into()
-                },
-                pick: |app, name| {
-                    app.settings_ui.preview_before = None;
-                    app.state.settings.font_family = name.to_string();
-                },
-                preview: Some(|app, name| match name {
-                    Some(name) => {
-                        if app.settings_ui.preview_before.is_none() {
-                            app.settings_ui.preview_before = Some(app.state.settings.font_family.clone());
-                        }
-                        app.state.settings.font_family = name.to_string();
-                    }
-                    None => {
-                        if let Some(before) = app.settings_ui.preview_before.take() {
-                            app.state.settings.font_family = before;
-                        }
-                    }
-                }),
-                default: Some(|s| s.font_family.clone().into()),
-            },
-        },
-        SettingDef {
-            id: "font-size",
-            category: Category::Appearance,
-            icon: AtlasIcon::TextT,
-            title: "sp_font_size",
-            desc: Some("sp_font_size_desc"),
-            keywords: "font size tamaño fuente texto text letra",
-            control: Control::Slider(Slider {
-                min: 10.0,
-                max: 24.0,
-                step: 1.0,
-                unit: Unit::Px,
-                get: |app| app.state.settings.font_size,
-                set: |app, value| app.state.settings.font_size = value,
-                default: Some(|s| s.font_size),
-                live: true,
-            }),
-        },
-        SettingDef {
-            id: "glass-opacity",
-            category: Category::Appearance,
-            icon: AtlasIcon::Drop,
-            title: "settings_glass_opacity",
-            desc: Some("settings_glass_opacity_desc"),
-            keywords: "glass cristal transparency transparencia opacity opacidad blur desenfoque",
-            control: Control::Slider(Slider {
-                min: 0.2,
-                max: 1.0,
-                step: 0.05,
-                unit: Unit::Percent,
-                get: |app| app.state.settings.glass_opacity,
-                set: |app, value| {
-                    app.state.settings.glass_opacity = value;
-                    app.theme_dirty = true;
-                },
-                default: Some(|s| s.glass_opacity),
-                live: true,
-            }),
-        },
-        SettingDef {
-            id: "animations",
-            category: Category::Appearance,
-            icon: AtlasIcon::Sparkle,
-            title: "sp_animations",
-            desc: Some("sp_animations_desc"),
-            keywords: "animations animaciones motion movimiento disable desactivar reduce",
-            control: Control::Toggle {
-                get: |app| !app.state.settings.disable_animations,
-                set: |app, on| app.state.settings.disable_animations = !on,
-                default: Some(|s| !s.disable_animations),
-            },
-        },
-        SettingDef {
-            id: "titlebar",
-            category: Category::Appearance,
-            icon: AtlasIcon::AppWindow,
-            title: "settings_show_titlebar",
-            desc: Some("sp_titlebar_desc"),
-            keywords: "titlebar title bar window barra ventana chrome",
-            control: Control::Toggle {
-                get: |app| app.state.settings.show_titlebar,
-                set: |app, on| app.state.settings.show_titlebar = on,
-                default: Some(|s| s.show_titlebar),
-            },
-        },
-        SettingDef {
-            id: "dim-inactive-panes",
-            category: Category::Appearance,
-            icon: AtlasIcon::SplitHorizontal,
-            title: "settings_dim_inactive_panes",
-            desc: Some("sp_dim_desc"),
-            keywords: "dim inactive pane atenuar panel inactivo focus foco",
-            control: Control::Toggle {
-                get: |app| app.state.settings.dim_inactive_panes,
-                set: |app, on| app.state.settings.dim_inactive_panes = on,
-                default: Some(|s| s.dim_inactive_panes),
-            },
-        },
-        // ── Files & navigation ──────────────────────────────────────────────
+        // ── Files ─────────────────────────────────────────────────────────────────
         SettingDef {
             id: "default-view",
             category: Category::Files,
+            group: "sp_group_display",
             icon: AtlasIcon::Details,
             title: "sp_default_view",
             desc: Some("sp_default_view_desc"),
-            keywords: "view vista details detalles grid iconos list lista miller columnas tree arbol",
+            keywords: "view vista details detalles grid iconos list lista miller columnas tree arbol vue affichage presentation colonnes icones grille arborescence",
             control: Control::Segmented {
-                labels: || VIEW_MODES.iter().map(|(_, key, _)| t(key)).collect(),
+                look: Look::Bar,
+                labels: || VIEW_MODES.iter().map(|(_, key)| t(key)).collect(),
                 icons: &VIEW_ICONS,
-                get: |app| VIEW_MODES.iter().position(|(mode, ..)| *mode == app.state.settings.view_mode).unwrap_or(0),
+                get: |app| position(&VIEW_MODES, &app.state.settings.view_mode),
                 set: |app, idx| {
-                    if let Some((mode, ..)) = VIEW_MODES.get(idx) {
+                    if let Some((mode, _)) = VIEW_MODES.get(idx) {
                         app.state.settings.view_mode = mode.clone();
                     }
                 },
-                default: Some(|s| VIEW_MODES.iter().position(|(mode, ..)| *mode == s.view_mode).unwrap_or(0)),
+                default: Some(|s| position(&VIEW_MODES, &s.view_mode)),
             },
         },
         SettingDef {
             id: "default-sort",
             category: Category::Files,
+            group: "sp_group_display",
             icon: AtlasIcon::SortAscending,
             title: "sp_default_sort",
-            desc: Some("sp_default_sort_desc"),
-            keywords: "sort orden ordenar default defecto name nombre date fecha size tamaño type tipo",
-            control: Control::Segmented {
-                labels: || DEFAULT_SORTS.iter().map(|(key, _)| t(key)).collect(),
-                icons: &[],
-                get: |app| {
+            desc: None,
+            keywords: "sort orden ordenar default defecto name nombre date fecha size tamaño type tipo tri trier ordre nom taille",
+            control: Control::Choice {
+                options: |_, _| {
                     DEFAULT_SORTS
                         .iter()
-                        .position(|(_, sort)| *sort == app.state.settings.default_sort)
-                        .unwrap_or(0)
+                        .map(|(key, _)| ChoiceOption::new(*key, t(key)))
+                        .collect()
                 },
-                set: |app, idx| {
-                    if let Some((_, sort)) = DEFAULT_SORTS.get(idx) {
+                label: |app| t(sort_id(&app.state.settings)),
+                current: |app| sort_id(&app.state.settings).into(),
+                pick: |app, id| {
+                    if let Some((_, sort)) = DEFAULT_SORTS.iter().find(|(key, _)| *key == id) {
                         app.state.settings.default_sort = sort.clone();
                     }
                 },
-                default: Some(|s| {
-                    DEFAULT_SORTS
-                        .iter()
-                        .position(|(_, sort)| *sort == s.default_sort)
-                        .unwrap_or(0)
-                }),
+                preview: None,
+                default: Some(|s| sort_id(s).into()),
             },
         },
         SettingDef {
             id: "show-hidden",
             category: Category::Files,
+            group: "sp_group_display",
             icon: AtlasIcon::Eye,
             title: "sp_show_hidden",
-            desc: Some("sp_show_hidden_desc"),
-            keywords: "hidden ocultos show mostrar dotfiles system sistema",
+            desc: None,
+            keywords: "hidden ocultos show mostrar dotfiles system sistema fichiers caches invisibles masques afficher",
             control: Control::Toggle {
                 get: |app| app.state.settings.show_hidden,
                 set: |app, on| {
@@ -1095,10 +1318,11 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         SettingDef {
             id: "show-folder-sizes",
             category: Category::Files,
+            group: "sp_group_display",
             icon: AtlasIcon::Folder,
             title: "settings_show_folder_sizes",
             desc: Some("sp_show_folder_sizes_desc"),
-            keywords: "folder size tamaño carpetas directories mft usn disk espacio bytes",
+            keywords: "folder size tamaño carpetas directories mft usn disk espacio bytes taille dossiers espace disque",
             control: Control::Toggle {
                 get: |app| app.state.settings.show_folder_sizes,
                 set: |app, on| {
@@ -1113,10 +1337,11 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         SettingDef {
             id: "single-click-folders",
             category: Category::Files,
+            group: "sp_group_navigation",
             icon: AtlasIcon::CursorClick,
             title: "sp_single_click",
-            desc: Some("settings_single_click_folders"),
-            keywords: "single click clic carpetas folders abrir open navigation",
+            desc: Some("sp_single_click_desc"),
+            keywords: "single click clic carpetas folders abrir open navigation simple clic ouvrir dossiers",
             control: Control::Toggle {
                 get: |app| app.state.settings.single_click_folders_only,
                 set: |app, on| {
@@ -1127,32 +1352,13 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             },
         },
         SettingDef {
-            id: "character-keys",
-            category: Category::Files,
-            icon: AtlasIcon::Keyboard,
-            title: "settings_character_keys",
-            desc: Some("sp_character_keys_desc"),
-            keywords: "typing teclear type escribir filter filtro select seleccionar hotkey",
-            control: Control::Segmented {
-                labels: || CHAR_ACTIONS.iter().map(|(_, _, key)| t(key)).collect(),
-                icons: &[],
-                get: |app| CHAR_ACTIONS.iter().position(|(action, ..)| *action == app.state.settings.character_key_action).unwrap_or(0),
-                set: |app, idx| {
-                    if let Some((action, ..)) = CHAR_ACTIONS.get(idx) {
-                        app.state.settings.character_key_action = *action;
-                        app.typed_selection = None;
-                    }
-                },
-                default: Some(|s| CHAR_ACTIONS.iter().position(|(action, ..)| *action == s.character_key_action).unwrap_or(0)),
-            },
-        },
-        SettingDef {
             id: "filter-sticky",
             category: Category::Files,
+            group: "sp_group_navigation",
             icon: AtlasIcon::Funnel,
             title: "settings_filter_sticky",
             desc: None,
-            keywords: "filter filtro sticky persistente keep mantener",
+            keywords: "filter filtro sticky persistente keep mantener filtre garder conserver",
             control: Control::Toggle {
                 get: |app| app.state.settings.filter_sticky,
                 set: |app, on| app.state.settings.filter_sticky = on,
@@ -1160,29 +1366,13 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             },
         },
         SettingDef {
-            id: "vim-mode",
-            category: Category::Files,
-            icon: AtlasIcon::TerminalWindow,
-            title: "sp_vim",
-            desc: Some("sp_vim_desc"),
-            keywords: "vim hjkl keys teclas navigation navegacion",
-            control: Control::Toggle {
-                get: |app| app.state.settings.vim_mode,
-                set: |app, on| {
-                    if app.state.settings.vim_mode != on {
-                        app.process_actions([Action::ToggleVimMode]);
-                    }
-                },
-                default: Some(|s| s.vim_mode),
-            },
-        },
-        SettingDef {
             id: "scroll-smoothness",
             category: Category::Files,
+            group: "sp_group_scroll",
             icon: AtlasIcon::SlidersHorizontal,
             title: "settings_scroll_smoothness",
-            desc: Some("sp_smooth_desc"),
-            keywords: "smooth suave scroll desplazamiento suavidad inercia",
+            desc: None,
+            keywords: "smooth suave scroll desplazamiento suavidad inercia defilement fluide doux inertie",
             control: Control::Slider(Slider {
                 min: 0.0,
                 max: 1.0,
@@ -1197,10 +1387,11 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         SettingDef {
             id: "scroll-overscroll",
             category: Category::Files,
+            group: "sp_group_scroll",
             icon: AtlasIcon::ArrowsVertical,
             title: "settings_scroll_beyond_last",
-            desc: Some("sp_overscroll_desc"),
-            keywords: "overscroll beyond scroll margen ultimo last espacio",
+            desc: None,
+            keywords: "overscroll beyond scroll margen ultimo last espacio defilement marge fin",
             control: Control::Slider(Slider {
                 min: 0.0,
                 max: 0.9,
@@ -1212,16 +1403,17 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                 live: true,
             }),
         },
-        // ── Convert / Actions ring ──────────────────────────────────────────
         SettingDef {
             id: "ring-open",
             category: Category::Files,
+            group: "sp_group_convert",
             icon: AtlasIcon::ArrowsLeftRight,
             title: "sp_ring_open",
-            desc: Some("sp_ring_open_desc"),
-            keywords: "ring anillo convert convertir actions acciones radial menu wheel rueda",
+            desc: None,
+            keywords: "ring anillo convert convertir actions acciones radial menu wheel rueda convertir actions roue",
             control: Control::Segmented {
-                labels: || vec![t("ring_mode_convert"), t("ring_mode_actions")],
+                look: Look::Bar,
+                labels: || vec![t("sp_ring_convert"), t("sp_ring_actions")],
                 icons: &[],
                 get: |app| usize::from(app.state.settings.ring.open_actions),
                 set: |app, idx| app.state.settings.ring.open_actions = idx == 1,
@@ -1231,133 +1423,73 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         SettingDef {
             id: "ring-resize-edge",
             category: Category::Files,
+            group: "sp_group_convert",
             icon: AtlasIcon::Image,
             title: "sp_ring_resize_edge",
             desc: Some("sp_ring_resize_edge_desc"),
-            keywords: "resize redimensionar tamaño size pixels px imagen image ring anillo",
-            control: Control::Segmented {
-                labels: || RING_EDGES.iter().map(|edge| SharedString::from(format!("{edge}"))).collect(),
-                icons: &[],
-                get: |app| RING_EDGES.iter().position(|edge| *edge == app.state.settings.ring.resize_edge).unwrap_or(2),
-                set: |app, idx| {
-                    if let Some(edge) = RING_EDGES.get(idx) {
-                        app.state.settings.ring.resize_edge = *edge;
+            keywords: "resize redimensionar tamaño size pixels px imagen image ring anillo redimensionner taille image",
+            control: Control::Choice {
+                options: |_, _| {
+                    RING_EDGES
+                        .iter()
+                        .map(|edge| ChoiceOption::new(edge.to_string(), Unit::Px.text(*edge as f32)))
+                        .collect()
+                },
+                label: |app| Unit::Px.text(app.state.settings.ring.resize_edge as f32).into(),
+                current: |app| app.state.settings.ring.resize_edge.to_string().into(),
+                pick: |app, edge| {
+                    if let Ok(edge) = edge.parse() {
+                        app.state.settings.ring.resize_edge = edge;
                     }
                 },
-                default: Some(|s| RING_EDGES.iter().position(|edge| *edge == s.ring.resize_edge).unwrap_or(2)),
+                preview: None,
+                default: Some(|s| s.ring.resize_edge.to_string().into()),
             },
         },
         SettingDef {
             id: "ring-quality",
             category: Category::Files,
+            group: "sp_group_convert",
             icon: AtlasIcon::SlidersHorizontal,
             title: "sp_ring_quality",
-            desc: Some("sp_ring_quality_desc"),
-            keywords: "compress comprimir quality calidad jpeg jpg ring anillo",
+            desc: None,
+            keywords: "compress comprimir quality calidad jpeg jpg ring anillo compresser qualite",
             control: Control::Segmented {
+                look: Look::Bar,
                 labels: || RING_QUALITIES.iter().map(|(_, key)| t(key)).collect(),
                 icons: &[],
-                get: |app| RING_QUALITIES.iter().position(|(q, _)| *q == app.state.settings.ring.compress_quality).unwrap_or(1),
+                get: |app| position(&RING_QUALITIES, &app.state.settings.ring.compress_quality),
                 set: |app, idx| {
                     if let Some((quality, _)) = RING_QUALITIES.get(idx) {
                         app.state.settings.ring.compress_quality = *quality;
                     }
                 },
-                default: Some(|s| RING_QUALITIES.iter().position(|(q, _)| *q == s.ring.compress_quality).unwrap_or(1)),
+                default: Some(|s| position(&RING_QUALITIES, &s.ring.compress_quality)),
             },
         },
-        SettingDef {
-            id: "ring-show-resize",
-            category: Category::Files,
-            icon: AtlasIcon::Image,
-            title: "sp_ring_show_resize",
-            desc: Some("sp_ring_show_desc"),
-            keywords: "ring anillo actions acciones show mostrar hide ocultar",
-            control: Control::Toggle {
-                get: |app| app.state.settings.ring.shows("resize"),
-                set: |app, on| app.state.settings.ring.set_shown("resize", on),
-                default: Some(|s| s.ring.shows("resize")),
-            },
-        },
-        SettingDef {
-            id: "ring-show-rotate-right",
-            category: Category::Files,
-            icon: AtlasIcon::ArrowClockwise,
-            title: "sp_ring_show_rotate_right",
-            desc: Some("sp_ring_show_desc"),
-            keywords: "ring anillo actions acciones show mostrar hide ocultar",
-            control: Control::Toggle {
-                get: |app| app.state.settings.ring.shows("rotate-right"),
-                set: |app, on| app.state.settings.ring.set_shown("rotate-right", on),
-                default: Some(|s| s.ring.shows("rotate-right")),
-            },
-        },
-        SettingDef {
-            id: "ring-show-rotate-left",
-            category: Category::Files,
-            icon: AtlasIcon::ArrowCounterClockwise,
-            title: "sp_ring_show_rotate_left",
-            desc: Some("sp_ring_show_desc"),
-            keywords: "ring anillo actions acciones show mostrar hide ocultar",
-            control: Control::Toggle {
-                get: |app| app.state.settings.ring.shows("rotate-left"),
-                set: |app, on| app.state.settings.ring.set_shown("rotate-left", on),
-                default: Some(|s| s.ring.shows("rotate-left")),
-            },
-        },
-        SettingDef {
-            id: "ring-show-strip-metadata",
-            category: Category::Files,
-            icon: AtlasIcon::Tag,
-            title: "sp_ring_show_strip",
-            desc: Some("sp_ring_show_desc"),
-            keywords: "ring anillo actions acciones show mostrar hide ocultar",
-            control: Control::Toggle {
-                get: |app| app.state.settings.ring.shows("strip-metadata"),
-                set: |app, on| app.state.settings.ring.set_shown("strip-metadata", on),
-                default: Some(|s| s.ring.shows("strip-metadata")),
-            },
-        },
-        SettingDef {
-            id: "ring-show-compress",
-            category: Category::Files,
-            icon: AtlasIcon::TrayArrowDown,
-            title: "sp_ring_show_compress",
-            desc: Some("sp_ring_show_desc"),
-            keywords: "ring anillo actions acciones show mostrar hide ocultar",
-            control: Control::Toggle {
-                get: |app| app.state.settings.ring.shows("compress"),
-                set: |app, on| app.state.settings.ring.set_shown("compress", on),
-                default: Some(|s| s.ring.shows("compress")),
-            },
-        },
-        SettingDef {
-            id: "ring-show-compress-pdf",
-            category: Category::Files,
-            icon: AtlasIcon::File,
-            title: "sp_ring_show_compress_pdf",
-            desc: Some("sp_ring_show_desc"),
-            keywords: "ring anillo actions acciones show mostrar hide ocultar",
-            control: Control::Toggle {
-                get: |app| app.state.settings.ring.shows("compress-pdf"),
-                set: |app, on| app.state.settings.ring.set_shown("compress-pdf", on),
-                default: Some(|s| s.ring.shows("compress-pdf")),
-            },
-        },
-        // ── Layout ──────────────────────────────────────────────────────────
+        ring_action!("resize", "ring-show-resize", AtlasIcon::Image, "sp_ring_show_resize"),
+        ring_action!("rotate-right", "ring-show-rotate-right", AtlasIcon::ArrowClockwise, "sp_ring_show_rotate_right"),
+        ring_action!("rotate-left", "ring-show-rotate-left", AtlasIcon::ArrowCounterClockwise, "sp_ring_show_rotate_left"),
+        ring_action!("strip-metadata", "ring-show-strip-metadata", AtlasIcon::Tag, "sp_ring_show_strip"),
+        ring_action!("compress", "ring-show-compress", AtlasIcon::TrayArrowDown, "sp_ring_show_compress"),
+        ring_action!("compress-pdf", "ring-show-compress-pdf", AtlasIcon::File, "sp_ring_show_compress_pdf"),
+        // ── Layout ────────────────────────────────────────────────────────────────
         SettingDef {
             id: "show-sidebar",
             category: Category::Layout,
+            group: "sp_group_sidebar",
             icon: AtlasIcon::SidebarSimple,
             title: "sp_show_sidebar",
             desc: None,
-            keywords: "sidebar barra lateral panel show mostrar",
+            keywords: "sidebar barra lateral panel show mostrar barre laterale afficher masquer",
             control: Control::Toggle {
-                get: |app| app.state.settings.show_sidebar,
+                // Not `sidebar_open()`: a narrow window sets the sidebar aside by itself.
+                get: |app| {
+                    app.state.settings.show_sidebar && !app.state.settings.sidebar_collapsed
+                },
                 set: |app, on| {
-                    if app.state.settings.show_sidebar != on {
-                        app.process_actions([Action::ToggleSidebar]);
-                    }
+                    app.state.settings.show_sidebar = on;
+                    app.state.settings.sidebar_collapsed = false;
                 },
                 default: Some(|s| s.show_sidebar),
             },
@@ -1365,20 +1497,18 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         SettingDef {
             id: "sidebar-width",
             category: Category::Layout,
+            group: "sp_group_sidebar",
             icon: AtlasIcon::ArrowsLeftRight,
             title: "sp_sidebar_width",
             desc: None,
-            keywords: "sidebar width ancho barra lateral",
+            keywords: "sidebar width ancho barra lateral barre laterale largeur",
             control: Control::Slider(Slider {
                 min: 180.0,
                 max: 420.0,
                 step: 10.0,
                 unit: Unit::Px,
                 get: |app| app.state.settings.sidebar_width,
-                set: |app, value| {
-                    app.state.settings.sidebar_width = value;
-                    app.sidebar_width_dirty = true;
-                },
+                set: |app, value| app.state.settings.sidebar_width = value,
                 default: Some(|s| s.sidebar_width),
                 live: true,
             }),
@@ -1386,10 +1516,11 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         SettingDef {
             id: "show-inspector",
             category: Category::Layout,
-            icon: AtlasIcon::Monitor,
+            group: "sp_group_preview",
+            icon: AtlasIcon::SidebarSimpleRight,
             title: "settings_show_inspector",
-            desc: Some("sp_inspector_desc"),
-            keywords: "inspector preview vista previa panel show mostrar",
+            desc: None,
+            keywords: "inspector preview vista previa panel show mostrar apercu volet afficher masquer",
             control: Control::Toggle {
                 get: |app| app.state.settings.show_inspector,
                 set: |app, on| app.state.settings.show_inspector = on,
@@ -1397,33 +1528,13 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             },
         },
         SettingDef {
-            id: "inspector-placement",
-            category: Category::Layout,
-            icon: AtlasIcon::Columns,
-            title: "sp_inspector_placement",
-            desc: Some("sp_inspector_placement_desc"),
-            keywords: "inspector placement global tab pestaña ubicacion posicion",
-            control: Control::Segmented {
-                labels: || vec![t("settings_placement_global"), t("settings_placement_tab")],
-                icons: &[],
-                get: |app| usize::from(app.state.settings.inspector_placement == InspectorPlacement::ActiveTab),
-                set: |app, idx| {
-                    app.state.settings.inspector_placement = if idx == 0 {
-                        InspectorPlacement::Global
-                    } else {
-                        InspectorPlacement::ActiveTab
-                    };
-                },
-                default: Some(|s| usize::from(s.inspector_placement == InspectorPlacement::ActiveTab)),
-            },
-        },
-        SettingDef {
             id: "inspector-width",
             category: Category::Layout,
+            group: "sp_group_preview",
             icon: AtlasIcon::SplitVertical,
             title: "sp_inspector_width",
             desc: None,
-            keywords: "inspector width ancho preview panel",
+            keywords: "inspector width ancho preview panel apercu volet largeur",
             control: Control::Slider(Slider {
                 min: 180.0,
                 max: 2000.0,
@@ -1438,10 +1549,11 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         SettingDef {
             id: "thumbnail-size",
             category: Category::Layout,
+            group: "sp_group_icon_view",
             icon: AtlasIcon::Image,
             title: "sp_thumbnail_size",
-            desc: None,
-            keywords: "thumbnail thumb miniatura size tamaño grid iconos",
+            desc: Some("sp_thumbnail_size_desc"),
+            keywords: "thumbnail thumb miniatura size tamaño grid iconos vignettes miniatures taille icones",
             control: Control::Slider(Slider {
                 min: 64.0,
                 max: 256.0,
@@ -1456,10 +1568,11 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         SettingDef {
             id: "grid-spacing",
             category: Category::Layout,
+            group: "sp_group_icon_view",
             icon: AtlasIcon::Grid,
             title: "settings_grid_spacing",
             desc: None,
-            keywords: "grid spacing espaciado gap cuadricula separacion",
+            keywords: "grid spacing espaciado gap cuadricula separacion espacement grille ecart icones",
             control: Control::Slider(Slider {
                 min: 4.0,
                 max: 48.0,
@@ -1471,14 +1584,43 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                 live: true,
             }),
         },
-        // ── Performance ─────────────────────────────────────────────────────
+        SettingDef {
+            id: "titlebar",
+            category: Category::Layout,
+            group: "sp_group_window",
+            icon: AtlasIcon::AppWindow,
+            title: "settings_show_titlebar",
+            desc: None,
+            keywords: "titlebar title bar window barra ventana chrome barre titre fenetre",
+            control: Control::Toggle {
+                get: |app| app.state.settings.show_titlebar,
+                set: |app, on| app.state.settings.show_titlebar = on,
+                default: Some(|s| s.show_titlebar),
+            },
+        },
+        SettingDef {
+            id: "dim-inactive-panes",
+            category: Category::Layout,
+            group: "sp_group_window",
+            icon: AtlasIcon::SplitHorizontal,
+            title: "settings_dim_inactive_panes",
+            desc: None,
+            keywords: "dim inactive pane atenuar panel inactivo focus foco attenuer volet inactif",
+            control: Control::Toggle {
+                get: |app| app.state.settings.dim_inactive_panes,
+                set: |app, on| app.state.settings.dim_inactive_panes = on,
+                default: Some(|s| s.dim_inactive_panes),
+            },
+        },
+        // ── Performance ───────────────────────────────────────────────────────────
         SettingDef {
             id: "eco-mode",
             category: Category::Performance,
+            group: "sp_group_memory",
             icon: AtlasIcon::Leaf,
             title: "sp_eco",
             desc: Some("sp_eco_desc"),
-            keywords: "eco ram memory memoria ahorro inactive inactivo",
+            keywords: "eco ram memory memoria ahorro inactive inactivo memoire economie",
             control: Control::Toggle {
                 get: |app| app.state.settings.eco_mode,
                 set: |app, on| app.state.settings.eco_mode = on,
@@ -1486,29 +1628,13 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             },
         },
         SettingDef {
-            id: "goto-extended-index",
-            category: Category::Performance,
-            icon: AtlasIcon::Search,
-            title: "sp_goto_index",
-            desc: Some("sp_goto_index_desc"),
-            keywords: "index indexar goto ir wsl drives discos search buscar",
-            control: Control::Toggle {
-                get: App::goto_extended_index,
-                set: |app, on| {
-                    if app.goto_extended_index() != on {
-                        app.set_goto_extended_index(on);
-                    }
-                },
-                default: None,
-            },
-        },
-        SettingDef {
             id: "thumbnail-cache",
             category: Category::Performance,
+            group: "sp_group_memory",
             icon: AtlasIcon::HardDrive,
             title: "sp_thumb_cache",
             desc: Some("sp_thumb_cache_desc"),
-            keywords: "thumbnail cache cache miniaturas memoria memory gpu",
+            keywords: "thumbnail cache cache miniaturas memoria memory gpu vignettes miniatures memoire",
             control: Control::Slider(Slider {
                 min: 32.0,
                 max: 1024.0,
@@ -1522,25 +1648,45 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                 live: true,
             }),
         },
+        SettingDef {
+            id: "goto-extended-index",
+            category: Category::Performance,
+            group: "sp_group_search",
+            icon: AtlasIcon::Search,
+            title: "sp_goto_index",
+            desc: Some("sp_goto_index_desc"),
+            keywords: "index indexar goto ir wsl drives discos search buscar indexer rechercher disques",
+            control: Control::Toggle {
+                get: App::goto_extended_index,
+                set: |app, on| {
+                    if app.goto_extended_index() != on {
+                        app.set_goto_extended_index(on);
+                    }
+                },
+                default: None,
+            },
+        },
         // ── About ───────────────────────────────────────────────────────────
         SettingDef {
             id: "version",
             category: Category::About,
+            group: "",
             icon: AtlasIcon::Info,
             title: "sp_version",
             desc: None,
-            keywords: "about acerca version versión atlas",
+            keywords: "about acerca version versión atlas a propos numero",
             control: Control::Info {
-                value: |_| format!("Atlas {}", atlas_core::update::APP_VERSION).into(),
+                value: |_| atlas_core::update::APP_VERSION.into(),
             },
         },
         SettingDef {
             id: "guide",
             category: Category::About,
+            group: "",
             icon: AtlasIcon::Lifebuoy,
-            title: "guide_open_link",
+            title: "cmd_sys_guide_title",
             desc: None,
-            keywords: "guide guia help ayuda tutorial",
+            keywords: "guide guia help ayuda tutorial aide tutoriel",
             control: Control::Action {
                 run: |app| {
                     app.close_settings_state();
@@ -1549,118 +1695,45 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                 external: false,
             },
         },
-        link!("changelog", AtlasIcon::Sparkle, "settings_changelog", None, "changelog novedades release notas", atlas_core::update::RELEASES_URL),
-        link!("community", AtlasIcon::DiscordLogo, "sp_community", Some("sp_community_desc"), "discord community comunidad support soporte", "https://discord.gg/aeAvQ27bgG"),
-        link!("website", AtlasIcon::GlobeSimple, "sp_website", None, "website web sitio", "https://atlasfm.modhyt.org/"),
-        link!("source", AtlasIcon::GitBranch, "sp_source", None, "source code codigo fuente github", atlas_core::update::SOURCE_URL),
-        link!("licenses", AtlasIcon::TextFile, "sp_licenses", None, "licenses licencias third party terceros notices", crate::ui::overlays::legal::NOTICES_URL),
-        link!("privacy", AtlasIcon::Lock, "sp_privacy", None, "privacy privacidad policy politica", "https://atlasfm.modhyt.org/privacy-policy"),
-        link!("terms", AtlasIcon::TextFile, "sp_terms", None, "terms terminos service servicio", "https://atlasfm.modhyt.org/terms-of-service"),
-        link!("winfsp", AtlasIcon::HardDrives, "sp_winfsp", Some("sp_winfsp_desc"), "winfsp file system proxy", "https://github.com/winfsp/winfsp"),
-        link!("icons8", AtlasIcon::Image, "sp_icons8", Some("settings_icons_by"), "icons iconos icons8 credits creditos", "https://icons8.com"),
+        link!("", "changelog", AtlasIcon::Sparkle, "settings_changelog", None, "changelog novedades release notas", atlas_core::update::RELEASES_URL),
+        link!("", "community", AtlasIcon::DiscordLogo, "sp_community", Some("sp_community_desc"), "discord community comunidad support soporte", "https://discord.gg/aeAvQ27bgG"),
+        link!("", "website", AtlasIcon::GlobeSimple, "sp_website", None, "website web sitio", "https://atlasfm.modhyt.org/"),
+        link!("", "source", AtlasIcon::GitBranch, "sp_source", None, "source code codigo fuente github", atlas_core::update::SOURCE_URL),
+        link!("sp_group_legal", "licenses", AtlasIcon::TextFile, "sp_licenses", None, "licenses licencias third party terceros notices", crate::ui::overlays::legal::NOTICES_URL),
+        link!("sp_group_legal", "privacy", AtlasIcon::Lock, "sp_privacy", None, "privacy privacidad policy politica", "https://atlasfm.modhyt.org/privacy-policy"),
+        link!("sp_group_legal", "terms", AtlasIcon::TextFile, "sp_terms", None, "terms terminos service servicio", "https://atlasfm.modhyt.org/terms-of-service"),
+        link!("sp_group_credits", "winfsp", AtlasIcon::HardDrives, "sp_winfsp", Some("sp_winfsp_desc"), "winfsp file system proxy", "https://github.com/winfsp/winfsp"),
+        link!("sp_group_credits", "icons8", AtlasIcon::Image, "sp_icons8", Some("settings_icons_by"), "icons iconos icons8 credits creditos", "https://icons8.com"),
     ];
+    // A packaged install is registered by its package, not by a switch.
     #[cfg(windows)]
-    {
-        list.insert(
-            2,
-            SettingDef {
-                id: "win-e",
-                category: Category::General,
-                icon: AtlasIcon::Keyboard,
-                title: "settings_win_e",
-                desc: Some("sp_win_e_desc"),
-                keywords: "win+e explorer explorador default predeterminado windows file manager",
-                control: Control::Toggle {
-                    get: |app| app.win_e_enabled,
-                    set: |app, on| {
-                        if app.win_e_enabled == on {
-                            return;
-                        }
-                        match atlas_win_space::integration::set_win_e_enabled(on) {
-                            Ok(()) => app.win_e_enabled = on,
-                            Err(error) => app.toast_error(
-                                rust_i18n::t!("settings_win_e_error", error = error.to_string())
-                                    .into_owned(),
-                            ),
-                        }
-                    },
-                    default: None,
-                },
-            },
-        );
-        if !atlas_win_space::integration::is_packaged() {
-            list.insert(
-                3,
-                SettingDef {
-                    id: "default-folder-handler",
-                    category: Category::General,
-                    icon: AtlasIcon::Folder,
-                    title: "settings_default_folder_handler",
-                    desc: Some("sp_default_folder_handler_desc"),
-                    keywords: "default file manager folders open predeterminado carpetas explorer explorador windows",
-                    control: Control::Toggle {
-                        get: |app| app.default_folder_enabled,
-                        set: |app, on| {
-                            if app.default_folder_enabled == on {
-                                return;
-                            }
-                            match atlas_win_space::integration::set_default_folder_handler_enabled(
-                                on,
-                            ) {
-                                Ok(()) => app.default_folder_enabled = on,
-                                Err(error) => app.toast_error(
-                                    rust_i18n::t!(
-                                        "settings_default_folder_handler_error",
-                                        error = error.to_string()
-                                    )
-                                    .into_owned(),
-                                ),
-                            }
-                        },
-                        default: None,
-                    },
-                },
-            );
-        }
-    }
-    #[cfg(target_os = "linux")]
-    list.insert(
-        2,
-        SettingDef {
-            id: "default-file-manager",
-            category: Category::General,
-            icon: AtlasIcon::Folder,
-            title: "settings_default_fm",
-            desc: Some("sp_default_fm_desc"),
-            keywords: "default file manager folders open predeterminado nautilus dolphin xdg mime",
-            control: Control::Toggle {
-                get: |app| app.win_e_enabled,
-                set: |app, on| {
-                    if app.win_e_enabled == on {
-                        return;
-                    }
-                    match atlas_core::fs::default_file_manager::set_default(on) {
-                        Ok(()) => app.win_e_enabled = on,
-                        Err(error) => app.toast_error(
-                            rust_i18n::t!("settings_default_fm_error", error = error.to_string())
-                                .into_owned(),
-                        ),
-                    }
-                },
-                default: None,
-            },
-        },
-    );
+    let list = list
+        .into_iter()
+        .filter(|def| {
+            def.id != "default-folder-handler" || !atlas_win_space::integration::is_packaged()
+        })
+        .collect();
     list
 });
 
 impl App {
     /// Persist settings and snapshot the per-profile workspace knobs. The single
-    /// write path for every settings mutation.
+    /// write path for every settings mutation; the disk is reached off this thread.
     pub(crate) fn commit_settings(&mut self) {
         self.state.profiles.active_mut().workspace = self.state.settings.workspace();
         atlas_core::util::config::save_profiles(&self.state.profiles);
         atlas_core::util::config::save_settings(&self.state.settings);
+    }
+
+    /// Open the sheet on a page, on one of its settings if `focus_id` names it.
+    pub(crate) fn open_settings(&mut self, category: Category, focus_id: Option<&'static str>) {
+        self.settings_cancel_drill();
+        self.settings_ui = SettingsUi {
+            category,
+            focus_id,
+            ..SettingsUi::default()
+        };
+        self.state.overlay.show_settings = true;
     }
 
     /// Close the settings overlay without needing a window (actions, links).
@@ -1670,13 +1743,12 @@ impl App {
         self.cancel_command_shortcut_capture();
         self.commit_settings();
         self.state.overlay.show_settings = false;
-        self.settings_input = None;
         self.settings_ui = SettingsUi::default();
     }
 
-    /// Revert the open picker's live preview and leave it (no input reset).
+    /// Revert the open picker's live preview and leave it.
     pub(crate) fn settings_cancel_drill(&mut self) {
-        let Some(drill) = self.settings_ui.drill.take() else {
+        let Some(drill) = &self.settings_ui.drill else {
             return;
         };
         if let Some(Control::Choice {
@@ -1686,6 +1758,25 @@ impl App {
         {
             preview(self, None);
         }
+        self.settings_ui.drill = None;
+    }
+
+    /// What `setting` was before the open list began to preview other values.
+    fn previewing(&self, setting: &str) -> Option<String> {
+        let ui = &self.settings_ui;
+        ui.preview_before
+            .clone()
+            .filter(|_| ui.drill.as_ref().is_some_and(|d| d.setting == setting))
+    }
+
+    pub(crate) fn accent_is_custom(&self) -> bool {
+        accent_index(self) > ACCENTS.len()
+    }
+
+    /// The theme in use has no light or dark counterpart.
+    fn theme_has_one_look(&self) -> bool {
+        let name = committed_theme(self);
+        paired_theme(name, true) == paired_theme(name, false)
     }
 }
 
@@ -1710,26 +1801,45 @@ mod tests {
         let before = ids.len();
         ids.dedup();
         assert_eq!(before, ids.len(), "duplicate setting id");
-        rust_i18n::set_locale("en");
-        for def in SETTINGS.iter() {
-            assert_ne!(
-                def.title().as_ref(),
-                def.title,
-                "missing en title for {}",
-                def.id
-            );
-            if let Some(key) = def.desc {
-                assert_ne!(
-                    rust_i18n::t!(key).as_ref(),
-                    key,
-                    "missing en desc for {}",
-                    def.id
+        // Looked up through `_rust_i18n_try_translate`, a missing key would fall back
+        // to English and hide the hole.
+        for locale in ["en", "fr"] {
+            let known = |key: &str| {
+                assert!(
+                    crate::_rust_i18n_try_translate(locale, key).is_some(),
+                    "{locale} lacks {key}"
                 );
+            };
+            for def in SETTINGS.iter() {
+                known(def.title);
+                def.desc.map(known);
+                if def.group.starts_with("sp_group_") {
+                    known(def.group);
+                }
+            }
+            for (_, key) in ACCENTS {
+                known(key);
+            }
+            for (key, _) in DEFAULT_SORTS {
+                known(key);
             }
         }
         for category in Category::ALL {
             assert!(!category.title().starts_with("sp_"));
         }
+        // What a French speaker types finds the setting, accents or not.
+        for (query, id) in [
+            ("transparence", "glass-opacity"),
+            ("fichiers cachés", "show-hidden"),
+            ("démarrage", "autosave-session"),
+            ("vignettes", "thumbnail-size"),
+            ("agrandir", "zoom"),
+            ("foncé", "appearance"),
+        ] {
+            assert!(find(id).unwrap().words_match(query), "{query}");
+        }
+        rust_i18n::set_locale("en");
+        assert_eq!(Unit::Percent.text(0.45), "45%");
     }
 
     #[test]
@@ -1747,7 +1857,24 @@ mod tests {
         assert!((slider.snap(0.47) - 0.45).abs() < 1e-4);
         assert!((slider.snap(3.0) - 1.0).abs() < 1e-4);
         assert!((slider.snap(-1.0) - 0.2).abs() < 1e-4);
-        assert_eq!(slider.format(0.45), "45%");
         assert!((slider.fraction(0.6) - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_last_of_many_changes_reaches_the_disk() {
+        use atlas_core::util::config;
+        let dir = std::env::temp_dir().join(format!("atlas-settings-{}", std::process::id()));
+        std::env::set_var("ATLAS_CONFIG_DIR", &dir);
+        let mut settings = Settings::default();
+        for width in 200..260 {
+            settings.sidebar_width = width as f32;
+            config::save_settings(&settings);
+        }
+        config::flush();
+        let json = std::fs::read(dir.join("settings.json")).unwrap();
+        let saved: Settings = serde_json::from_slice(&json).unwrap();
+        assert!((saved.sidebar_width - 259.0).abs() < 1e-4);
+        std::env::remove_var("ATLAS_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

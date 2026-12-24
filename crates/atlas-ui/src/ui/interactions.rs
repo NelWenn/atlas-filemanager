@@ -106,12 +106,6 @@ impl App {
         true
     }
 
-    pub(crate) fn pane_view_slider_value(&self, pane_id: TabId) -> f32 {
-        self.tab_data_for(pane_id).map_or(0.0, |pane| {
-            Self::slider_value_for_view(&pane.view_mode, pane.thumbnail_size)
-        })
-    }
-
     pub(crate) fn slider_value_for_view(mode: &ViewMode, thumbnail_size: f32) -> f32 {
         match mode {
             ViewMode::Details => 0.0,
@@ -180,6 +174,7 @@ impl App {
             return false;
         }
 
+        self.forget_hover();
         self.activate_tab(pane_id);
         {
             use gpui_component::scroll::ScrollbarHandle as _;
@@ -233,51 +228,12 @@ impl App {
             return false;
         }
 
+        self.forget_hover();
         self.activate_tab(pane_id);
         self.dirty_panes.insert(pane_id);
         self.save_folder_view_pref(folder_pref_write);
         self.reload_flat_entries_if_needed(pane_id, &ViewMode::Grid);
         true
-    }
-
-    /// Show `mode` in the focused pane without persisting a folder preference.
-    pub(crate) fn preview_pane_view(&mut self, mode: ViewMode) {
-        let pane_id = self.state.focused_tile;
-        #[cfg(feature = "provider-host")]
-        if matches!(mode, ViewMode::Tree | ViewMode::Miller)
-            && self.tab_data_for(pane_id).is_some_and(|pane| {
-                matches!(
-                    pane.location,
-                    atlas_model::location::Location::Remote { .. }
-                )
-            })
-        {
-            return;
-        }
-        let Some(Tile::Pane(pane)) = self.state.pane_tree.tiles.get_mut(pane_id) else {
-            return;
-        };
-        if self.view_preview_before.is_none() {
-            self.view_preview_before = Some((pane_id, pane.view_mode.clone()));
-        }
-        if pane.view_mode != mode {
-            pane.view_mode = mode.clone();
-            self.dirty_panes.insert(pane_id);
-            self.reload_flat_entries_if_needed(pane_id, &mode);
-        }
-    }
-
-    pub(crate) fn restore_pane_view_preview(&mut self) {
-        let Some((pane_id, mode)) = self.view_preview_before.take() else {
-            return;
-        };
-        if let Some(Tile::Pane(pane)) = self.state.pane_tree.tiles.get_mut(pane_id) {
-            if pane.view_mode != mode {
-                pane.view_mode = mode.clone();
-                self.dirty_panes.insert(pane_id);
-                self.reload_flat_entries_if_needed(pane_id, &mode);
-            }
-        }
     }
 
     pub(crate) fn preview_icon_style(&mut self, style: atlas_model::settings::IconStyle) {
@@ -446,16 +402,6 @@ impl App {
             .and_then(|model| model.hit_entry(pos))
     }
 
-    pub(crate) fn details_contains_point(
-        &self,
-        pane: TabId,
-        pos: gpui::Point<gpui::Pixels>,
-    ) -> bool {
-        self.details_hit
-            .get(&pane)
-            .is_some_and(|model| model.bounds.contains(&pos))
-    }
-
     fn details_press_outside_name(&self, pane: TabId, pos: gpui::Point<gpui::Pixels>) -> bool {
         self.tab_data_for(pane)
             .is_some_and(|tab| tab.view_mode == ViewMode::Details)
@@ -471,14 +417,6 @@ impl App {
             .tab_states
             .get(&pane)
             .is_some_and(|ts| ts.selection.selected.contains(&entry_idx))
-    }
-
-    pub(crate) fn details_hover_at(
-        &mut self,
-        pane: TabId,
-        pos: gpui::Point<gpui::Pixels>,
-    ) -> Option<(TabId, usize)> {
-        self.details_entry_at(pane, pos).map(|idx| (pane, idx))
     }
 
     pub(crate) fn details_left_mouse_down(
@@ -771,8 +709,8 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.activate_tab(pane);
         if let Some(entry_idx) = entry_idx {
-            self.activate_tab(pane);
             let paths = self.select_context_menu_paths(pane, entry_idx);
             self.open_ctx_menu(paths, pos, window, cx);
             cx.notify();
@@ -842,12 +780,13 @@ impl App {
                     let cols = model.cols.max(1);
                     return (cols, count.div_ceil(cols));
                 }
-                let thumb = td.thumbnail_size;
-                let gap = self.state.settings.grid_spacing.clamp(4.0, 48.0);
-                let pad = (gap * 0.75).round().max(4.0);
-                let pane_w = ts.last_pane_width.max(thumb + 1.0);
-                let inner = (pane_w - 2.0 * pad).max(thumb);
-                let cols = (((inner + gap) / (thumb + gap)).floor() as usize).max(1);
+                let cols = crate::ui::views::grid_dg::GridLayout::new(
+                    ts.last_pane_width,
+                    td.thumbnail_size,
+                    self.state.settings.grid_spacing,
+                    self.state.settings.global_zoom,
+                )
+                .cols;
                 (cols, count.div_ceil(cols))
             }
             // Column-major (Explorer) List: the vertical step is always one item;
@@ -1093,13 +1032,19 @@ impl App {
             }
             if mode == ViewMode::Tree {
                 let row_h = crate::ui::views::tree_dg::TREE_ROW_H * zoom;
+                let top = crate::ui::views::tree_dg::TREE_TOP * zoom;
                 let count = self
                     .state
                     .tab_states
                     .get(&pane)
                     .map_or(0, |ts| ts.visible_tree_rows_snapshot().len());
                 if rr > 0.0 {
-                    hits.extend(selection_geometry::row_span(rt, rb, row_h, count));
+                    hits.extend(selection_geometry::row_span(
+                        rt - top,
+                        rb - top,
+                        row_h,
+                        count,
+                    ));
                 }
                 return hits;
             }
@@ -1119,46 +1064,21 @@ impl App {
                 );
             }
             ViewMode::Grid => {
-                let gap = self.state.settings.grid_spacing.clamp(4.0, 48.0) * zoom;
-                let pad = (self.state.settings.grid_spacing.clamp(4.0, 48.0) * 0.75)
-                    .round()
-                    .max(4.0)
-                    * zoom;
-                let thumb = thumbnail_size * zoom;
-                let cell_h = thumb * crate::ui::views::grid_dg::GRID_ICON_AREA
-                    + crate::ui::views::grid_dg::GRID_LABEL_H * zoom;
-                let pane_w = ts.last_pane_width.max(thumb + 1.0);
-                let inner = (pane_w - 2.0 * pad).max(thumb);
-                let cols = (((inner + gap) / (thumb + gap)).floor() as usize).max(1);
+                let grid = crate::ui::views::grid_dg::GridLayout::new(
+                    ts.last_pane_width,
+                    thumbnail_size,
+                    self.state.settings.grid_spacing,
+                    zoom,
+                );
                 for (pos, idx) in visible.iter().copied().enumerate() {
-                    let row = pos / cols;
-                    let col = pos % cols;
-                    let left = pad + col as f32 * (thumb + gap);
-                    let top = pad + row as f32 * (cell_h + gap);
-                    if rl < left + thumb && left < rr && rt < top + cell_h && top < rb {
+                    let (left, top) = grid.origin(pos);
+                    if rl < left + grid.cell_w && left < rr && rt < top + grid.cell_h && top < rb {
                         hits.insert(idx);
                     }
                 }
             }
-            ViewMode::List => {
-                let cell_w = 220.0 * zoom;
-                let gap = 6.0 * zoom;
-                let stride = cell_w + gap;
-                let avail = (ts.last_pane_width - 16.0 * zoom).max(stride);
-                let cols = ((avail / stride).floor() as usize).max(1);
-                let row_h = 24.0 * zoom;
-                for (pos, idx) in visible.iter().copied().enumerate() {
-                    let row = pos / cols;
-                    let col = pos % cols;
-                    let left = 8.0 * zoom + col as f32 * stride;
-                    let top = row as f32 * row_h;
-                    if rl < left + cell_w && left < rr && rt < top + row_h && top < rb {
-                        hits.insert(idx);
-                    }
-                }
-            }
-            ViewMode::Miller => {}
-            ViewMode::Tree => {}
+            // The list answers with its hit model, once painted.
+            ViewMode::List | ViewMode::Miller | ViewMode::Tree => {}
         }
         hits
     }
@@ -1171,20 +1091,15 @@ impl App {
         rb: f32,
     ) -> std::collections::HashSet<usize> {
         let mut hits = std::collections::HashSet::new();
-        let row_h = self
-            .miller_row_rects
-            .borrow()
-            .get(&(pane, column))
-            .and_then(|rects| rects.first())
-            .map_or(24.0 * self.state.settings.global_zoom, |(_, bounds)| {
-                f32::from(bounds.size.height)
-            });
+        let zoom = self.state.settings.global_zoom;
+        let row_h = crate::ui::views::miller_dg::MILLER_ROW_H * zoom;
+        let top = crate::ui::views::miller_dg::MILLER_TOP * zoom;
         let Some(state) = self.state.tab_states.get(&pane) else {
             return hits;
         };
         let visible = state.miller_visible_indices(column);
         hits.extend(
-            visible[selection_geometry::row_span(rt, rb, row_h, visible.len())]
+            visible[selection_geometry::row_span(rt - top, rb - top, row_h, visible.len())]
                 .iter()
                 .copied(),
         );
@@ -1430,14 +1345,21 @@ impl App {
             return false;
         };
 
-        let fallback_gap = self.state.settings.grid_spacing.clamp(4.0, 48.0);
-        let fallback_pad = (fallback_gap * 0.75).round().max(4.0);
-        let fallback_h = pane_data.thumbnail_size * crate::ui::views::grid_dg::GRID_ICON_AREA
-            + crate::ui::views::grid_dg::GRID_LABEL_H;
-        // Hit geometry is measured in the same zoom-scaled pixels as the
-        // viewport. Recomputing unscaled dimensions can scroll a visible edit away.
-        let (pad, row_pitch, row_h) = self.grid_hit.get(&pane).map_or(
-            (fallback_pad, fallback_h + fallback_gap, fallback_h),
+        // The painted geometry when there is one: recomputing it can scroll an edited
+        // name out of view.
+        let (pad, row_pitch, row_h) = self.grid_hit.get(&pane).map_or_else(
+            || {
+                let grid = crate::ui::views::grid_dg::GridLayout::new(
+                    self.state
+                        .tab_states
+                        .get(&pane)
+                        .map_or(0.0, |ts| ts.last_pane_width),
+                    pane_data.thumbnail_size,
+                    self.state.settings.grid_spacing,
+                    self.state.settings.global_zoom,
+                );
+                (grid.pad_y, grid.pitch_y(), grid.cell_h)
+            },
             |model| (model.pad_y, model.pitch_y, model.cell_h),
         );
         let gap = (row_pitch - row_h).max(0.0);
@@ -1457,7 +1379,7 @@ impl App {
             return false;
         }
 
-        let clearance = crate::ui::chrome::FLOATING_CHROME_BOTTOM_CLEARANCE;
+        let clearance = crate::ui::kit::LIST_BOTTOM;
         let row_top = pad + bands.row_top(row, row_pitch);
         let row_bottom = row_top + row_h;
         let content_h = pad * 2.0 + row_count as f32 * row_pitch - gap + bands.total() + clearance;
@@ -1519,7 +1441,7 @@ impl App {
             return false;
         }
 
-        let clearance = crate::ui::chrome::FLOATING_CHROME_BOTTOM_CLEARANCE;
+        let clearance = crate::ui::kit::LIST_BOTTOM;
         let row_top = row as f32 * row_pitch;
         let row_bottom = row_top + row_pitch;
         let content_h = row_count as f32 * row_pitch + clearance;
@@ -1631,163 +1553,38 @@ impl App {
         }
     }
 
-    /// Selected, renamable files of `pane` in display order (empty below 2).
-    pub(crate) fn selected_rename_paths(
-        &self,
+    /// Selected, renamable files of `pane` in display order.
+    pub(crate) fn selected_rename_files(
+        &mut self,
         pane: TabId,
-        visible: &[usize],
-    ) -> Vec<std::path::PathBuf> {
+    ) -> Vec<(std::path::PathBuf, atlas_model::file_entry::FileKind)> {
+        let mode = self
+            .tab_data_for(pane)
+            .map(|tab| tab.view_mode.clone())
+            .unwrap_or_default();
+        let visible = self.flat_visible_indices(pane);
         let Some(ts) = self.state.tab_states.get(&pane) else {
             return Vec::new();
         };
-        let paths: Vec<_> = visible
-            .iter()
-            .filter(|i| ts.selection.selected.contains(i))
-            .filter_map(|&i| ts.entries.get(i))
-            .filter(|e| e.archive_root().is_none())
-            .map(|e| e.path())
-            .collect();
-        if paths.len() < 2 {
-            Vec::new()
+        let selected = if matches!(mode, ViewMode::Miller | ViewMode::Tree) {
+            ts.selected_entries(&mode)
         } else {
-            paths
-        }
-    }
-
-    /// Keep the other selected names in lockstep with the rename input.
-    pub(crate) fn sync_batch_from_input(&mut self, cx: &mut Context<Self>) {
-        let (Some(edit), Some(batch)) =
-            (self.rename_edit.as_ref(), self.state.batch_rename.as_mut())
-        else {
-            return;
+            visible
+                .iter()
+                .filter(|i| ts.selection.selected.contains(i))
+                .filter_map(|&i| ts.entries.get(i))
+                .collect()
         };
-        let input = edit.input.read(cx);
-        let text = input.value().to_string();
-        let cursor = input.cursor().min(text.len());
-        let col = text.get(..cursor).map_or(0, |t| t.chars().count());
-        let pane = edit.pane;
-        // Selection covering exactly `0..caret` (stem selected on rename start) is
-        // mirrored on every line; any other selection shows only carets.
-        let range = input.selected_range();
-        let select_to_caret = range.start == 0 && range.end > 0 && range.end == cursor;
-        let moved = batch.apply_primary(&text, col);
-        let selection_changed = batch.set_select_to_caret(select_to_caret);
-        if moved || selection_changed {
-            self.batch_blink_origin = std::time::Instant::now();
-            self.batch_blink_visible = true;
-            self.notify_pane(pane, cx);
-        }
-    }
-
-    /// Write the primary line (after a token command) back into the real input.
-    pub(crate) fn push_batch_to_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(edit), Some(batch)) =
-            (self.rename_edit.as_ref(), self.state.batch_rename.as_ref())
-        else {
-            return;
-        };
-        let Some(text) = batch.multi_lines.get(batch.primary).cloned() else {
-            return;
-        };
-        let col = batch.cursor_pos as u32;
-        let pane = edit.pane;
-        edit.input.update(cx, |state, cx| {
-            state.set_value(text, window, cx);
-            state.set_cursor_position(gpui_component::input::Position::new(0, col), window, cx);
-        });
-        self.notify_pane(pane, cx);
-    }
-
-    /// `#`, Alt+N, Alt+D, Tab while a multi-file rename is live. True if handled.
-    pub(crate) fn batch_rename_key(
-        &mut self,
-        key: &str,
-        alt: bool,
-        shift: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(batch) = self.state.batch_rename.as_mut() else {
-            return false;
-        };
-        match (key, alt) {
-            ("n", true) => {
-                batch.renumber(1);
-            }
-            ("d", true) => {
-                batch.normalize_dates();
-            }
-            ("#", _) => {
-                let pad = if batch.files.len() >= 100 { 3 } else { 2 };
-                batch.insert_counter(pad);
-            }
-            ("tab", _) => batch.jump_boundary(!shift),
-            _ => return false,
-        }
-        self.push_batch_to_input(window, cx);
-        true
-    }
-
-    fn commit_batch_rename(&mut self, cx: &mut Context<Self>) -> bool {
-        let count = self
-            .state
-            .batch_rename
-            .as_ref()
-            .map_or(0, |batch| batch.files.len());
-        // This also protects the remote path, which dispatches individual actions.
-        if !self.allow_edition_action(atlas_model::edition::Feature::BatchRename, count) {
-            cx.notify();
-            return false;
-        }
-        self.sync_batch_from_input(cx);
-        let Some(batch) = self.state.batch_rename.as_ref() else {
-            return false;
-        };
-        if batch.has_blocking_issues() {
-            self.toast_error(rust_i18n::t!("batch_inline_conflict").to_string());
-            cx.notify();
-            return false;
-        }
-        let actions = self.batch_rename_actions();
-        // Selection must follow the files to their new names (every selected row,
-        // renamed or not), not just whichever one the caret was in.
-        let new_paths: Vec<std::path::PathBuf> = batch
-            .files
-            .iter()
-            .zip(&batch.previews)
-            .filter_map(|(path, name)| path.parent().map(|parent| parent.join(name)))
-            .collect();
-        if let Some(edit) = self.rename_edit.take() {
-            self.notify_pane(edit.pane, cx);
-            if !actions.is_empty() {
-                self.pending_batch_select = Some((edit.pane, new_paths, std::time::Instant::now()));
-            }
-        }
-        self.close_batch_rename();
-        if !actions.is_empty() {
-            #[cfg(feature = "provider-host")]
-            let remote = self.focused_remote_tab().is_some();
-            #[cfg(not(feature = "provider-host"))]
-            let remote = false;
-            if remote {
-                self.process_actions(actions);
-            } else {
-                let pairs = actions
-                    .into_iter()
-                    .filter_map(|action| match action {
-                        Action::Rename { from, to } => Some((from, to)),
-                        _ => None,
-                    })
-                    .collect();
-                self.rename_batch(pairs);
-            }
-        }
-        cx.notify();
-        true
+        selected
+            .into_iter()
+            .filter(|entry| entry.archive_root().is_none())
+            .map(|entry| (entry.path(), entry.kind()))
+            .collect()
     }
 
     /// Begin inline rename of the focused pane's cursor item: pre-fill a native input
-    /// with its current name and stash it in `rename_edit`.
+    /// with its current name and stash it in `rename_edit`. A selection of several files
+    /// opens the batch dialog instead.
     pub(crate) fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pane = self.state.focused_tile;
         let view_mode = self
@@ -1795,119 +1592,48 @@ impl App {
             .map(|tab| tab.view_mode.clone())
             .unwrap_or_default();
         let flat_visible = self.flat_visible_indices(pane);
-        // 2+ files selected: the cursor row is a normal rename input and the
-        // rest of the selection mirrors every edit.
-        let batch_paths = if matches!(view_mode, ViewMode::Miller | ViewMode::Tree) {
-            Vec::new()
-        } else {
-            self.selected_rename_paths(pane, &flat_visible)
-        };
-        let Some((entry_idx, visible_pos, path, name, initial_select_chars)) = (|| {
-            let ts = self.state.tab_states.get_mut(&pane)?;
-            if matches!(view_mode, ViewMode::Miller) {
-                let col = ts.miller.columns.get(ts.miller.focused)?;
-                let idx = col
-                    .selection
-                    .keyboard_cursor
-                    .or_else(|| col.selection.selected.iter().copied().next())?;
-                let entry = col.entries.get(idx)?;
-                if entry.archive_root().is_some() {
-                    return None;
+        let Some((entry_idx, path, name, initial_select_chars)) = (|| {
+            let ts = self.state.tab_states.get(&pane)?;
+            let cursor = |selection: &atlas_model::tab::SelectionState| {
+                let first = || selection.selected.iter().copied().next();
+                selection.keyboard_cursor.or_else(first)
+            };
+            let (idx, entry) = match view_mode {
+                ViewMode::Miller => {
+                    let column = ts.miller.columns.get(ts.miller.focused)?;
+                    let idx = cursor(&column.selection)?;
+                    let shown = ts.miller_visible_indices(ts.miller.focused).contains(&idx);
+                    (idx, column.entries.get(idx).filter(|_| shown)?)
                 }
-                let stem_chars = Some(rename_selection_chars(&entry.name, &entry.kind()));
-                let position = ts
-                    .miller_visible_indices(ts.miller.focused)
-                    .iter()
-                    .position(|i| *i == idx)?;
-                return Some((
-                    idx,
-                    position,
-                    entry.path(),
-                    entry.name.to_string(),
-                    stem_chars,
-                ));
-            }
-            let idx = ts
-                .selection
-                .keyboard_cursor
-                .or_else(|| ts.selection.selected.iter().copied().next())?;
-            if matches!(view_mode, ViewMode::Tree) {
                 // Tree selection indexes visible tree rows, not the flat listing.
-                let rows = ts.visible_tree_rows_snapshot();
-                let entry = rows.get(idx)?.0;
-                if entry.archive_root().is_some() {
-                    return None;
+                ViewMode::Tree => {
+                    let idx = cursor(&ts.selection)?;
+                    (idx, ts.visible_tree_rows_snapshot().get(idx)?.0)
                 }
-                let stem_chars = Some(rename_selection_chars(&entry.name, &entry.kind()));
-                return Some((idx, idx, entry.path(), entry.name.to_string(), stem_chars));
-            }
-            let visible_pos = flat_visible.iter().position(|&visible| visible == idx)?;
-            let entry = ts.entries.get(idx)?;
+                _ => {
+                    let idx = cursor(&ts.selection)?;
+                    let shown = flat_visible.contains(&idx);
+                    (idx, ts.entries.get(idx).filter(|_| shown)?)
+                }
+            };
             if entry.archive_root().is_some() {
                 return None;
             }
-            let stem_chars = Some(rename_selection_chars(&entry.name, &entry.kind()));
-            Some((
-                idx,
-                visible_pos,
-                entry.path(),
-                entry.name.to_string(),
-                stem_chars,
-            ))
+            let stem = rename_selection_chars(&entry.name, &entry.kind());
+            Some((idx, entry.path(), entry.name.to_string(), Some(stem)))
         })() else {
             return;
         };
 
-        if batch_paths.contains(&path)
-            && !self.allow_edition_action(
-                atlas_model::edition::Feature::BatchRename,
-                batch_paths.len(),
-            )
-        {
+        let files = self.selected_rename_files(pane);
+        if files.len() > 1 && files.iter().any(|(file, _)| *file == path) {
+            self.open_batch_rename(pane, files);
             cx.notify();
             return;
         }
-        self.close_batch_rename();
-        if batch_paths.contains(&path) {
-            // Keep the whole selection; only the cursor row becomes the input.
-            if let Some(ts) = self.state.tab_states.get_mut(&pane) {
-                ts.selection.keyboard_cursor = Some(entry_idx);
-                ts.selection.scroll_to_selected = false;
-            }
-            self.activate_tab(pane);
-        } else {
-            self.select_rename_target(pane, entry_idx);
-        }
-        match view_mode {
-            ViewMode::Grid => {
-                let (cols, _) = self.rubber_scroll_dims(pane);
-                let cell = self.cell_position(pane, visible_pos);
-                self.scroll_grid_row_to(pane, cell / cols.max(1), gpui::ScrollStrategy::Center);
-            }
-            ViewMode::Details => {
-                self.scroll_details_row_to(pane, visible_pos, gpui::ScrollStrategy::Center);
-            }
-            ViewMode::List => {
-                let cell = self.cell_position(pane, visible_pos);
-                if let Some(handle) = self.scroll_handles.get(&pane) {
-                    handle.scroll_to_item(cell, gpui::ScrollStrategy::Center);
-                }
-            }
-            ViewMode::Miller => {
-                // Reveal the edited row inside its (focused) column.
-                let column = self.state.tab_states.get(&pane).map(|ts| ts.miller.focused);
-                if let Some(handle) =
-                    column.and_then(|c| self.miller_scroll_handles.get(&(pane, c)))
-                {
-                    handle.scroll_to_item(visible_pos, gpui::ScrollStrategy::Center);
-                }
-            }
-            ViewMode::Tree => {
-                if let Some(handle) = self.scroll_handles.get(&pane) {
-                    handle.scroll_to_item(visible_pos, gpui::ScrollStrategy::Center);
-                }
-            }
-        }
+        self.select_rename_target(pane, entry_idx);
+        // A file already in sight does not move.
+        self.scroll_selected_into_view(pane, gpui::ScrollStrategy::Nearest);
 
         let input = crate::ui::text_input::single_line(window, cx, "", name);
         input.update(cx, |state, cx| state.focus(window, cx));
@@ -1917,21 +1643,6 @@ impl App {
             input,
             initial_select_chars,
         });
-        let edited = self
-            .rename_edit
-            .as_ref()
-            .map(|e| (e.path.clone(), e.input.clone()));
-        if let Some((edited, input)) = edited {
-            if let Some(primary) = batch_paths.iter().position(|p| *p == edited) {
-                let mut batch = atlas_model::batch_rename::BatchRenameState::new(batch_paths);
-                batch.primary = primary;
-                self.batch_blink_origin = std::time::Instant::now();
-                self.batch_blink_visible = true;
-                self.state.batch_rename = Some(batch);
-                self.batch_input_sub =
-                    Some(cx.observe(&input, |this, _, cx| this.sync_batch_from_input(cx)));
-            }
-        }
         self.notify_pane(pane, cx);
         cx.notify();
     }
@@ -1943,9 +1654,6 @@ impl App {
     }
 
     fn commit_rename_inner(&mut self, select_target: bool, cx: &mut Context<Self>) -> bool {
-        if self.state.batch_rename.is_some() && self.rename_edit.is_some() {
-            return self.commit_batch_rename(cx);
-        }
         let Some(edit) = self.rename_edit.as_ref() else {
             return false;
         };
@@ -2044,7 +1752,7 @@ impl App {
         let ts = self.state.tab_states.get_mut(&pane)?;
         if matches!(view_mode, ViewMode::Miller) {
             let col = ts.miller.columns.get(ts.miller.focused)?;
-            let idx = col.entries.iter().position(|entry| entry.path() == path)?;
+            let idx = col.entries.iter().position(|entry| entry.is_at(path))?;
             let visible = ts.miller_visible_indices(ts.miller.focused);
             let position = visible.iter().position(|row| *row == idx)?;
             let next_idx = visible[neighbor_index(position, visible.len(), forward)?];
@@ -2054,13 +1762,13 @@ impl App {
         if matches!(view_mode, ViewMode::Tree) {
             // Tree rows (expanded children included) are the navigation order.
             let rows = ts.visible_tree_rows_snapshot();
-            let pos = rows.iter().position(|row| row.0.path() == path)?;
+            let pos = rows.iter().position(|row| row.0.is_at(path))?;
             let next = neighbor_index(pos, rows.len(), forward)?;
             return Some((next, rows.get(next)?.0.path()));
         }
 
         let visible = flat_visible;
-        let idx = ts.entries.iter().position(|entry| entry.path() == path)?;
+        let idx = ts.entries.iter().position(|entry| entry.is_at(path))?;
         let pos = visible.iter().position(|&visible_idx| visible_idx == idx)?;
         let next_pos = neighbor_index(pos, visible.len(), forward)?;
         let next_idx = visible[next_pos];
@@ -2094,7 +1802,6 @@ impl App {
 
     /// Cancel the inline rename without touching the filesystem.
     pub(crate) fn cancel_rename(&mut self, cx: &mut Context<Self>) {
-        self.close_batch_rename();
         if let Some(edit) = self.rename_edit.take() {
             self.notify_pane(edit.pane, cx);
             cx.notify();
@@ -2120,6 +1827,7 @@ impl App {
                     {
                         col.selection = r.base;
                     }
+                    self.settle_columns(pane);
                 }
                 RubberTarget::Dropzone => {
                     self.dropzone_selection = r.dropzone_base;
@@ -2239,19 +1947,18 @@ impl App {
 
     /// True when the keyboard belongs to a text field or a managed modal, so the
     /// window-level type-to-filter must not steal the key. Uses gpui-component's
-    /// own focus bookkeeping (`has_focused_input`) for component inputs, plus
-    /// the DG menu's native input handle, which is not an `InputState` entity.
+    /// own focus bookkeeping (`has_focused_input`).
     pub(crate) fn any_text_input_focused(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.ctx_menu
-            .as_ref()
-            .is_some_and(|menu| menu.focus.is_focused(window))
-            || window.has_focused_input(cx)
-            || window.has_active_dialog(cx)
-            || window.has_active_sheet(cx)
+        // The framework forgets a field when it hears it blur, which a window in the
+        // background never does: ask who holds the keyboard.
+        let typing = window
+            .focused_input(cx)
+            .is_some_and(|input| input.focus_handle(cx).is_focused(window));
+        typing || window.has_active_dialog(cx) || window.has_active_sheet(cx)
     }
 
     /// Window-level type-to-filter: a plain character (no modifiers, not space)
@@ -2264,8 +1971,8 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         // The menu owns typing from the moment it opens, including the frame
-        // before its DG input handler is painted or while focus is restored.
-        if self.ctx_menu.is_some() {
+        // before its search field is painted or while focus is restored.
+        if self.ctx_menu.is_some() || self.dialog_in_front() {
             return;
         }
         let pane_id = self.state.focused_tile;
@@ -2295,6 +2002,7 @@ impl App {
             || o.show_palette
             || o.show_settings
             || o.show_guide
+            || o.show_getting_started
             || o.show_ext_palette
             || o.show_analyzer
             || o.transfer_conflict.is_some()
@@ -2307,15 +2015,6 @@ impl App {
         if !matches!(self.state.pane_tree.tiles.get(pane_id), Some(Tile::Pane(_))) {
             return;
         }
-        if self
-            .state
-            .tab_states
-            .get(&pane_id)
-            .is_some_and(|ts| ts.path_edit.editing)
-        {
-            return;
-        }
-
         let active = self
             .state
             .tab_states
@@ -2619,8 +2318,9 @@ pub(crate) fn rubber_layer(view: Entity<App>) -> impl gpui::IntoElement {
                         return false;
                     }
 
+                    let zoom = f32::from(window.rem_size()) / crate::ui::BASE_PX;
                     if let Some(resize) = this.sidebar_resize.as_ref() {
-                        let dx = f32::from(pos.x) - resize.start_x;
+                        let dx = (f32::from(pos.x) - resize.start_x) / zoom;
                         this.state.settings.sidebar_width =
                             (resize.start_width + dx).clamp(180.0, 420.0);
                         cx.notify();
@@ -2628,7 +2328,7 @@ pub(crate) fn rubber_layer(view: Entity<App>) -> impl gpui::IntoElement {
                     }
 
                     if let Some(resize) = this.inspector_resize.as_ref() {
-                        let dx = resize.start_x - f32::from(pos.x);
+                        let dx = (resize.start_x - f32::from(pos.x)) / zoom;
                         this.state.settings.inspector_width =
                             (resize.start_width + dx).clamp(180.0, 2000.0);
                         cx.notify();
@@ -2650,9 +2350,10 @@ pub(crate) fn rubber_layer(view: Entity<App>) -> impl gpui::IntoElement {
                             let right = left + 1;
                             if right < shares.len() {
                                 let total_share = shares[left] + shares[right];
-                                let share_delta = delta / resize.span_px
-                                    * shares.iter().copied().sum::<f32>().max(1.0);
-                                let min_share = 0.1;
+                                let per_px =
+                                    shares.iter().copied().sum::<f32>().max(1.0) / resize.span_px;
+                                let share_delta = delta * per_px;
+                                let min_share = (160.0 * zoom * per_px).max(0.1);
                                 if total_share <= min_share * 2.0 {
                                     shares[left] = total_share / 2.0;
                                 } else {
@@ -2679,24 +2380,19 @@ pub(crate) fn rubber_layer(view: Entity<App>) -> impl gpui::IntoElement {
                         .as_ref()
                         .map(|cr| (cr.col, cr.pane, cr.start_x, cr.start_width))
                     {
-                        // Left-anchored columns with the handle on the RIGHT edge:
-                        // dragging right widens the column (Explorer-style).
-                        let dx = f32::from(pos.x) - start_x;
-                        let min_w = match col {
-                            "name" => 120.0,
-                            "size" => 46.0,
-                            "modified" => 92.0,
-                            "type" => 56.0,
-                            _ => 35.0,
-                        };
-                        let new_w = (start_width + dx).max(min_w);
-                        let available = this
-                            .pane_view_bounds
+                        let pane_width = this
+                            .state
+                            .tab_states
                             .get(&pane)
-                            .or_else(|| this.pane_layout_bounds.get(&pane))
-                            .map_or(650.0, |bounds| f32::from(bounds.size.width));
+                            .map_or(650.0, |tab| tab.last_pane_width);
+                        let zoom = f32::from(window.rem_size()) / crate::ui::BASE_PX;
                         let mut prefs = this.details_prefs_for(pane);
-                        prefs.widths.resize(col, new_w, available);
+                        prefs.widths.resize(
+                            col,
+                            prefs.order,
+                            start_width + f32::from(pos.x) - start_x,
+                            crate::ui::views::details::table_width(pane_width, zoom),
+                        );
                         this.set_details_prefs(pane, prefs);
                         // Scoped re-render: only the dragged pane repaints per move —
                         // NOT App + sidebar + every other pane (that cascade is the lag).
@@ -2825,6 +2521,7 @@ pub(crate) fn rubber_layer(view: Entity<App>) -> impl gpui::IntoElement {
                                 if let RubberTarget::Pane(pane)
                                 | RubberTarget::MillerColumn(pane, _) = r.target
                                 {
+                                    this.settle_columns(pane);
                                     this.notify_pane(pane, cx);
                                 }
                             }
@@ -2961,6 +2658,7 @@ pub(crate) fn rubber_layer(view: Entity<App>) -> impl gpui::IntoElement {
                         if let RubberTarget::Pane(pane) | RubberTarget::MillerColumn(pane, _) =
                             r.target
                         {
+                            this.settle_columns(pane);
                             this.notify_pane(pane, cx);
                         }
                         cx.notify();
@@ -2999,6 +2697,7 @@ pub(crate) fn ctrl_scroll_layer(view: Entity<App>) -> impl gpui::IntoElement {
                         || overlay.show_palette
                         || overlay.show_settings
                         || overlay.show_guide
+                        || overlay.show_getting_started
                         || overlay.show_ext_palette
                         || overlay.show_analyzer
                         || overlay.transfer_conflict.is_some()

@@ -1,10 +1,13 @@
-//! Parameter dialog for commands contributed by extensions.
+//! What an extension asks for before one of its commands runs.
 
 use crate::app::ext::ExtAction;
 use crate::app::App;
+use crate::ui::icons::AtlasIcon;
+use crate::ui::{kit, rem_px};
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, Context, KeyDownEvent, MouseButton, Window};
-use gpui_component::{h_flex, v_flex, ActiveTheme};
+use gpui::{div, px, AnyElement, Context, Window};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::v_flex;
 
 impl App {
     pub(crate) fn ensure_ext_prompt_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -22,18 +25,18 @@ impl App {
             .collect();
     }
 
-    fn submit_ext_prompt(&mut self, cx: &mut Context<Self>) {
-        let values: Vec<String> = self
-            .ext_prompt_inputs
-            .iter()
-            .map(|input| input.read(cx).value().to_string())
-            .collect();
+    fn submit_ext_prompt(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(pending) = self.state.ext.pending.as_mut() {
-            for ((_, _, answer), value) in pending.answers.iter_mut().zip(values) {
-                *answer = value;
+            let inputs = self.ext_prompt_inputs.iter();
+            for ((_, _, answer), input) in pending.answers.iter_mut().zip(inputs) {
+                *answer = input.read(cx).value().to_string();
             }
         }
         self.handle_ext_action(ExtAction::ConfirmPending);
+    }
+
+    fn cancel_ext_prompt(&mut self) {
+        self.handle_ext_action(ExtAction::CancelPending);
     }
 
     pub(crate) fn render_ext_prompt(
@@ -45,118 +48,87 @@ impl App {
         let Some(pending) = self.state.ext.pending.as_ref() else {
             return div().into_any_element();
         };
-        let title = pending.cmd.command.title.clone();
-        let fields: Vec<(String, gpui::Entity<gpui_component::input::InputState>)> = pending
+        let command = &pending.cmd.command;
+        let asker = match self.ext_registry.get(&pending.cmd.ext_id) {
+            Some(extension) => {
+                rust_i18n::t!("ext_prompt_asker", name = extension.manifest.name).to_string()
+            }
+            None => rust_i18n::t!("ext_prompt_asker_unknown").to_string(),
+        };
+        let header = kit::dialog_header(
+            kit::glyph_tile(AtlasIcon::PuzzlePiece, kit::hue::GRAY, 40.0),
+            // A menu entry says "…" when a dialog follows: here it is.
+            command.title.trim_end_matches('…').to_string(),
+            asker,
+            cx,
+        );
+
+        let files = match pending.paths.as_slice() {
+            [] => None,
+            [path] => path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            paths => Some(crate::ui::humanize::count_items(paths.len())),
+        };
+        let programs = (!command.requires.is_empty()).then(|| command.requires.join(", "));
+        let ink = kit::ink(cx);
+        let facts: Vec<_> = [
+            ("ext_prompt_files", files),
+            ("ext_prompt_programs", programs),
+        ]
+        .into_iter()
+        .filter_map(|(label, value)| {
+            let value = div()
+                .min_w(px(0.0))
+                .max_w(rem_px(220.0))
+                .truncate()
+                .text_color(ink.muted)
+                .child(value?);
+            Some(kit::group_row(rust_i18n::t!(label).to_string(), value).into_any_element())
+        })
+        .collect();
+
+        let fields = pending
             .answers
             .iter()
-            .zip(self.ext_prompt_inputs.iter())
-            .map(|((_, label, _), input)| (label.clone(), input.clone()))
-            .collect();
-
-        let (popover, fg, muted, border, accent, accent_fg) = {
-            let t = cx.theme();
-            (
-                t.popover,
-                t.popover_foreground,
-                t.muted_foreground,
-                t.border,
-                t.accent,
-                t.accent_foreground,
-            )
-        };
-        let view = cx.entity();
-        let cancel_view = view.clone();
-        let run_view = view.clone();
-        let focus = self.overlay_focus(cx);
-
-        let panel = v_flex()
-            .w(px(440.))
-            .bg(popover)
-            .text_color(fg)
-            .border_1()
-            .border_color(border)
-            .rounded_lg()
-            .shadow_lg()
-            .occlude()
-            .p_4()
-            .gap_3()
-            .track_focus(&focus)
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                match ev.keystroke.key.as_str() {
-                    "escape" => {
-                        this.handle_ext_action(ExtAction::CancelPending);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    "enter" => {
-                        this.submit_ext_prompt(cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    _ => {}
-                }
-            }))
+            .zip(&self.ext_prompt_inputs)
+            .map(|((_, label, _), input)| {
+                let input = crate::ui::text_input::bordered(input);
+                kit::field(label.clone(), input, cx)
+            })
+            .collect::<Vec<_>>();
+        let body = v_flex()
+            .gap(rem_px(14.0))
+            .when(!facts.is_empty(), |body| body.child(kit::group(facts, cx)))
+            .children(fields);
+        let panel = kit::dialog("ext-prompt", 380.0, cx.reduce_motion(), window, cx)
+            .child(header)
+            .child(kit::dialog_body("ext-prompt-body", body))
             .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .children(fields.into_iter().map(|(label, input)| {
-                v_flex()
-                    .gap_1()
-                    .child(div().text_xs().text_color(muted).child(label))
-                    .child(crate::ui::text_input::bordered(&input))
-            }))
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
+                kit::dialog_buttons()
                     .child(
-                        div()
-                            .id("ext-prompt-cancel")
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(border)
-                            .cursor_pointer()
-                            .hover(|h| h.bg(border))
-                            .child(rust_i18n::t!("overlay_cancel").to_string())
-                            .on_mouse_down(MouseButton::Left, move |_ev, _window, cx| {
-                                cancel_view.update(cx, |this, cx| {
-                                    this.handle_ext_action(ExtAction::CancelPending);
-                                    cx.notify();
-                                });
-                            }),
+                        Button::new("ext-prompt-run")
+                            .primary()
+                            .label(rust_i18n::t!("ext_prompt_run").to_string())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_ext_prompt(window, cx);
+                                cx.notify();
+                            })),
                     )
                     .child(
-                        div()
-                            .id("ext-prompt-run")
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(accent)
-                            .bg(accent)
-                            .text_color(accent_fg)
-                            .cursor_pointer()
-                            .child(rust_i18n::t!("ext_prompt_run").to_string())
-                            .on_mouse_down(MouseButton::Left, move |_ev, _window, cx| {
-                                run_view.update(cx, |this, cx| {
-                                    this.submit_ext_prompt(cx);
-                                    cx.notify();
-                                });
-                            }),
+                        Button::new("ext-prompt-cancel")
+                            .label(rust_i18n::t!("overlay_cancel").to_string())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_ext_prompt();
+                                cx.notify();
+                            })),
                     ),
             );
-
-        self.overlay_scrim_custom(
+        self.modal(
             "scrim-ext-prompt",
-            view,
-            |this| this.handle_ext_action(ExtAction::CancelPending),
-            focus,
-            panel.into_any_element(),
+            panel,
+            Self::cancel_ext_prompt,
+            Self::submit_ext_prompt,
             cx,
         )
     }

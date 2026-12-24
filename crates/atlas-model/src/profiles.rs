@@ -58,34 +58,6 @@ pub trait ProfileScoped {
     type State: serde::Serialize + serde::de::DeserializeOwned + Default;
 }
 
-/// Persisted preferences for the preview / inspector panel, scoped per profile.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct PreviewPrefs {
-    /// Show line numbers in the code editor. Defaults to `false`.
-    #[serde(default)]
-    pub show_line_numbers: bool,
-    /// Open files in edit mode (editable) by default. Defaults to `false`.
-    #[serde(default)]
-    pub edit_mode: bool,
-}
-
-impl Default for PreviewPrefs {
-    fn default() -> Self {
-        Self {
-            show_line_numbers: false,
-            edit_mode: false,
-        }
-    }
-}
-
-/// Marker for [`ProfileScoped`] — stores [`PreviewPrefs`] under key `"preview"`.
-pub struct PreviewFeature;
-
-impl ProfileScoped for PreviewFeature {
-    const KEY: &'static str = "preview";
-    type State = PreviewPrefs;
-}
-
 /// View/sort remembered for a single directory (see [`FolderViewPrefs`]).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FolderViewPref {
@@ -254,9 +226,18 @@ impl ProfileScoped for HiddenPlacesFeature {
     type State = Vec<String>;
 }
 
+/// Marker for [`ProfileScoped`]: colour of the profile's avatar (`0xRRGGBB`), none until it
+/// is chosen.
+pub struct ProfileColorFeature;
+
+impl ProfileScoped for ProfileColorFeature {
+    const KEY: &'static str = "color";
+    type State = Option<u32>;
+}
+
 /// Name of the theme applied to new profiles. Must match a theme registered in
 /// `ThemeRegistry` (see `crates/atlas-ui/assets/themes/atlas-themes.json`).
-pub const DEFAULT_THEME: &str = "Atlas Ember";
+pub const DEFAULT_THEME: &str = "Atlas Day";
 
 fn default_theme() -> String {
     DEFAULT_THEME.to_string()
@@ -636,8 +617,6 @@ pub struct ProfileUiState {
     pub new_tag_color: [u8; 3],
     /// Targets captured when creating from a file's tag picker; empty for sidebar creation.
     pub new_tag_paths: Vec<PathBuf>,
-    pub confirming_delete_profile: Option<usize>,
-    pub atlas_launcher_profiles_open: bool,
 }
 
 pub const PRESET_COLORS: &[[u8; 3]] = &[

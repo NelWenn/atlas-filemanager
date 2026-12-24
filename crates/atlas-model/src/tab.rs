@@ -1,5 +1,5 @@
 #![allow(dead_code)] // reason: retained API surface not exercised by every GPUI flow yet
-use crate::file_entry::{FileEntry, FileKind};
+use crate::file_entry::{plain, FileEntry, FileKind};
 pub use crate::grouping::{GroupBy, GroupRow};
 use crate::location::Location;
 use std::collections::HashSet;
@@ -116,11 +116,7 @@ impl MillerColumn {
         let cursor = pending
             .cursor_path
             .as_ref()
-            .and_then(|target| {
-                self.entries
-                    .iter()
-                    .position(|entry| entry.path() == *target)
-            })
+            .and_then(|target| self.entries.iter().position(|entry| entry.is_at(target)))
             .or(first_matched);
         if let Some(idx) = cursor {
             if self.selection.selected.is_empty() {
@@ -136,6 +132,15 @@ impl MillerColumn {
     /// Preserve the selected paths when a watcher/rename refresh reorders a column,
     /// or apply any queued history selection when a restored column finishes loading.
     pub fn set_entries(&mut self, entries: Arc<[FileEntry]>) {
+        self.set_entries_with(entries, |path| path);
+    }
+
+    /// [`Self::set_entries`] with a rename map for the old identities.
+    pub fn set_entries_with(
+        &mut self,
+        entries: Arc<[FileEntry]>,
+        rename: impl Fn(std::path::PathBuf) -> std::path::PathBuf,
+    ) {
         if let Some(pending) = self.pending_selection.take() {
             self.entries = entries;
             self.visibility = None;
@@ -146,13 +151,13 @@ impl MillerColumn {
             .selection
             .selected
             .iter()
-            .filter_map(|&idx| self.entries.get(idx).map(|entry| entry.path().clone()))
+            .filter_map(|&idx| self.entries.get(idx).map(|entry| rename(entry.path())))
             .collect();
         let cursor = self
             .selection
             .keyboard_cursor
             .and_then(|idx| self.entries.get(idx))
-            .map(|entry| entry.path().clone());
+            .map(|entry| rename(entry.path()));
         self.entries = entries;
         self.visibility = None;
         self.selection.selected = if selected.is_empty() {
@@ -166,7 +171,7 @@ impl MillerColumn {
                 .collect()
         };
         self.selection.keyboard_cursor =
-            cursor.and_then(|path| self.entries.iter().position(|entry| entry.path() == path));
+            cursor.and_then(|path| self.entries.iter().position(|entry| entry.is_at(&path)));
         self.selection.selection_anchor = self.selection.keyboard_cursor;
         self.selection.last_clicked_index = self.selection.keyboard_cursor;
     }
@@ -236,6 +241,20 @@ impl MillerState {
     /// Deepest open column location, representing the active directory hierarchy.
     pub fn active_location(&self) -> Option<&Location> {
         self.columns.last().map(|c| &c.location)
+    }
+
+    /// Closes the columns of a folder that the column before them no longer lists, and tells
+    /// which one is the last from then on.
+    pub fn close_lost(&mut self) -> Option<usize> {
+        let last = self.columns.windows(2).position(|pair| {
+            let folder = pair[1].location.display_path();
+            let mut names = pair[0].entries.iter().map(|entry| entry.name.as_str());
+            pair[0].load_state == LoadState::Loaded
+                && !names.any(|name| folder.file_name() == Some(name.as_ref()))
+        })?;
+        self.columns.truncate(last + 1);
+        self.focused = self.focused.min(last);
+        Some(last)
     }
 
     /// Snapshot all open columns, focus, and path-based selections for history.
@@ -498,14 +517,6 @@ impl<T: Clone + Eq + std::hash::Hash> SelectionState<T> {
     }
 }
 
-#[derive(Clone, Default)]
-pub struct PathEditState {
-    pub editing: bool,
-    pub text: String,
-    pub focus: bool,
-    pub error: Option<String>,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SearchStatus {
     #[default]
@@ -524,6 +535,8 @@ pub struct SearchInPlaceState {
     pub status: SearchStatus,
     pub generation: u64,
     pub original_entries: Option<std::sync::Arc<[FileEntry]>>,
+    /// The words whose results are on screen, when subfolders are searched too.
+    pub answered: String,
     pub error: Option<String>,
 }
 
@@ -583,7 +596,6 @@ pub struct TabState {
     pub last_nav_op_id: u64,
     pub grid_columns: usize,
     pub selection: SelectionState,
-    pub path_edit: PathEditState,
     pub search: SearchInPlaceState,
     pub miller: MillerState,
     /// Parallel Back/Forward Column View snapshots aligned with
@@ -610,10 +622,6 @@ pub struct TabState {
     visible_show_files: bool,
     visible_show_folders: bool,
     counts: VisibleCounts,
-    /// Cached set of unique category labels (e.g. "Carpeta", "Imagen") derived from
-    /// `entries`, rebuilt only when `entries_version` advances.
-    pub type_labels: Vec<String>,
-    type_labels_version: u64,
     /// Bumped once each time a *fresh* listing (tab create / navigation) finishes
     /// loading — NOT on incremental fs-watch refreshes. Views key their item
     /// appear animation on this so rows fade/slide in only when content is new.
@@ -646,7 +654,6 @@ impl Default for TabState {
             last_nav_op_id: 0,
             grid_columns: 1,
             selection: SelectionState::default(),
-            path_edit: PathEditState::default(),
             search: SearchInPlaceState::default(),
             miller: MillerState::default(),
             miller_history: Vec::new(),
@@ -662,8 +669,6 @@ impl Default for TabState {
             visible_show_files: true,
             visible_show_folders: true,
             counts: VisibleCounts::default(),
-            type_labels: Vec::new(),
-            type_labels_version: u64::MAX, // force rebuild on first call
             appear_seq: 0,
             pending_appear: false,
             is_branch_view: false,
@@ -820,6 +825,34 @@ impl TabState {
         )
     }
 
+    /// The selected rows of the displayed view.
+    pub fn chosen(&self, mode: &crate::settings::ViewMode) -> &HashSet<usize> {
+        match (mode, self.miller.columns.get(self.miller.focused)) {
+            (crate::settings::ViewMode::Miller, Some(column)) => &column.selection.selected,
+            _ => &self.selection.selected,
+        }
+    }
+
+    /// `(count, known bytes)` of the selection, cheap enough to follow every arrow key.
+    pub fn selection_totals(&self, mode: &crate::settings::ViewMode) -> (usize, u64) {
+        use crate::settings::ViewMode;
+        let add = |(count, bytes): (usize, u64), entry: &FileEntry| {
+            (count + 1, bytes + entry.size().unwrap_or(0))
+        };
+        // Told at each frame: nothing is laid out again for nothing.
+        if self.chosen(mode).is_empty() {
+            return (0, 0);
+        }
+        if matches!(mode, ViewMode::Tree | ViewMode::Miller) {
+            return self.selected_entries(mode).into_iter().fold((0, 0), add);
+        }
+        self.selection
+            .selected
+            .iter()
+            .filter_map(|i| self.entries.get(*i))
+            .fold((0, 0), add)
+    }
+
     pub fn selected_entries(&self, mode: &crate::settings::ViewMode) -> Vec<&FileEntry> {
         use crate::settings::ViewMode;
         let (selection, entries) = if *mode == ViewMode::Miller {
@@ -872,14 +905,14 @@ impl TabState {
         visible_override: Option<&[usize]>,
     ) -> bool {
         use crate::settings::ViewMode;
-        let prefix = prefix.to_lowercase();
+        let prefix = plain(prefix);
         let find = |entries: &mut dyn Iterator<Item = (usize, &FileEntry)>,
                     cursor: Option<usize>| {
             let cursor = cycle.then_some(cursor).flatten();
             let mut after_cursor = cursor.is_none();
             let mut first = None;
             for (index, entry) in entries {
-                if entry.name_lower().starts_with(&prefix) {
+                if plain(&entry.shown_name()).starts_with(&prefix) {
                     if after_cursor {
                         return Some(index);
                     }
@@ -1000,35 +1033,6 @@ impl TabState {
         self.visible_valid = false;
     }
 
-    /// Returns a deduplicated sorted list of category labels for all entries.
-    ///
-    /// Rebuilt only when `entries_version` advances (i.e., when the directory listing
-    /// changes). The `label_fn` is called only during a rebuild, not on every render.
-    pub fn type_labels_cached(&mut self, label_fn: impl Fn(&FileEntry) -> String) -> &[String] {
-        if self.type_labels_version != self.entries_version {
-            let mut set = std::collections::BTreeSet::new();
-            for entry in self.entries.iter() {
-                set.insert(label_fn(entry));
-            }
-            self.type_labels = set.into_iter().collect();
-            self.type_labels_version = self.entries_version;
-        }
-        &self.type_labels
-    }
-
-    pub fn install_type_labels(&mut self, labels: Vec<String>) {
-        self.type_labels = labels;
-        self.type_labels_version = self.entries_version;
-    }
-
-    pub fn ready_type_labels(&self) -> &[String] {
-        if self.type_labels_version == self.entries_version {
-            &self.type_labels
-        } else {
-            &[]
-        }
-    }
-
     pub fn begin_navigation(&mut self) {
         self.begin_navigation_preserving_filter(false);
     }
@@ -1048,8 +1052,6 @@ impl TabState {
         self.show_folders = true;
         self.has_excluded_items = false;
         self.search.reset();
-        self.path_edit.editing = false;
-        self.path_edit.error = None;
         // The Miller view lazily re-initialises its first column from the pane path.
         self.miller = MillerState::default();
         self.tree = TreeState::default();
@@ -1087,53 +1089,13 @@ impl TabState {
             || self.visible_show_files != self.show_files
             || self.visible_show_folders != self.show_folders
         {
-            let needle = self.filter.to_lowercase();
-            let (show_files, show_folders) = (self.show_files, self.show_folders);
-            let entries = &self.entries;
-            let visible = Arc::make_mut(&mut self.visible);
-            visible.clear();
-            let mut counts = VisibleCounts::default();
-            for entry in entries.iter() {
-                if matches!(entry.kind(), FileKind::Dir) {
-                    counts.folders_total += 1;
-                } else {
-                    counts.files_total += 1;
-                }
-            }
-            let kind_visible = |entry: &FileEntry| {
-                if matches!(entry.kind(), FileKind::Dir) {
-                    show_folders
-                } else {
-                    show_files
-                }
-            };
-            if needle.is_empty() {
-                visible.extend(
-                    entries
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, e)| kind_visible(e))
-                        .map(|(idx, _)| idx),
-                );
-            } else {
-                visible.extend(
-                    entries
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, e)| kind_visible(e))
-                        .filter_map(|(idx, entry)| {
-                            fuzzy_score(&needle, &entry.name_lower()).map(|_| idx)
-                        }),
-                );
-            }
-            for &idx in visible.iter() {
-                counts.bytes_shown += u128::from(entries[idx].size().unwrap_or(0));
-                if matches!(entries[idx].kind(), FileKind::Dir) {
-                    counts.folders_shown += 1;
-                } else {
-                    counts.files_shown += 1;
-                }
-            }
+            let (visible, counts) = filter_visible_entries(
+                &self.entries,
+                &self.filter,
+                self.show_files,
+                self.show_folders,
+            );
+            self.visible = Arc::new(visible);
             self.counts = counts;
             self.visible_filter.clear();
             self.visible_filter.push_str(&self.filter);
@@ -1246,6 +1208,12 @@ impl TabState {
         };
         let mut rows = Vec::new();
         let mut visited = HashSet::new();
+        let open = self.tree.expanded.iter();
+        let open = open.filter_map(|path| self.tree.children.get(path));
+        let kept = name_filter(
+            &self.filter,
+            self.entries.iter().chain(open.flat_map(|c| c.iter())),
+        );
 
         for &idx in indices {
             let entry = &self.entries[idx];
@@ -1262,7 +1230,7 @@ impl TabState {
             rows.push((entry, 0, is_expanded, has_children));
 
             if is_expanded && visited.insert(entry.path().clone()) {
-                self.push_visible_tree_children(&entry.path(), 1, &mut visited, &mut rows);
+                self.push_visible_tree_children(&entry.path(), 1, &kept, &mut visited, &mut rows);
                 visited.remove(&entry.path());
             }
         }
@@ -1274,13 +1242,13 @@ impl TabState {
         &'a self,
         parent_path: &std::path::Path,
         depth: usize,
+        kept: &dyn Fn(&FileEntry) -> bool,
         visited: &mut HashSet<std::path::PathBuf>,
         rows: &mut Vec<(&'a FileEntry, usize, bool, bool)>,
     ) {
         let Some(children) = self.tree.children.get(parent_path) else {
             return;
         };
-        let needle = self.filter.to_lowercase();
         let (show_files, show_folders) = (self.show_files, self.show_folders);
         let kind_visible = |entry: &FileEntry| {
             if matches!(entry.kind(), FileKind::Dir) {
@@ -1291,10 +1259,7 @@ impl TabState {
         };
 
         for child in children.iter() {
-            if !kind_visible(child) {
-                continue;
-            }
-            if !needle.is_empty() && fuzzy_score(&needle, &child.name_lower()).is_none() {
+            if !kind_visible(child) || !kept(child) {
                 continue;
             }
             let is_dir = matches!(child.kind(), FileKind::Dir);
@@ -1310,9 +1275,44 @@ impl TabState {
             rows.push((child, depth, is_expanded, has_children));
 
             if is_expanded && visited.insert(child.path().clone()) {
-                self.push_visible_tree_children(&child.path(), depth + 1, visited, rows);
+                self.push_visible_tree_children(&child.path(), depth + 1, kept, visited, rows);
                 visited.remove(&child.path());
             }
+        }
+    }
+}
+
+/// What the filter keeps among the `listed`: the names that hold every word typed or, when none
+/// does, those that hold its letters in the same order.
+fn name_filter<'a>(
+    typed: &str,
+    listed: impl IntoIterator<Item = &'a FileEntry>,
+) -> impl Fn(&FileEntry) -> bool {
+    fn holds(name: &str, typed: &str) -> bool {
+        typed.split_whitespace().all(|word| name.contains(word))
+    }
+    /// On screen first, then on the disk when it goes by another name there.
+    fn names(entry: &FileEntry) -> String {
+        let shown = plain(&entry.shown_name());
+        match plain(&entry.name) {
+            name if name == shown => shown,
+            name => format!("{shown} {name}"),
+        }
+    }
+    let typed = plain(typed.trim());
+    let mut listed = listed.into_iter();
+    let words = typed.is_empty() || listed.any(|entry| holds(&names(entry), &typed));
+    move |entry| {
+        if typed.is_empty() {
+            return true;
+        }
+        let name = names(entry);
+        let mut rest = name.chars();
+        if words {
+            holds(&name, &typed)
+        } else {
+            let mut letters = typed.chars().filter(|c| !c.is_whitespace());
+            letters.all(|letter| rest.any(|c| c == letter))
         }
     }
 }
@@ -1325,7 +1325,6 @@ pub fn filter_visible_entries(
     show_files: bool,
     show_folders: bool,
 ) -> (Vec<usize>, VisibleCounts) {
-    let needle = filter.to_lowercase();
     let mut counts = VisibleCounts::default();
     let kind_visible = |entry: &FileEntry| {
         if matches!(entry.kind(), FileKind::Dir) {
@@ -1342,21 +1341,13 @@ pub fn filter_visible_entries(
         }
     }
 
-    let visible: Vec<usize> = if needle.is_empty() {
-        entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| kind_visible(entry))
-            .map(|(idx, _)| idx)
-            .collect()
-    } else {
-        entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| kind_visible(entry))
-            .filter_map(|(idx, entry)| fuzzy_score(&needle, &entry.name_lower()).map(|_| idx))
-            .collect()
-    };
+    let kept = name_filter(filter, entries);
+    let visible: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| kind_visible(entry) && kept(entry))
+        .map(|(idx, _)| idx)
+        .collect();
 
     for &idx in &visible {
         counts.bytes_shown += u128::from(entries[idx].size().unwrap_or(0));
@@ -1810,8 +1801,8 @@ mod tests {
             ]
             .into(),
         );
-        ts.filter = "txt".to_string();
-        // "txt" fuzzy-matches both "textures" (t-x-t) and "notes.txt".
+        ts.filter = "tt".to_string();
+        // No name holds "tt", but "textures" and "notes.txt" both have its letters in order.
         assert_eq!(ts.visible_indices().len(), 2);
 
         ts.set_visibility(true, false);
@@ -1838,6 +1829,52 @@ mod tests {
         assert_eq!(ts.visible_indices(), &[0, 2]);
         let (visible, _) = super::filter_visible_entries(&ts.entries, "photo", true, true);
         assert_eq!(visible, [0, 2]);
+    }
+
+    #[test]
+    fn the_filter_reads_words_without_accents_before_scattered_letters() {
+        let names = [
+            "Contrat de prestation.docx",
+            "Présentation produit.pptx",
+            "Rapport annuel.pdf",
+            "Re\u{301}sume\u{301}.txt",
+        ];
+        let entries: Vec<_> = names.map(|name| entry(name, FileKind::File)).into();
+        let kept = |typed: &str| super::filter_visible_entries(&entries, typed, true, true).0;
+        // Letters scattered in other names do not count while a name holds the word.
+        assert_eq!(kept("rap"), [2]);
+        assert_eq!(kept("ANNUEL rap"), [2]);
+        assert_eq!(kept("presentation"), [1]);
+        assert_eq!(kept("prése"), [1]);
+        assert_eq!(kept("résumé"), [3]);
+        assert_eq!(kept("rpt"), [0, 1, 2]);
+        assert_eq!(kept("xyz"), [0usize; 0]);
+        assert_eq!(kept(" "), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_usual_folder_is_found_under_the_name_shown_on_screen() {
+        let theirs = PathBuf::from("/someone/Downloads");
+        crate::file_entry::name_places([(theirs.clone(), "Téléchargements".to_string())]);
+        let folder = |path: PathBuf| {
+            FileEntry::from(crate::file_entry::FileEntryData {
+                name: "Downloads".into(),
+                path,
+                kind: FileKind::Dir,
+                size: None,
+                modified: None,
+                _is_hidden: false,
+                _is_symlink: false,
+                archive_root: None,
+                recycle_info: None,
+            })
+        };
+        let entries = [folder(theirs), folder(PathBuf::from("/project/Downloads"))];
+        assert_eq!(entries[0].shown_name(), "Téléchargements");
+        assert_eq!(entries[1].shown_name(), "Downloads");
+        let kept = |typed: &str| super::filter_visible_entries(&entries, typed, true, true).0;
+        assert_eq!(kept("telech"), [0]);
+        assert_eq!(kept("downl"), [0, 1]);
     }
 
     #[test]
@@ -2065,42 +2102,4 @@ mod tests {
         assert_eq!(restored.selection.keyboard_cursor, Some(0));
         assert_eq!(restored.selection.selected, HashSet::from([0]));
     }
-}
-
-fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
-    if query.is_empty() {
-        return Some(0);
-    }
-
-    let mut score = 0_i64;
-    let mut last_match: Option<usize> = None;
-    let mut search_from = 0;
-
-    for q in query.chars().filter(|c| !c.is_whitespace()) {
-        let hay = &candidate[search_from..];
-        let offset = hay.find(q)?;
-        let pos = search_from + offset;
-        if pos == 0 {
-            score += 24;
-        }
-        if candidate[..pos].ends_with(['-', '_', '.', ' ', '/', '\\']) {
-            score += 12;
-        }
-        if let Some(prev) = last_match {
-            let gap = pos.saturating_sub(prev + 1);
-            score += 20_i64.saturating_sub(i64::try_from(gap).unwrap_or(20));
-        }
-        score += 4;
-        last_match = Some(pos);
-        search_from = pos + q.len_utf8();
-    }
-
-    if candidate.starts_with(query) {
-        score += 60;
-    } else if candidate.contains(query) {
-        score += 30;
-    }
-
-    score -= i64::try_from(candidate.len()).unwrap_or(i64::MAX / 2) / 8;
-    Some(score)
 }

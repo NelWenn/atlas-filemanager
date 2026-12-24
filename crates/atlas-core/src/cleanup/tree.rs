@@ -185,16 +185,21 @@ impl SpaceTree {
         }
     }
 
-    /// Forget an entry that was deleted, keeping every ancestor total consistent.
-    fn remove_node(&mut self, path: &Path) -> bool {
-        let Some(id) = self.locate(path, false).filter(|id| *id != 0) else {
-            return false;
+    /// Forget an entry that was deleted, keeping every ancestor total consistent. `bytes` is
+    /// the size of a file: a small one has no node, only a part in the sum of its folder.
+    fn remove_node(&mut self, path: &Path, bytes: u64) -> bool {
+        let (mut at, size, files) = match self.locate(path, false) {
+            Some(0) => return false,
+            Some(id) => {
+                let n = &mut self.nodes[id as usize];
+                let (size, files) = (std::mem::take(&mut n.size), std::mem::take(&mut n.files));
+                (n.parent, size, files)
+            }
+            None => match path.parent().and_then(|folder| self.find(folder)) {
+                Some(folder) if (1..FILE_KEEP).contains(&bytes) => (folder, bytes, 1),
+                _ => return false,
+            },
         };
-        let (size, files) = {
-            let n = &mut self.nodes[id as usize];
-            (std::mem::take(&mut n.size), std::mem::take(&mut n.files))
-        };
-        let mut at = self.nodes[id as usize].parent;
         while at != u32::MAX {
             let n = &mut self.nodes[at as usize];
             n.size = n.size.saturating_sub(size);
@@ -299,15 +304,16 @@ pub fn cached(path: &Path) -> Option<Arc<SpaceTree>> {
         .filter(|t| t.find(path).is_some())
         .cloned()
 }
-/// Update the cached tree after `path` was deleted. False if nothing changed.
-pub fn remove(path: &Path) -> bool {
+/// Update the cached tree after `path`, a file of `bytes` or a folder, was deleted. False if
+/// nothing changed.
+pub fn remove(path: &Path, bytes: u64) -> bool {
     let mut guard = TREE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard
         .as_mut()
         .and_then(Arc::get_mut)
-        .is_some_and(|tree| tree.remove_node(path))
+        .is_some_and(|tree| tree.remove_node(path, bytes))
 }
 pub fn invalidate() {
     if let Some(old) = TREE
@@ -362,12 +368,22 @@ mod tests {
         b.add_file(a, "y", 7);
         let root = PathBuf::from("C:\\");
         let mut t = b.finish(root.clone(), ScanBackend::NativeDirectory);
-        assert!(t.remove_node(&root.join("A").join("y")));
+        assert!(t.remove_node(&root.join("A").join("y"), 7));
         let s = t.snapshot(&root, 1).unwrap();
         assert_eq!((s.bytes, s.entry_count), (3, 1));
         let child = t.snapshot(&root.join("A"), 1).unwrap();
         assert_eq!(child.entries.len(), 1);
-        assert!(!t.remove_node(&root.join("missing")));
+        assert!(!t.remove_node(&root.join("missing"), 0));
+        assert!(!t.remove_node(&root.join("missing").join("tiny"), 10));
+        // A small file is only a part of the sum of its folder.
+        let mut b = TreeBuilder::new(100);
+        let a = b.add_dir(0, "A");
+        b.add_file(a, "tiny", 10);
+        b.add_file(a, "big", 500);
+        let mut t = b.finish(root.clone(), ScanBackend::NativeDirectory);
+        assert!(t.remove_node(&root.join("A").join("tiny"), 10));
+        let s = t.snapshot(&root, 1).unwrap();
+        assert_eq!((s.bytes, s.entry_count), (500, 1));
     }
     #[test]
     fn small_files_fold_into_the_folder_total() {

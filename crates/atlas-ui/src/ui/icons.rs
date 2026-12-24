@@ -47,8 +47,13 @@ pub(crate) enum AtlasIcon {
     List,
     Columns,
     CaretDown,
+    CaretLeft,
     CaretRight,
-    Music,
+    DotsThree,
+    CaptionClose,
+    CaptionMinimize,
+    CaptionMaximize,
+    CaptionRestore,
     Search,
     Copy,
     Scissors,
@@ -67,6 +72,8 @@ pub(crate) enum AtlasIcon {
     SplitHorizontal,
     SplitVertical,
     SidebarSimple,
+    /// The same, for the preview on the right.
+    SidebarSimpleRight,
     Eye,
     PencilSimple,
     ArrowCounterClockwise,
@@ -83,7 +90,6 @@ pub(crate) enum AtlasIcon {
     DiscordLogo,
     Lifebuoy,
     TerminalWindow,
-    BookmarkSimple,
     X,
     Minus,
     Funnel,
@@ -94,13 +100,13 @@ pub(crate) enum AtlasIcon {
     ArrowDown,
     TrayArrowDown,
     Lock,
+    LockOpen,
     // Settings palette.
     Check,
     ArrowUpRight,
     Info,
     Keyboard,
     TextAa,
-    TextT,
     Gauge,
     CursorClick,
     Drop,
@@ -113,11 +119,16 @@ pub(crate) enum AtlasIcon {
     Translate,
     FolderOpen,
     FileZip,
+    // Activity: notifications and transfers.
+    Pause,
+    Play,
+    Warning,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum FileTypeIcon {
     Folder,
+    EmptyFolder,
     File,
     Document,
     Pdf,
@@ -128,6 +139,7 @@ pub(crate) enum FileTypeIcon {
     Python,
     Archive,
     Presentation,
+    Spreadsheet,
 }
 
 impl AtlasIcon {
@@ -140,6 +152,12 @@ impl AtlasIcon {
         !matches!(
             self,
             Self::TerminalWindow
+                | Self::CaretLeft
+                | Self::DotsThree
+                | Self::CaptionClose
+                | Self::CaptionMinimize
+                | Self::CaptionMaximize
+                | Self::CaptionRestore
                 | Self::GitBranch
                 | Self::TreeStructure
                 | Self::Gauge
@@ -166,19 +184,25 @@ impl AtlasIcon {
             Self::TextFile => "icons/ph/file-text.svg",
             Self::Download => "icons/ph/download-simple.svg",
             Self::Image => "icons/ph/image.svg",
-            Self::Audio | Self::Music => "icons/ph/music-notes.svg",
+            Self::Audio => "icons/ph/music-notes.svg",
             Self::Video => "icons/ph/film-strip.svg",
             Self::Cloud => "icons/ph/cloud.svg",
             Self::HardDrives => "icons/ph/hard-drives.svg",
             Self::HardDrive => "icons/ph/hard-drive.svg",
             Self::HardDriveSystem => "icons/ph/hard-drive-system.svg",
             Self::Usb => "icons/ph/usb.svg",
-            Self::Details => "icons/ph/list-dashes.svg",
+            Self::Details => "icons/ph/list-bullets.svg",
             Self::Grid => "icons/ph/grid-four.svg",
-            Self::List => "icons/ph/list-bullets.svg",
+            Self::List => "icons/ph/list-columns.svg",
             Self::Columns => "icons/ph/columns.svg",
             Self::CaretDown => "icons/ph/caret-down.svg",
+            Self::CaretLeft => "icons/ph/caret-left.svg",
             Self::CaretRight => "icons/ph/caret-right.svg",
+            Self::DotsThree => "icons/ph/dots-three.svg",
+            Self::CaptionClose => "icons/ph/caption-close.svg",
+            Self::CaptionMinimize => "icons/ph/caption-minimize.svg",
+            Self::CaptionMaximize => "icons/ph/caption-maximize.svg",
+            Self::CaptionRestore => "icons/ph/caption-restore.svg",
             Self::Search => "icons/ph/magnifying-glass.svg",
             Self::Copy => "icons/ph/copy-simple.svg",
             Self::Scissors => "icons/ph/scissors.svg",
@@ -196,6 +220,7 @@ impl AtlasIcon {
             Self::SplitHorizontal => "icons/ph/split-horizontal.svg",
             Self::SplitVertical => "icons/ph/split-vertical.svg",
             Self::SidebarSimple => "icons/ph/sidebar-simple.svg",
+            Self::SidebarSimpleRight => "icons/ph/sidebar-simple-right.svg",
             Self::Eye => "icons/ph/eye.svg",
             Self::PencilSimple => "icons/ph/pencil-simple.svg",
             Self::ArrowCounterClockwise => "icons/ph/arrow-counter-clockwise.svg",
@@ -212,7 +237,6 @@ impl AtlasIcon {
             Self::DiscordLogo => "icons/ph/discord-logo.svg",
             Self::Lifebuoy => "icons/ph/lifebuoy.svg",
             Self::TerminalWindow => "icons/ph/terminal-window.svg",
-            Self::BookmarkSimple => "icons/ph/bookmark-simple.svg",
             Self::X => "icons/ph/x.svg",
             Self::Minus => "icons/ph/minus.svg",
             Self::Funnel => "icons/ph/funnel.svg",
@@ -223,12 +247,12 @@ impl AtlasIcon {
             Self::ArrowDown => "icons/ph/arrow-down.svg",
             Self::TrayArrowDown => "icons/ph/tray-arrow-down.svg",
             Self::Lock => "icons/ph/lock-simple.svg",
+            Self::LockOpen => "icons/ph/lock-simple-open.svg",
             Self::Check => "icons/ph/check.svg",
             Self::ArrowUpRight => "icons/ph/arrow-up-right.svg",
             Self::Info => "icons/ph/info.svg",
             Self::Keyboard => "icons/ph/keyboard.svg",
             Self::TextAa => "icons/ph/text-aa.svg",
-            Self::TextT => "icons/ph/text-t.svg",
             Self::Gauge => "icons/ph/gauge.svg",
             Self::CursorClick => "icons/ph/cursor-click.svg",
             Self::Drop => "icons/ph/drop.svg",
@@ -241,6 +265,9 @@ impl AtlasIcon {
             Self::Translate => "icons/ph/translate.svg",
             Self::FolderOpen => "icons/ph/folder-open.svg",
             Self::FileZip => "icons/ph/file-zip.svg",
+            Self::Pause => "icons/ph/pause-fill.svg",
+            Self::Play => "icons/ph/play-fill.svg",
+            Self::Warning => "icons/ph/warning-circle.svg",
         }
     }
 
@@ -257,7 +284,7 @@ impl AtlasIcon {
             Self::TextFile => "icons/ph/file-text-duotone.svg",
             Self::Download => "icons/ph/download-simple-duotone.svg",
             Self::Image => "icons/ph/image-duotone.svg",
-            Self::Audio | Self::Music => "icons/ph/music-notes-duotone.svg",
+            Self::Audio => "icons/ph/music-notes-duotone.svg",
             Self::Video => "icons/ph/film-strip-duotone.svg",
             Self::Cloud => "icons/ph/cloud-duotone.svg",
             Self::HardDrives => "icons/ph/hard-drives-duotone.svg",
@@ -270,7 +297,6 @@ impl AtlasIcon {
             Self::TrayArrowDown => "icons/ph/tray-arrow-down-duotone.svg",
             Self::ClockCounterClockwise => "icons/ph/clock-counter-clockwise-duotone.svg",
             Self::Tag => "icons/ph/tag-duotone.svg",
-            Self::BookmarkSimple => "icons/ph/bookmark-simple-duotone.svg",
             Self::Star => "icons/ph/star-duotone.svg",
             _ => self.path(),
         }
@@ -278,20 +304,59 @@ impl AtlasIcon {
 }
 
 impl FileTypeIcon {
+    pub(crate) const ALL: &'static [Self] = &[
+        Self::Folder,
+        Self::EmptyFolder,
+        Self::File,
+        Self::Document,
+        Self::Pdf,
+        Self::Image,
+        Self::Audio,
+        Self::Video,
+        Self::Code,
+        Self::Python,
+        Self::Archive,
+        Self::Presentation,
+        Self::Spreadsheet,
+    ];
+
+    /// Detailed drawing, for grid tiles and previews.
     #[inline]
     pub(crate) const fn path(self) -> &'static str {
         match self {
-            Self::Folder => "icons/filetypes/liquid-glass/folder.png",
-            Self::File => "icons/filetypes/liquid-glass/file.png",
-            Self::Document => "icons/filetypes/liquid-glass/document.png",
-            Self::Pdf => "icons/filetypes/liquid-glass/pdf.png",
-            Self::Image => "icons/filetypes/liquid-glass/image.png",
-            Self::Audio => "icons/filetypes/liquid-glass/audio.png",
-            Self::Video => "icons/filetypes/liquid-glass/video.png",
-            Self::Code => "icons/filetypes/liquid-glass/code.png",
-            Self::Python => "icons/filetypes/liquid-glass/python.png",
-            Self::Archive => "icons/filetypes/liquid-glass/archive.png",
-            Self::Presentation => "icons/filetypes/liquid-glass/presentation.png",
+            Self::Folder => "icons/filetypes/mac/folder.png",
+            Self::EmptyFolder => "icons/filetypes/mac/folder-empty.png",
+            Self::File => "icons/filetypes/mac/file.png",
+            Self::Document => "icons/filetypes/mac/document.png",
+            Self::Pdf => "icons/filetypes/mac/pdf.png",
+            Self::Image => "icons/filetypes/mac/image.png",
+            Self::Audio => "icons/filetypes/mac/audio.png",
+            Self::Video => "icons/filetypes/mac/video.png",
+            Self::Code => "icons/filetypes/mac/code.png",
+            Self::Python => "icons/filetypes/mac/python.png",
+            Self::Archive => "icons/filetypes/mac/archive.png",
+            Self::Presentation => "icons/filetypes/mac/presentation.png",
+            Self::Spreadsheet => "icons/filetypes/mac/spreadsheet.png",
+        }
+    }
+
+    /// Simplified drawing that stays legible at row size.
+    #[inline]
+    pub(crate) const fn row_path(self) -> &'static str {
+        match self {
+            // At row size both read the same.
+            Self::Folder | Self::EmptyFolder => "icons/filetypes/mac/folder-small.png",
+            Self::File => "icons/filetypes/mac/file-small.png",
+            Self::Document => "icons/filetypes/mac/document-small.png",
+            Self::Pdf => "icons/filetypes/mac/pdf-small.png",
+            Self::Image => "icons/filetypes/mac/image-small.png",
+            Self::Audio => "icons/filetypes/mac/audio-small.png",
+            Self::Video => "icons/filetypes/mac/video-small.png",
+            Self::Code => "icons/filetypes/mac/code-small.png",
+            Self::Python => "icons/filetypes/mac/python-small.png",
+            Self::Archive => "icons/filetypes/mac/archive-small.png",
+            Self::Presentation => "icons/filetypes/mac/presentation-small.png",
+            Self::Spreadsheet => "icons/filetypes/mac/spreadsheet-small.png",
         }
     }
 }
@@ -350,13 +415,14 @@ pub(crate) fn theme_icon(
 pub(crate) fn windows_icon_glyph(kind: AtlasIcon) -> &'static str {
     match kind {
         AtlasIcon::Lock => "\u{E72E}",
+        AtlasIcon::LockOpen => "\u{E785}",
         AtlasIcon::House => "\u{E80F}",
         AtlasIcon::Monitor => "\u{E7F4}",
         AtlasIcon::Folder => "\u{E8B7}",
         AtlasIcon::File | AtlasIcon::TextFile => "\u{E8A5}",
         AtlasIcon::Download => "\u{E896}",
         AtlasIcon::Image => "\u{E8B9}",
-        AtlasIcon::Audio | AtlasIcon::Music => "\u{EC4F}",
+        AtlasIcon::Audio => "\u{EC4F}",
         AtlasIcon::Video => "\u{E8B2}",
         AtlasIcon::Cloud => "\u{E753}",
         AtlasIcon::HardDrives | AtlasIcon::HardDrive | AtlasIcon::HardDriveSystem => "\u{EDA2}",
@@ -369,7 +435,6 @@ pub(crate) fn windows_icon_glyph(kind: AtlasIcon) -> &'static str {
         AtlasIcon::Plus => "\u{E710}",
         AtlasIcon::X => "\u{E711}",
         AtlasIcon::Search => "\u{E721}",
-        AtlasIcon::BookmarkSimple => "\u{E734}",
         AtlasIcon::CaretDown => "\u{E70D}",
         AtlasIcon::CaretRight => "\u{E76C}",
         AtlasIcon::Details => "\u{E8FD}",
@@ -391,6 +456,7 @@ pub(crate) fn windows_icon_glyph(kind: AtlasIcon) -> &'static str {
         AtlasIcon::SplitHorizontal => "\u{E9EF}",
         AtlasIcon::SplitVertical => "\u{E9F0}",
         AtlasIcon::SidebarSimple => "\u{E700}",
+        AtlasIcon::SidebarSimpleRight => "\u{E90D}",
         AtlasIcon::Eye => "\u{E890}",
         AtlasIcon::PencilSimple => "\u{E70F}",
         AtlasIcon::ArrowCounterClockwise => "\u{E72C}",
@@ -417,8 +483,10 @@ pub(crate) fn windows_icon_glyph(kind: AtlasIcon) -> &'static str {
         AtlasIcon::Info => "\u{E946}",
         AtlasIcon::Keyboard => "\u{E765}",
         AtlasIcon::TextAa => "\u{E8D2}",
-        AtlasIcon::TextT => "\u{E8E9}",
         AtlasIcon::MagnifyingGlassPlus => "\u{E8A3}",
+        AtlasIcon::Pause => "\u{E769}",
+        AtlasIcon::Play => "\u{E768}",
+        AtlasIcon::Warning => "\u{E783}",
         // No faithful Fluent glyph; excluded via has_windows_glyph().
         AtlasIcon::Gauge
         | AtlasIcon::CursorClick
@@ -430,64 +498,32 @@ pub(crate) fn windows_icon_glyph(kind: AtlasIcon) -> &'static str {
         | AtlasIcon::ArrowsVertical
         | AtlasIcon::Translate
         | AtlasIcon::FolderOpen
+        | AtlasIcon::CaretLeft
+        | AtlasIcon::DotsThree
+        | AtlasIcon::CaptionClose
+        | AtlasIcon::CaptionMinimize
+        | AtlasIcon::CaptionMaximize
+        | AtlasIcon::CaptionRestore
         | AtlasIcon::FileZip => "",
     }
 }
 
-#[inline]
-pub(crate) fn atlas_logo(size: f32) -> AnyElement {
-    img("icons/atlas-logo.png")
-        .size(crate::ui::rem_px(size))
-        .flex_none()
-        .into_any_element()
-}
-
-/// Cache the white artwork for dark surfaces and solid black ink for light ones.
-fn atlas_logo_image(dark: bool) -> std::sync::Arc<gpui::RenderImage> {
-    use std::sync::{Arc, LazyLock};
-    fn decode(dark: bool) -> Arc<gpui::RenderImage> {
-        let mut pixels =
-            image::load_from_memory(include_bytes!("../../assets/icons/atlas-logo.png"))
-                .expect("embedded Atlas logo must decode")
-                .into_rgba8();
-        for pixel in pixels.pixels_mut() {
-            if !dark {
-                // The white source has watermark opacity (48/255 in its body).
-                // Use solid black ink on light surfaces, retaining antialiased edges.
-                pixel.0[..3].fill(0);
-                pixel.0[3] = (u16::from(pixel.0[3]) * 255 / 48).min(255) as u8;
-            }
-            pixel.0.swap(0, 2); // GPUI uploads straight BGRA.
-        }
-        Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]))
-    }
-    static WHITE: LazyLock<Arc<gpui::RenderImage>> = LazyLock::new(|| decode(true));
-    static BLACK: LazyLock<Arc<gpui::RenderImage>> = LazyLock::new(|| decode(false));
-    if dark {
-        WHITE.clone()
-    } else {
-        BLACK.clone()
-    }
-}
-
-pub(crate) fn themed_atlas_logo(size: f32, dark: bool) -> AnyElement {
-    img(atlas_logo_image(dark))
-        .size(crate::ui::rem_px(size))
-        .flex_none()
-        .into_any_element()
-}
-
-/// Fallback file-type icon (built-in liquid-glass PNG set), used when the active
+/// Fallback file-type icon (built-in PNG set), used when the active
 /// icon theme has no rasterised texture for this entry. Themed icons (VSCode or an
 /// extension-provided theme) flow through [`crate::app::App::icon_tex_for_entry`]
 /// and the resvg pipeline instead.
 #[inline]
 pub(crate) fn file_type_icon(kind: &FileKind, extension: Option<&str>, size: f32) -> AnyElement {
-    img(file_type_icon_kind(kind, extension).path())
-        .w(crate::ui::rem_px(size))
-        .h(crate::ui::rem_px(size))
-        .flex_none()
-        .into_any_element()
+    let art = file_type_icon_kind(kind, extension);
+    img(if size <= 48. {
+        art.row_path()
+    } else {
+        art.path()
+    })
+    .w(crate::ui::rem_px(size))
+    .h(crate::ui::rem_px(size))
+    .flex_none()
+    .into_any_element()
 }
 
 #[inline]
@@ -517,10 +553,9 @@ fn file_type_icon_for_ext(ext: &str) -> FileTypeIcon {
         FileTypeIcon::Archive
     } else if matches_ext(ext, PRESENTATION_EXTS) {
         FileTypeIcon::Presentation
-    } else if matches_ext(ext, DOCUMENT_EXTS)
-        || matches_ext(ext, SPREADSHEET_EXTS)
-        || matches_ext(ext, TEXT_EXTS)
-    {
+    } else if matches_ext(ext, SPREADSHEET_EXTS) {
+        FileTypeIcon::Spreadsheet
+    } else if matches_ext(ext, DOCUMENT_EXTS) || matches_ext(ext, TEXT_EXTS) {
         FileTypeIcon::Document
     } else {
         FileTypeIcon::File

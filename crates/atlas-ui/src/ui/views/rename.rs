@@ -3,7 +3,10 @@ use atlas_model::clamp::ClampLenient;
 use atlas_model::pane::TabId;
 use gpui::prelude::*;
 use gpui::ColorExt as _;
-use gpui::{div, px, AnyElement, Entity, Hsla, MouseButton, Pixels, SharedString, TextRun, Window};
+use gpui::{
+    div, px, AnyElement, Entity, FontWeight, Hsla, MouseButton, Pixels, SharedString, TextRun,
+    Window,
+};
 use gpui_component::{input::InputState, ActiveTheme};
 use std::path::Path;
 
@@ -21,7 +24,7 @@ pub(super) fn active_input(
                     .tab_states
                     .get(&pane_id)
                     .and_then(|ts| ts.entries.get(entry_idx))
-                    .is_some_and(|entry| entry.path() == edit.path)
+                    .is_some_and(|entry| entry.is_at(&edit.path))
         })
         .map(|edit| edit.input.clone())
 }
@@ -37,22 +40,10 @@ pub(super) fn active_input_for_path(
         .map(|edit| edit.input.clone())
 }
 
-pub(super) const DIM_OPACITY: f32 = 0.45;
+/// Between the edge of the field and its text, before zoom.
+pub(super) const FIELD_PAD: f32 = 3.0;
 /// Subtle dimming for hidden files and folders (matches Nautilus / Explorer / Finder).
 pub(super) const HIDDEN_OPACITY: f32 = 0.58;
-
-/// Combine content-level dimming (inactive entries during rename, hidden files)
-/// without dimming the row's selection highlight pill behind it.
-pub(super) fn item_content_opacity(dimmed: bool, hidden: bool) -> Option<f32> {
-    let mut opacity = 1.0_f32;
-    if dimmed {
-        opacity *= DIM_OPACITY;
-    }
-    if hidden {
-        opacity *= HIDDEN_OPACITY;
-    }
-    (opacity < 1.0).then_some(opacity)
-}
 
 /// Paint a compact corner arrow badge over an entry's icon to denote a symbolic link.
 pub(super) fn paint_symlink_badge(
@@ -108,48 +99,18 @@ pub(super) fn cut_path_opacity(app: &gpui::WeakEntity<App>, path: &Path, cx: &gp
     }
 }
 
-pub(super) fn cut_entry_opacity(
-    app: &gpui::WeakEntity<App>,
-    pane: TabId,
-    index: usize,
-    cx: &gpui::App,
-) -> f32 {
-    app.upgrade().map_or(1.0, |entity| {
-        let app = entity.read(cx);
-        app.state
-            .tab_states
-            .get(&pane)
-            .and_then(|tab| tab.entries.get(index))
-            .map_or(1.0, |entry| {
-                if app.state.system_cut_paths.contains(&entry.path()) {
-                    0.5
-                } else {
-                    1.0
-                }
-            })
-    })
-}
-
-pub(super) fn dim_other_entry(app: &App, pane_id: TabId, entry_idx: usize) -> bool {
-    app.rename_edit.as_ref().is_some_and(|edit| {
-        edit.pane == pane_id
-            && app.state.batch_rename.is_none()
-            && active_input(app, pane_id, entry_idx).is_none()
-    })
-}
-
-pub(super) fn dim_other_path(app: &App, pane_id: TabId, path: &Path) -> bool {
-    app.rename_edit.as_ref().is_some_and(|edit| {
-        edit.pane == pane_id && app.state.batch_rename.is_none() && edit.path != path
-    })
-}
-
 /// `max_px` and the return value are real pixels — callers pass an already
 /// zoom-scaled bound (`font_size` likewise already reflects the current zoom).
 /// Only the fixed lower bound (72px at zoom 1) is scaled internally, since it
 /// has no other source to inherit the scale from.
-pub(super) fn input_width(name: &str, max_px: f32, font_size: Pixels, window: &mut Window) -> f32 {
-    let width = text_width(name, font_size, window);
+pub(super) fn input_width(
+    name: &str,
+    max_px: f32,
+    font_size: Pixels,
+    weight: FontWeight,
+    window: &mut Window,
+) -> f32 {
+    let width = text_width(name, font_size, weight, window);
     let scale = f32::from(window.rem_size()) / crate::ui::BASE_PX;
     let max_px = max_px.max(0.0);
     // Include both insets, the caret and fractional glyph rounding. A tight
@@ -157,12 +118,18 @@ pub(super) fn input_width(name: &str, max_px: f32, font_size: Pixels, window: &m
     (width.ceil() + 6.0 * scale + 4.0).clamp_lenient((72.0 * scale).min(max_px), max_px)
 }
 
-fn text_width(name: &str, font_size: Pixels, window: &mut Window) -> f32 {
+pub(super) fn text_width(
+    name: &str,
+    font_size: Pixels,
+    weight: FontWeight,
+    window: &mut Window,
+) -> f32 {
     let text: SharedString = name.to_string().into();
-    let style = window.text_style();
+    let mut font = window.text_style().font();
+    font.weight = weight;
     let run = TextRun {
         len: text.len(),
-        font: style.font(),
+        font,
         color: Hsla::default(),
         background_color: None,
         underline: None,
@@ -192,6 +159,7 @@ pub(super) fn input_element(
     input_element_aligned(input, view, height, font_size, false, window, cx)
 }
 
+/// The one of a card, whose name is of medium weight.
 pub(super) fn centered_input_element(
     input: &Entity<InputState>,
     view: &Entity<App>,
@@ -206,7 +174,8 @@ pub(super) fn centered_input_element(
     // their first letters outside a centered viewport.
     let value = input.read(cx).value();
     let scale = f32::from(window.rem_size()) / crate::ui::BASE_PX;
-    let centered = text_width(&value, font_size, window) + 6.0 * scale + 4.0 <= width.as_f32();
+    let text = text_width(&value, font_size, FontWeight::MEDIUM, window);
+    let centered = text + 6.0 * scale + 4.0 <= width.as_f32();
     input_element_aligned(input, view, height, font_size, centered, window, cx)
 }
 
@@ -221,16 +190,23 @@ fn input_element_aligned(
 ) -> AnyElement {
     let commit_view = view.clone();
     let theme = cx.theme();
-    let foreground = theme.foreground;
     let selection = theme.selection;
-    let padding = px(3.0 * f32::from(window.rem_size()) / crate::ui::BASE_PX);
+    let padding = px(FIELD_PAD * f32::from(window.rem_size()) / crate::ui::BASE_PX);
+    // The ring is a shadow, so the field keeps the exact box of the name it replaces.
+    let ring = |spread: f32, color: Hsla| {
+        gpui::BoxShadow::new(px(0.0), px(0.0), color).spread_radius(px(spread))
+    };
     div()
         .id(("inline-rename-input", input.entity_id()))
         .w_full()
         .h(height)
-        .bg(gpui::transparent_black())
-        .text_color(foreground)
-        .rounded_sm()
+        .bg(crate::ui::kit::raised_card(cx))
+        .text_color(theme.foreground)
+        .rounded(px(4.0))
+        .shadow(vec![
+            ring(3.5, theme.accent.opacity(0.28)),
+            ring(1.0, theme.accent),
+        ])
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
             cx.stop_propagation();
@@ -256,28 +232,6 @@ fn input_element_aligned(
         .capture_action(window.listener_for(view, App::rename_next_action))
         .capture_action(window.listener_for(view, App::rename_previous_action))
         .capture_key_down(move |ev, window, cx| match ev.keystroke.key.as_str() {
-            key if commit_view.read(cx).state.batch_rename.is_some()
-                && !ev.keystroke.modifiers.control
-                && !ev.keystroke.modifiers.platform
-                && {
-                    let key = if ev.keystroke.key_char.as_deref() == Some("#") {
-                        "#"
-                    } else {
-                        key
-                    };
-                    commit_view.update(cx, |this, cx| {
-                        this.batch_rename_key(
-                            key,
-                            ev.keystroke.modifiers.alt,
-                            ev.keystroke.modifiers.shift,
-                            window,
-                            cx,
-                        )
-                    })
-                } =>
-            {
-                cx.stop_propagation();
-            }
             "enter" => {
                 commit_view.update(cx, App::commit_rename);
                 cx.stop_propagation();

@@ -78,7 +78,8 @@ pub const fn is_virtual_cell(cell: usize) -> bool {
 pub enum GroupFlow {
     /// One header per full-width row (Details).
     Rows,
-    /// A group starts in a fresh column of `rows` cells; its header tops it (List).
+    /// Down columns of `rows` cells. A group follows the one before, a line apart, and its
+    /// header always has a file under it (List).
     Columns { rows: usize },
     /// Row-major wrap of `cols` cells (Grid). Headers take no cell: they are bands
     /// between rows (see `RowBands`) and `GroupHeader::cell` is the group's first cell.
@@ -93,8 +94,6 @@ pub struct GroupHeader {
     pub label: String,
     pub count: usize,
     pub collapsed: bool,
-    /// Columns covered by the group (always 1 for `GroupFlow::Rows`).
-    pub span: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -130,8 +129,14 @@ pub fn flow_cells(rows: &[GroupRow], flow: GroupFlow) -> GroupCells {
                 match flow {
                     GroupFlow::Columns { rows } => {
                         let rows = rows.max(2);
-                        while !cells.len().is_multiple_of(rows) {
-                            cells.push(PAD_CELL);
+                        let row = cells.len() % rows;
+                        if row > 0 {
+                            let apart = usize::from(
+                                cells.last().is_some_and(|cell| !is_virtual_cell(*cell)),
+                            );
+                            let fits = row + apart + 1 + usize::from(!collapsed) <= rows;
+                            let blank = if fits { apart } else { rows - row };
+                            cells.extend(std::iter::repeat_n(PAD_CELL, blank));
                         }
                     }
                     GroupFlow::Wrap { cols } => {
@@ -154,28 +159,9 @@ pub fn flow_cells(rows: &[GroupRow], flow: GroupFlow) -> GroupCells {
                     label: label.clone(),
                     count: *count,
                     collapsed: *collapsed,
-                    span: 1,
                 });
             }
-            GroupRow::Entry(index) => {
-                // Every column of a group keeps its top row for the header band,
-                // so a wrapped group never has files under the divider.
-                if let GroupFlow::Columns { rows } = flow {
-                    if cells.len().is_multiple_of(rows.max(2)) {
-                        cells.push(PAD_CELL);
-                    }
-                }
-                cells.push(*index);
-            }
-        }
-    }
-    if let GroupFlow::Columns { rows } = flow {
-        let rows = rows.max(2);
-        let total = cells.len();
-        let starts: Vec<usize> = headers.iter().map(|h| h.cell).collect();
-        for (i, header) in headers.iter_mut().enumerate() {
-            let end = starts.get(i + 1).copied().unwrap_or(total);
-            header.span = (end - header.cell).div_ceil(rows).max(1);
+            GroupRow::Entry(index) => cells.push(*index),
         }
     }
     GroupCells {
@@ -259,23 +245,29 @@ impl RowBands {
 }
 
 /// Moves the keyboard cursor by `delta` cells without ever landing on a header or
-/// padding cell. Padding at a row/column end resolves to the nearest real cell
-/// before it; headers resolve in the direction of travel.
+/// padding cell. A header gives way to the file under it and padding to the nearest
+/// one before it, unless that leads nowhere further.
 pub fn grouped_step(cells: &[usize], current: usize, delta: isize) -> Option<usize> {
     let last = cells.len().checked_sub(1)?;
     let target = (current as isize + delta).clamp_lenient(0, last as isize) as usize;
     if !is_virtual_cell(cells[target]) {
         return Some(target);
     }
-    let forward = delta > 0 && cells[target] != PAD_CELL;
-    let after = || (target..=last).find(|i| !is_virtual_cell(cells[*i]));
-    let before = || (0..target).rev().find(|i| !is_virtual_cell(cells[*i]));
-    let found = if forward {
-        after().or_else(before)
-    } else {
-        before().or_else(after)
+    let file = |i: &usize| !is_virtual_cell(cells[*i]);
+    let further = |i: &usize| {
+        if delta > 0 {
+            *i > current
+        } else {
+            *i < current
+        }
     };
-    found.filter(|i| *i != current)
+    let after = || (target..=last).find(file).filter(further);
+    let before = || (0..target).rev().find(file).filter(further);
+    if cells[target] == PAD_CELL {
+        before().or_else(after)
+    } else {
+        after().or_else(before)
+    }
 }
 
 /// Returns both virtual rows and keyboard/shift-selection order. Entry order
@@ -688,8 +680,8 @@ mod tests {
     }
 
     #[test]
-    fn flow_cells_pad_columns_and_keep_headers_out_of_entry_space() {
-        let rows = vec![
+    fn groups_follow_one_another_down_the_columns() {
+        let mut rows = vec![
             GroupRow::Header {
                 id: "a".into(),
                 label: "A".into(),
@@ -712,14 +704,27 @@ mod tests {
         assert_eq!(flat.cells.len(), 7);
         assert!(is_virtual_cell(flat.cells[0]) && flat.cells[1] == 7);
         assert_eq!(flat.header_at(flat.cells[2]).unwrap().id, "b");
-        let columns = flow_cells(&rows, GroupFlow::Columns { rows: 4 });
-        // A: [H,7,pad,pad]  B: [H,0,1,2] [pad,3]: row 0 of every column is the band.
-        assert_eq!(columns.cells[2], PAD_CELL);
-        assert_eq!(columns.headers[1].cell, 4);
-        assert_eq!((columns.headers[0].span, columns.headers[1].span), (1, 2));
-        assert!(columns.header_at(PAD_CELL).is_none());
-        assert_eq!(columns.cells[8], PAD_CELL);
-        assert_eq!(columns.position_of(3), Some(9));
+        assert!(flat.header_at(PAD_CELL).is_none());
+        let columns = |rows: &[GroupRow], tall| {
+            let flow = flow_cells(rows, GroupFlow::Columns { rows: tall });
+            (flow.cells.to_vec(), flow.headers[1].cell)
+        };
+        let (a, b, gap) = (HEADER_CELL_BASE, HEADER_CELL_BASE + 1, PAD_CELL);
+        assert_eq!(
+            columns(&rows, 6),
+            (vec![a, 7, gap, b, 0, 1, 2, 3], 3),
+            "a line apart, and on to the next column"
+        );
+        assert_eq!(
+            columns(&rows, 4),
+            (vec![a, 7, gap, gap, b, 0, 1, 2, 3], 4),
+            "no room for a file under the header"
+        );
+        rows.truncate(3);
+        if let GroupRow::Header { collapsed, .. } = &mut rows[2] {
+            *collapsed = true;
+        }
+        assert_eq!(columns(&rows, 4), (vec![a, 7, gap, b], 3));
     }
 
     #[test]
@@ -780,11 +785,15 @@ mod tests {
             4,
         ];
         assert_eq!(grouped_step(&cells, 1, 1), Some(2));
-        // Padding resolves back into the row, so there is nowhere further to go.
-        assert_eq!(grouped_step(&cells, 2, 1), None);
+        // After the last file of a group comes the first of the next.
+        assert_eq!(grouped_step(&cells, 2, 1), Some(5));
         assert_eq!(grouped_step(&cells, 2, 2), Some(5));
         assert_eq!(grouped_step(&cells, 5, -1), Some(2));
         assert_eq!(grouped_step(&cells, 7, 5), Some(7));
+        // From one column to the one before, whose first line is a header.
+        assert_eq!(grouped_step(&cells, 6, -6), Some(1));
+        // The padding under a short column leads to its last file.
+        assert_eq!(grouped_step(&cells, 1, 2), Some(2));
     }
 
     #[test]

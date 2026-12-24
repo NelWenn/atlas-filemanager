@@ -1,23 +1,28 @@
-//! Neutral window controls and a native caption area behind the top row.
+//! Windows' own window controls and a native caption area behind the top row.
 //! This layer floats over the shell and never changes the workspace's insets.
 
 use crate::app::App;
-use crate::ui::glass::control_colors;
-#[cfg(not(windows))]
-use crate::ui::icons::{icon, AtlasIcon};
+use crate::ui::dock::GUTTER;
+use crate::ui::icons::AtlasIcon;
+use crate::ui::kit::{self, ROW_RADIUS, TOOLBAR_HEIGHT, TOOL_SIZE};
 use crate::ui::motion::MotionFeedbackExt as _;
+use crate::ui::rem_px;
 use gpui::prelude::*;
 use gpui::ColorExt as _;
 use gpui::{
-    div, px, AnyElement, Bounds, Context, Hsla, MouseButton, Pixels, Window, WindowControlArea,
+    div, px, svg, AnyElement, Bounds, Entity, MouseButton, Pixels, Window, WindowControlArea,
 };
-use gpui_component::{h_flex, tooltip::Tooltip, ActiveTheme, InteractiveElementExt};
+use gpui_component::{ActiveTheme as _, InteractiveElementExt};
 
-const CONTROL_SIZE: f32 = 28.0;
-const GAP: f32 = 4.0;
-const WIDTH: f32 = CONTROL_SIZE * 3.0 + GAP * 2.0;
-pub(crate) const HEIGHT: f32 = 30.0;
-const INSET: f32 = 16.0;
+const CONTROL_GLYPH: f32 = 12.0;
+/// Between two buttons, and beside the last one: those of the toolbars.
+const CONTROL_GAP: f32 = 4.0;
+const CONTROL_SIDE: f32 = 10.0;
+/// Before the first one, with the margin of the row it is on: see [`divider`].
+const CONTROL_LEAD: f32 = 6.0;
+/// Width of the three buttons on their card, then from the edge of the window, at 100 % zoom.
+const CONTROLS_ON_CARD: f32 = CONTROL_LEAD + 3.0 * TOOL_SIZE + 2.0 * CONTROL_GAP + CONTROL_SIDE;
+pub(crate) const CONTROLS_WIDTH: f32 = CONTROLS_ON_CARD + GUTTER;
 
 impl App {
     /// Keep Linux X11/Wayland WM decorations synchronized with `settings.show_titlebar`.
@@ -26,7 +31,7 @@ impl App {
     pub(crate) fn sync_linux_window_decorations(
         &self,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &mut gpui::Context<Self>,
     ) {
         #[cfg(target_os = "linux")]
         {
@@ -72,136 +77,47 @@ impl App {
     }
 }
 
-pub(crate) fn controls_top(row_height: Pixels, workspace_inset: Pixels, zoom: f32) -> Pixels {
-    workspace_inset + ((row_height - px(HEIGHT * zoom)) / 2.0).max(px(0.0))
+/// The window buttons, and the strip that moves the window, for a layer that covers them both. It goes
+/// under the dialog of that layer, which may reach over it.
+#[derive(IntoElement)]
+pub(crate) struct Caption {
+    pub app: Entity<App>,
+    /// Beside a palette, a press on the strip puts the palette away instead.
+    pub strip: bool,
 }
 
-/// Only chrome that actually reaches the floating corner gives up horizontal
-/// space. Other split panes keep their entire tab strip.
-pub(crate) fn unobstructed_width(
-    bounds: Bounds<Pixels>,
-    viewport_width: Pixels,
-    controls_top: Pixels,
-    zoom: f32,
-) -> Pixels {
-    if bounds.top() >= controls_top + px(HEIGHT * zoom) || bounds.bottom() <= controls_top {
-        return bounds.size.width;
-    }
-    let corner_left = viewport_width - px((INSET + WIDTH + GAP) * zoom);
-    bounds
-        .size
-        .width
-        .min((corner_left - bounds.left()).max(px(0.0)))
-}
-
-/// Measures the real div-based tab strip after its window-space bounds are
-/// known, as GPUI's virtual lists do. This avoids reserving space in every pane
-/// or estimating a split's position from last frame's cached bounds.
-pub(crate) struct CornerTabStrip {
-    strip: AnyElement,
-    height: Pixels,
-    controls_top: Pixels,
-}
-
-impl CornerTabStrip {
-    pub(crate) fn new(strip: AnyElement, height: Pixels, controls_top: Pixels) -> Self {
-        Self {
-            strip,
-            height,
-            controls_top,
-        }
+impl RenderOnce for Caption {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let shown = self.app.read(cx).show_client_titlebar(window);
+        let height = px(GUTTER) + rem_px(TOOLBAR_HEIGHT).to_pixels(window.rem_size());
+        div()
+            .absolute()
+            .inset_0()
+            .children((shown && self.strip).then(|| drag_region(height)))
+            .children(shown.then(|| window_controls(window, cx)))
     }
 }
 
-impl IntoElement for CornerTabStrip {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
+/// Horizontal room the window buttons take from a row in a window this wide. Only the
+/// top-right row gives any, growing continuously as the preview slides away beside it.
+pub(crate) fn controls_clearance(row: Bounds<Pixels>, window_width: Pixels, zoom: f32) -> Pixels {
+    let below = row.top() >= px(GUTTER + TOOLBAR_HEIGHT * zoom);
+    if below {
+        return px(0.0);
     }
+    (row.right() - (window_width - px(GUTTER + CONTROLS_ON_CARD * zoom))).max(px(0.0))
 }
 
-impl gpui::Element for CornerTabStrip {
-    type RequestLayoutState = ();
-    type PrepaintState = Bounds<Pixels>;
-
-    fn id(&self) -> Option<gpui::ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&gpui::GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
-        window: &mut Window,
-        cx: &mut gpui::App,
-    ) -> (gpui::LayoutId, ()) {
-        let mut style = gpui::Style::default();
-        style.size.width = gpui::relative(1.0).into();
-        style.size.height = self.height.into();
-        style.flex_shrink = 0.0;
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&gpui::GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
-        mut bounds: Bounds<Pixels>,
-        _request_layout: &mut (),
-        window: &mut Window,
-        cx: &mut gpui::App,
-    ) -> Bounds<Pixels> {
-        bounds.size.width = unobstructed_width(
-            bounds,
-            window.viewport_size().width,
-            self.controls_top,
-            f32::from(window.rem_size()) / crate::ui::BASE_PX,
-        );
-        self.strip.layout_as_root(
-            gpui::size(
-                gpui::AvailableSpace::Definite(bounds.size.width),
-                gpui::AvailableSpace::Definite(bounds.size.height),
-            ),
-            window,
-            cx,
-        );
-        window.with_content_mask(
-            Some(gpui::ContentMask {
-                bounds,
-                ..Default::default()
-            }),
-            |window| {
-                self.strip.prepaint_at(bounds.origin, window, cx);
-            },
-        );
-        bounds
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&gpui::GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut (),
-        bounds: &mut Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut gpui::App,
-    ) {
-        window.with_content_mask(
-            Some(gpui::ContentMask {
-                bounds: *bounds,
-                ..Default::default()
-            }),
-            |window| {
-                self.strip.paint(window, cx);
-            },
-        );
-    }
+/// Parts the tools of a row from the window buttons it makes room for, which look the same: a
+/// pane has a button to close it too. It fades as the preview slides between them.
+pub(crate) fn divider(clearance: Pixels, zoom: f32, cx: &gpui::App) -> impl IntoElement {
+    div()
+        .absolute()
+        .right(clearance + px((CONTROL_SIDE - CONTROL_LEAD) / 2.0 * zoom))
+        .w(px(1.0))
+        .h(rem_px(16.0))
+        .bg(kit::ink(cx).hairline)
+        .opacity((f32::from(clearance) / (CONTROLS_ON_CARD * zoom)).min(1.0))
 }
 
 #[derive(Clone, Copy)]
@@ -219,7 +135,6 @@ pub(crate) fn drag_region(height: Pixels) -> impl IntoElement {
     thread_local! {
         static CAPTION_DRAG_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
-    let hint = rust_i18n::t!("window_drag_hint").to_string();
     div()
         .id("window-drag-region")
         .absolute()
@@ -246,106 +161,116 @@ pub(crate) fn drag_region(height: Pixels) -> impl IntoElement {
         .when(!cfg!(windows), |s| {
             s.on_double_click(|_, window, _| window.titlebar_double_click())
         })
-        .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
 }
 
-pub(crate) fn corner_titlebar(
-    top: Pixels,
-    window: &mut Window,
-    cx: &mut Context<App>,
-) -> AnyElement {
-    let colors = control_colors(cx.theme(), false);
-    let foreground = colors.foreground;
-    let hover = colors.hover;
+/// Minimize, maximize and close, where Windows has them and drawn as the other buttons of the
+/// toolbar. Each answers in all the room around it, up to the edges of the window, so that the
+/// very corner still closes it.
+pub(crate) fn window_controls(window: &Window, cx: &gpui::App) -> AnyElement {
+    let ink = kit::ink(cx);
+    let danger = cx.theme().danger;
     let maximized = window.is_maximized();
-
-    h_flex()
+    let control = |action: Control| {
+        let (id, area, label, glyph) = match action {
+            Control::Minimize => (
+                "wc-min",
+                WindowControlArea::Min,
+                "window_minimize",
+                AtlasIcon::CaptionMinimize,
+            ),
+            Control::Maximize if maximized => (
+                "wc-max",
+                WindowControlArea::Max,
+                "window_restore",
+                AtlasIcon::CaptionRestore,
+            ),
+            Control::Maximize => (
+                "wc-max",
+                WindowControlArea::Max,
+                "window_maximize",
+                AtlasIcon::CaptionMaximize,
+            ),
+            Control::Close => (
+                "wc-close",
+                WindowControlArea::Close,
+                "window_close",
+                AtlasIcon::CaptionClose,
+            ),
+        };
+        let rest = ink.fg.opacity(0.82);
+        let closes = matches!(action, Control::Close);
+        let (hover, pressed, lit) = if closes {
+            (danger.opacity(0.14), danger.opacity(0.22), danger)
+        } else {
+            (ink.hover, ink.pressed, rest)
+        };
+        div()
+            .id(id)
+            .group(id)
+            .role(gpui::Role::Button)
+            .aria_label(rust_i18n::t!(label).to_string())
+            .flex_none()
+            .h_full()
+            .pt(px(GUTTER))
+            .px(rem_px(CONTROL_GAP / 2.0))
+            .when(closes, |s| {
+                s.pr(px(GUTTER) + rem_px(CONTROL_SIDE).to_pixels(window.rem_size()))
+            })
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .id("button")
+                    .size(rem_px(TOOL_SIZE))
+                    .rounded(rem_px(ROW_RADIUS))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hover.opacity(0.0))
+                    .motion_feedback()
+                    .group_hover(id, move |s| s.bg(hover))
+                    .group_active(id, move |s| s.bg(pressed))
+                    .child(
+                        svg()
+                            .path(glyph.path())
+                            .id("glyph")
+                            .flex_none()
+                            .size(rem_px(CONTROL_GLYPH))
+                            .text_color(rest)
+                            .motion_feedback()
+                            .group_hover(id, move |s| s.text_color(lit)),
+                    ),
+            )
+            // Windows owns these non-client controls, including maximize's Snap UI.
+            .when(cfg!(windows), |s| s.window_control_area(area))
+            .when(!cfg!(windows), |s| {
+                s.on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    match action {
+                        Control::Minimize => window.minimize_window(),
+                        Control::Maximize => window.zoom_window(),
+                        Control::Close => window.remove_window(),
+                    }
+                })
+            })
+    };
+    let height = px(GUTTER) + rem_px(TOOLBAR_HEIGHT).to_pixels(window.rem_size());
+    div()
         .id("titlebar")
         .absolute()
-        .top(top)
-        .right(crate::ui::rem_px(INSET))
-        .w(crate::ui::rem_px(WIDTH))
-        .h(crate::ui::rem_px(HEIGHT))
-        .gap(crate::ui::rem_px(GAP))
-        .items_center()
-        .child(control(Control::Minimize, maximized, foreground, hover))
-        .child(control(Control::Maximize, maximized, foreground, hover))
-        .child(control(Control::Close, maximized, foreground, hover))
-        .into_any_element()
-}
-
-fn control(action: Control, maximized: bool, foreground: Hsla, hover: Hsla) -> impl IntoElement {
-    let (id, area, label) = match action {
-        Control::Minimize => ("wc-min", WindowControlArea::Min, "window_minimize"),
-        Control::Maximize => (
-            "wc-max",
-            WindowControlArea::Max,
-            if maximized {
-                "window_restore"
-            } else {
-                "window_maximize"
-            },
-        ),
-        Control::Close => ("wc-close", WindowControlArea::Close, "window_close"),
-    };
-    let label = rust_i18n::t!(label).to_string();
-    // Caption glyphs use the Windows icon font rather than heavier toolbar SVGs.
-    #[cfg(windows)]
-    let symbol = div()
-        .size(crate::ui::rem_px(10.0))
-        .flex_none()
-        .font_family("Segoe MDL2 Assets")
-        .text_size(crate::ui::rem_px(10.0))
-        .line_height(crate::ui::rem_px(10.0))
-        .child(match action {
-            Control::Minimize => "\u{E921}",
-            Control::Maximize if maximized => "\u{E923}",
-            Control::Maximize => "\u{E922}",
-            Control::Close => "\u{E8BB}",
-        })
-        .into_any_element();
-    #[cfg(not(windows))]
-    let symbol = icon(
-        match action {
-            Control::Minimize => AtlasIcon::Minus,
-            Control::Maximize if maximized => AtlasIcon::Copy,
-            Control::Maximize => AtlasIcon::Square,
-            Control::Close => AtlasIcon::X,
-        },
-        10.0,
-        foreground.opacity(0.72),
-    );
-    div()
-        .id(id)
-        .size(crate::ui::rem_px(CONTROL_SIZE))
-        .flex_none()
+        .top_0()
+        .right_0()
+        .h(height)
         .flex()
-        .items_center()
-        .justify_center()
-        .rounded(crate::ui::rem_px(8.0))
         .block_mouse_except_scroll()
-        .bg(hover.opacity(0.0))
-        .text_color(foreground.opacity(0.72))
-        .motion_feedback()
-        .hover(move |s| s.bg(hover).text_color(foreground))
-        // Windows owns these non-client controls, including maximize's Snap UI.
-        .when(cfg!(windows), |s| s.window_control_area(area))
-        .when(!cfg!(windows), |s| {
-            s.on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                match action {
-                    Control::Minimize => window.minimize_window(),
-                    Control::Maximize => window.zoom_window(),
-                    Control::Close => window.remove_window(),
-                }
-            })
-        })
-        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-        .child(symbol)
+        .child(control(Control::Minimize))
+        .child(control(Control::Maximize))
+        .child(control(Control::Close))
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -354,33 +279,20 @@ mod tests {
     use gpui::{point, size};
 
     #[test]
-    fn corner_reserves_space_only_in_the_overlapping_top_pane() {
-        let viewport_width = px(1280.0);
-        let left = Bounds::new(point(px(300.0), px(10.0)), size(px(320.0), px(46.0)));
-        let right = Bounds::new(point(px(958.0), px(10.0)), size(px(312.0), px(46.0)));
-        let below = Bounds::new(point(px(958.0), px(340.0)), size(px(312.0), px(46.0)));
-        let top = controls_top(px(34.0), px(6.0), 1.0);
+    fn only_the_top_right_row_makes_room_for_the_window_buttons() {
+        let window = px(1200.0);
+        let row = |right: f32, y: f32| {
+            Bounds::new(point(px(right - 400.0), px(y)), size(px(400.0), px(44.0)))
+        };
+        let full = controls_clearance(row(1192.0, 8.0), window, 1.0);
+        assert_eq!(full, px(CONTROLS_WIDTH - GUTTER));
+        // The preview sliding in moves the row and its clearance continuously.
         assert_eq!(
-            unobstructed_width(left, viewport_width, top, 1.0),
-            left.size.width
+            controls_clearance(row(1162.0, 8.0), window, 1.0),
+            full - px(30.0)
         );
-        assert_eq!(
-            unobstructed_width(right, viewport_width, top, 1.0),
-            px(210.0)
-        );
-        assert_eq!(
-            unobstructed_width(below, viewport_width, top, 1.0),
-            below.size.width
-        );
-    }
-
-    #[test]
-    fn controls_scale_and_narrow_tabs_never_have_negative_width() {
-        let top = controls_top(px(68.0), px(6.0), 2.0);
-        assert_eq!(top, px(10.0));
-        let right = Bounds::new(point(px(958.0), px(6.0)), size(px(312.0), px(68.0)));
-        assert_eq!(unobstructed_width(right, px(1280.0), top, 2.0), px(98.0));
-        let narrow = Bounds::new(point(px(1250.0), px(6.0)), size(px(20.0), px(68.0)));
-        assert_eq!(unobstructed_width(narrow, px(1280.0), top, 2.0), px(0.0));
+        assert_eq!(controls_clearance(row(920.0, 8.0), window, 1.0), px(0.0));
+        assert_eq!(controls_clearance(row(1192.0, 420.0), window, 1.0), px(0.0));
+        assert!(controls_clearance(row(1192.0, 8.0), window, 2.0) > full);
     }
 }

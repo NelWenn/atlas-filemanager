@@ -1,8 +1,5 @@
 //! One projection for Details rendering, keyboard movement and selection.
-use crate::{
-    app::App,
-    ui::{size_filter_menu::SizeFilter, views::details::entry_type_label},
-};
+use crate::{app::App, ui::views::details::entry_type_label};
 use atlas_model::{
     file_entry::{FileEntry, FileKind},
     pane::TabId,
@@ -10,6 +7,36 @@ use atlas_model::{
     tab::VisibleCounts,
 };
 use std::{collections::HashSet, sync::Arc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) enum SizeFilter {
+    Folders,
+    Unknown,
+    Empty,
+    Tiny,
+    Small,
+    Medium,
+    Large,
+    Huge,
+}
+
+impl SizeFilter {
+    pub(crate) fn matches(self, entry: &FileEntry) -> bool {
+        if matches!(entry.kind(), FileKind::Dir) {
+            return self == Self::Folders;
+        }
+        match (self, entry.size()) {
+            (Self::Unknown, None) => true,
+            (Self::Empty, Some(0)) => true,
+            (Self::Tiny, Some(1..=10_239)) => true,
+            (Self::Small, Some(10_240..=1_048_575)) => true,
+            (Self::Medium, Some(1_048_576..=104_857_599)) => true,
+            (Self::Large, Some(104_857_600..=1_073_741_823)) => true,
+            (Self::Huge, Some(1_073_741_824..)) => true,
+            _ => false,
+        }
+    }
+}
 
 pub(crate) struct FileFilterProjection {
     entries: Arc<[FileEntry]>,
@@ -80,13 +107,19 @@ impl FileFilterProjection {
 }
 
 impl App {
+    /// What the selection of a pane can hold, in the order shown: the rows of the tree, the
+    /// entries of the folder in the other views.
     pub(crate) fn flat_visible_indices(&mut self, pane: TabId) -> Arc<Vec<usize>> {
+        let tree = self.selection_is_tree(pane);
         let details = self.tab_data_for(pane).is_some_and(|tab| {
             tab.view_mode == ViewMode::Details && tab.group_by == atlas_model::tab::GroupBy::None
         });
         let Some(state) = self.state.tab_states.get_mut(&pane) else {
             return Arc::default();
         };
+        if tree {
+            return Arc::new((0..state.visible_tree_rows().len()).collect());
+        }
         let base = state.visible_indices_shared();
         let types = self
             .type_filters

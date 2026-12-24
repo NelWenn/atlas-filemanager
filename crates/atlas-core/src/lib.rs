@@ -42,7 +42,6 @@ pub mod ext;
 pub mod fs;
 pub mod license;
 pub mod search;
-pub mod space_lens;
 pub mod update;
 pub mod usage;
 pub mod util;

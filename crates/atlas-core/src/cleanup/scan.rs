@@ -320,9 +320,13 @@ impl Worker {
             bytes: AtomicU64::new(0),
         };
         self.publish(None);
-        let result = walk(root, &control, |files, bytes| {
+        let result = walk(root, &control, |files, bytes, entries| {
             if self.sender.is_disconnected() {
                 self.cancel.store(true, Ordering::Release);
+            }
+            self.rows.clear();
+            for entry in entries {
+                retain(&mut self.rows, entry, MAX_ROWS);
             }
             self.snapshot.entry_count = files;
             self.snapshot.bytes = bytes;

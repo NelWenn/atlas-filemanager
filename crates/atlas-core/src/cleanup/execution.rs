@@ -13,6 +13,10 @@ use std::{
 /// into several plans.
 pub const PLAN_LIMIT: usize = 2_000;
 
+/// What the logs of past clean-ups may take.
+const HISTORY_BYTES: u64 = 64 * 1024 * 1024;
+const HISTORY_FILES: usize = 768;
+
 fn history_dir() -> io::Result<PathBuf> {
     // Keep diagnostics and explicitly isolated Atlas profiles out of the user's
     // normal history. This affects persistence only, never the trusted Temp root.
@@ -77,13 +81,8 @@ pub fn prepare_plan_in(
     };
     let dir = history_dir()?;
     fs::create_dir_all(&dir)?;
-    check_history_budget(&dir)?;
-    let mut file = File::options()
-        .create_new(true)
-        .write(true)
-        .open(dir.join(format!("{}.plan.json", plan.id)))?;
-    serde_json::to_writer_pretty(&mut file, &plan)?;
-    file.sync_all()?;
+    trim_history(&dir, HISTORY_BYTES, HISTORY_FILES)?;
+    save(&dir.join(format!("{}.plan.json", plan.id)), &plan)?;
     Ok(plan)
 }
 
@@ -155,7 +154,7 @@ fn execute_using(
     }
     // Fail before any mutation if an execution journal cannot be created. A
     // second invocation of the same plan cannot silently repeat the operation.
-    check_history_budget(dir)?;
+    trim_history(dir, HISTORY_BYTES, HISTORY_FILES)?;
     let mut journal = File::options()
         .write(true)
         .create_new(true)
@@ -211,41 +210,52 @@ fn execute_using(
         progress(report.results.len(), plan.candidates.len());
     }
     report.free_after = free(&plan.volume_root);
-    let saved = (|| -> io::Result<()> {
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .open(dir.join(format!("{}.report.json", plan.id)))?;
-        serde_json::to_writer_pretty(&mut file, &report)?;
-        file.sync_all()
-    })();
-    if let Err(error) = saved {
+    if let Err(error) = save(&dir.join(format!("{}.report.json", plan.id)), &report) {
         report.error = Some(error.to_string());
     }
     Ok(report)
 }
 
 fn record(file: &mut File, value: &impl serde::Serialize) -> io::Result<()> {
-    serde_json::to_writer(&mut *file, value)?;
-    writeln!(file)?;
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    file.write_all(&line)?;
     file.sync_all()
 }
 
-fn check_history_budget(dir: &Path) -> io::Result<()> {
-    let mut bytes = 0u64;
-    let mut files = 0usize;
+/// Written at once: a plan names thousands of files.
+fn save(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    let mut file = File::options().create_new(true).write(true).open(path)?;
+    file.write_all(&serde_json::to_vec(value)?)?;
+    file.sync_all()
+}
+
+/// The oldest logs make room for the next ones. Only logs: nothing else that may lie in the
+/// folder is touched.
+fn trim_history(dir: &Path, max_bytes: u64, max_files: usize) -> io::Result<()> {
+    let mut logs = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let metadata = entry.metadata()?;
-        if metadata.is_file() {
-            bytes = bytes.saturating_add(metadata.len());
-            files += 1;
+        let name = entry.file_name();
+        let kinds = [".plan.json", ".journal.jsonl", ".report.json"];
+        if name
+            .to_str()
+            .is_some_and(|name| kinds.iter().any(|kind| name.ends_with(kind)))
+        {
+            let metadata = entry.metadata()?;
+            logs.push((metadata.modified()?, entry.path(), metadata.len()));
         }
-        // Preserve history instead of silently deleting it. The next operation
-        // requires the user to archive it once this local budget is reached.
-        if bytes >= 64 * 1024 * 1024 || files >= 768 {
-            return Err(io::Error::other("cleanup_history_full"));
+    }
+    logs.sort_unstable();
+    let mut bytes: u64 = logs.iter().map(|(.., len)| len).sum();
+    let mut files = logs.len();
+    for (_, path, len) in logs {
+        if bytes < max_bytes && files < max_files {
+            break;
         }
+        fs::remove_file(path)?;
+        bytes -= len;
+        files -= 1;
     }
     Ok(())
 }
@@ -284,6 +294,43 @@ fn free(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_oldest_logs_make_room_and_nothing_else_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            "a.report.json",
+            "b.plan.json",
+            "c.journal.jsonl",
+            "d.plan.json",
+        ];
+        for (age, name) in ["notes.json"].iter().chain(&files).rev().enumerate() {
+            let path = dir.path().join(name);
+            fs::write(&path, [0; 10]).unwrap();
+            let file = File::options().write(true).open(path).unwrap();
+            let days = Duration::from_secs(age as u64 * 24 * 3600);
+            file.set_modified(SystemTime::now() - days).unwrap();
+        }
+        let left = |bytes, count| {
+            trim_history(dir.path(), bytes, count).unwrap();
+            let names = fs::read_dir(dir.path()).unwrap();
+            let mut names: Vec<_> = names.map(|name| name.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(left(41, 5).len(), 5);
+        assert_eq!(
+            left(41, 4),
+            [
+                "b.plan.json",
+                "c.journal.jsonl",
+                "d.plan.json",
+                "notes.json"
+            ]
+        );
+        assert_eq!(left(20, 9), ["d.plan.json", "notes.json"]);
+    }
+
     #[test]
     fn age_check_rejects_future_and_invalid_timestamps() {
         assert!(!old_enough(0));

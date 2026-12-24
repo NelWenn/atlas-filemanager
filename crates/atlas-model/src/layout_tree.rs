@@ -237,6 +237,26 @@ impl<Pane> Tree<Pane> {
         Some(split)
     }
 
+    /// Panes standing side by side where the layout is widest.
+    pub fn columns(&self) -> usize {
+        fn under<Pane>(tiles: &Tiles<Pane>, id: TileId, depth: usize) -> usize {
+            match tiles.get(id) {
+                Some(Tile::Container(Container::Linear(linear))) if depth < 32 => {
+                    let columns = linear
+                        .children
+                        .iter()
+                        .map(|id| under(tiles, *id, depth + 1));
+                    match linear.dir {
+                        LinearDir::Horizontal => columns.sum(),
+                        LinearDir::Vertical => columns.max().unwrap_or(1),
+                    }
+                }
+                _ => 1,
+            }
+        }
+        self.root.map_or(1, |root| under(&self.tiles, root, 0))
+    }
+
     /// Leaves that currently occupy screen space (inactive tabs are excluded).
     pub fn visible_panes(&self) -> Vec<TileId> {
         let mut result = Vec::new();
@@ -507,6 +527,18 @@ impl<Pane> Tree<Pane> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn columns_count_the_widest_row_and_ignore_tabs() {
+        let mut tree = Tree::empty();
+        assert_eq!(tree.columns(), 1);
+        let panes: Vec<_> = (0..5).map(|i| tree.tiles.insert_pane(i)).collect();
+        let tabs = tree.tiles.insert_tab_tile(vec![panes[0], panes[1]]);
+        let row = tree.tiles.insert_horizontal_tile(vec![panes[2], panes[3]]);
+        let stack = tree.tiles.insert_vertical_tile(vec![row, panes[4]]);
+        tree.root = Some(tree.tiles.insert_horizontal_tile(vec![tabs, stack]));
+        assert_eq!(tree.columns(), 3);
+    }
 
     #[test]
     fn root_drop_prunes_source_and_spans_the_surviving_nested_layout() {

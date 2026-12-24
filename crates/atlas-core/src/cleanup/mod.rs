@@ -16,6 +16,7 @@ pub use policy::{
 pub use scan::{ScanJob, ScanMode};
 use std::path::PathBuf;
 pub use tree::{cached_snapshot, invalidate as invalidate_tree};
+pub use walk::small_files;
 
 #[cfg(windows)]
 pub(crate) use atlas_win_space::cleanup as verified;
@@ -49,11 +50,11 @@ pub fn move_to_trash(path: &std::path::Path) -> std::io::Result<()> {
         || crate::vault::live::is_private(path)
         || system_entry(path);
     if blocked {
-        return Err(std::io::Error::other("cleanup_scope_changed"));
+        return Err(std::io::Error::other("cleanup_protected"));
     }
-    std::fs::symlink_metadata(path)?;
+    let meta = std::fs::symlink_metadata(path)?;
     trash::delete(path).map_err(std::io::Error::other)?;
-    tree::remove(path);
+    tree::remove(path, if meta.is_file() { meta.len() } else { 0 });
     Ok(())
 }
 

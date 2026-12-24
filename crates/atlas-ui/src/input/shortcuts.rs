@@ -1,6 +1,7 @@
 use crate::app::App;
 use crate::input::action::{Action, SelectionMove};
 use crate::input::commands::{command_remappable, default_command_shortcut, COMMANDS};
+use crate::ui::overlay_focus::OverlayClaim;
 use atlas_model::profiles::ProfileScoped;
 use atlas_model::settings::ViewMode;
 use gpui::{
@@ -19,6 +20,10 @@ impl CommandShortcutPrefs {
     /// Whether the user overrode (or removed) this command's shortcut.
     pub(crate) fn customized(&self, command_id: &str) -> bool {
         self.bindings.contains_key(command_id)
+    }
+
+    pub(crate) fn any_customized(&self) -> bool {
+        !self.bindings.is_empty()
     }
 
     pub(crate) fn shortcut_string(&self, command_id: &str) -> Option<String> {
@@ -61,8 +66,18 @@ const RESERVED_STATIC_SHORTCUTS: &[&str] = &[
     "alt-up",
 ];
 
+/// Key context of the sheets that read Tab themselves. gpui-component's Root binds it to move
+/// the focus of the whole window, and bindings run before key listeners.
+pub(crate) const OWN_TAB: &str = "AtlasOwnTab";
+
+/// Leaves Tab and Shift+Tab to the sheets that bear `OWN_TAB`.
+pub(crate) fn release_tab(cx: &mut gpui::App) {
+    let release = |key| gpui::KeyBinding::new(key, gpui::NoAction, Some(OWN_TAB));
+    cx.bind_keys(["tab", "shift-tab"].map(release));
+}
+
 /// A focused search input resolves these keys into actions before key listeners.
-/// The palette installs this adapter; DG forwards raw keys to the same capture state.
+/// The palette installs this adapter.
 pub(crate) fn capture_shortcut_input_actions<E: InteractiveElement>(
     element: E,
     cx: &mut Context<App>,
@@ -117,7 +132,13 @@ impl App {
             return self.handle_command_shortcut_key(ev);
         }
         if self.ctx_menu.is_some() {
-            return self.handle_ctx_menu_key(ev, window, cx);
+            return self.handle_ctx_menu_key(ev, cx);
+        }
+        if self.dialog_in_front() {
+            return false;
+        }
+        if matches!(self.active_claim(), Some(OverlayClaim::QuickLook)) {
+            return self.handle_quick_look_key(ev, cx);
         }
 
         let text_input_focused = self.any_text_input_focused(window, cx);
@@ -130,14 +151,6 @@ impl App {
             || ev.keystroke.modifiers.platform;
 
         if text_input_focused && !(pane_filter_active && app_modified) {
-            return false;
-        }
-
-        if self
-            .state
-            .active_tab_state()
-            .is_some_and(|ts| ts.path_edit.editing)
-        {
             return false;
         }
 
@@ -157,14 +170,9 @@ impl App {
             return true;
         }
 
-        if let Some(keys) = self.command_shortcut_string("files.context-menu") {
-            if let Ok(target) = Keystroke::parse(&keys) {
-                let target = KeybindingKeystroke::from_keystroke(target);
-                if ev.keystroke.should_match(&target) {
-                    self.open_context_menu_focused(window, cx);
-                    return true;
-                }
-            }
+        if self.is_command_shortcut("files.context-menu", &ev.keystroke) {
+            self.open_context_menu_focused(window, cx);
+            return true;
         }
 
         if self.handle_vim_mode_key(ev, window, cx) {
@@ -202,10 +210,6 @@ impl App {
             || pane_filter_active
             || self.modal_overlay_active()
             || self.command_shortcuts_blocked_by_app_state()
-            || self
-                .state
-                .active_tab_state()
-                .is_some_and(|ts| ts.path_edit.editing)
         {
             self.vim_pending_key = None;
             return false;
@@ -304,6 +308,36 @@ impl App {
             .and_then(|keys| Keystroke::parse(&keys).ok())
     }
 
+    pub(crate) fn is_command_shortcut(&self, command_id: &str, pressed: &Keystroke) -> bool {
+        self.command_shortcut_keystroke(command_id)
+            .is_some_and(|keys| pressed.should_match(&KeybindingKeystroke::from_keystroke(keys)))
+    }
+
+    /// From the search to the commands and back, each under its own shortcut, which also closes it.
+    fn switch_palette(&mut self, pressed: &Keystroke) -> bool {
+        let overlay = &self.state.overlay;
+        let (search, commands) = (overlay.show_goto_bar, overlay.show_palette);
+        let action = if !search && !commands {
+            return false;
+        } else if self.is_command_shortcut("nav.goto", pressed) {
+            if search {
+                Action::CloseOverlays
+            } else {
+                Action::OpenGotoBar
+            }
+        } else if self.is_command_shortcut("sys.palette", pressed) {
+            if commands {
+                Action::ClosePalette
+            } else {
+                Action::OpenPalette
+            }
+        } else {
+            return false;
+        };
+        self.process_actions([action]);
+        true
+    }
+
     pub(crate) fn start_command_shortcut_capture(&mut self, command_id: String) {
         self.command_shortcut_conflict = None;
         if command_remappable(&command_id) {
@@ -380,6 +414,16 @@ impl App {
         atlas_core::util::config::save_profiles(&self.state.profiles);
     }
 
+    /// Every command back to its built-in shortcut.
+    pub(crate) fn reset_all_command_shortcuts(&mut self) {
+        self.cancel_command_shortcut_capture();
+        self.state
+            .profiles
+            .active_mut()
+            .set_scoped::<CommandShortcuts>(&CommandShortcutPrefs::default());
+        atlas_core::util::config::save_profiles(&self.state.profiles);
+    }
+
     /// The active profile's shortcut overrides (read once per frame by lists).
     pub(crate) fn command_shortcut_prefs(&self) -> CommandShortcutPrefs {
         self.state.profiles.active().scoped::<CommandShortcuts>()
@@ -411,19 +455,14 @@ impl App {
         }
 
         if self.command_shortcuts_blocked_by_app_state() {
-            return false;
+            return self.switch_palette(&ev.keystroke);
         }
 
         for command in COMMANDS.iter().filter(|command| command.remappable) {
-            let Some(keys) = self.command_shortcut_string(command.id) else {
-                continue;
-            };
-            let Ok(target) = Keystroke::parse(&keys) else {
-                continue;
-            };
-            let target = KeybindingKeystroke::from_keystroke(target);
-            if ev.keystroke.should_match(&target) {
+            if self.is_command_shortcut(command.id, &ev.keystroke) {
                 match command.id {
+                    // Holding Space must not make the preview blink.
+                    "view.quick-look" if ev.is_held => {}
                     "files.copy" => self.copy_focused(),
                     "files.cut" => self.cut_focused(),
                     "files.paste" => self.paste_focused(),
@@ -440,6 +479,10 @@ impl App {
         // Additive keyboard ranges mirror Ctrl+Shift pointer selection. Explicit
         // user shortcuts above keep priority over these modifier combinations.
         let modifiers = ev.keystroke.modifiers;
+        if is_preview_pane_key(&ev.keystroke) {
+            self.process_actions([Action::ToggleInspector]);
+            return true;
+        }
         if modifiers.control && modifiers.shift && !modifiers.alt && !modifiers.platform {
             match key {
                 "up" => self.nav_up(true, true),
@@ -518,10 +561,10 @@ impl App {
             }),
             "view.hidden" => Some(Action::ToggleHidden),
             "view.vim-mode" => Some(Action::ToggleVimMode),
-            "view.inspector" | "view.quick-look" => Some(Action::ToggleInspector),
+            "view.inspector" => Some(Action::ToggleInspector),
+            "view.quick-look" => Some(Action::ToggleQuickLook),
             "view.branch-view" => Some(Action::ToggleBranchViewFocused),
-            "view.sidebar" => Some(Action::ToggleSidebar),
-            "view.sidebar-collapse" => Some(Action::ToggleSidebarCollapsed),
+            "view.sidebar" | "view.sidebar-collapse" => Some(Action::ToggleSidebar),
             "view.details" => Some(Action::SetViewMode(ViewMode::Details)),
             "view.grid" => Some(Action::SetViewMode(ViewMode::Grid)),
             "view.list" => Some(Action::SetViewMode(ViewMode::List)),
@@ -751,13 +794,14 @@ impl App {
     fn command_shortcuts_blocked_by_app_state(&self) -> bool {
         let o = &self.state.overlay;
         o.show_goto_bar
-            || self.palette_closing.is_some()
             || o.show_palette
             || o.show_ext_palette
             || o.show_settings
             || o.show_guide
+            || o.show_getting_started
             || o.show_analyzer
             || o.transfer_conflict.is_some()
+            || self.question.is_some()
             || o.renaming_profile
             || self.state.profile_ui.creating_tag
             || self.state.batch_rename.is_some()
@@ -765,7 +809,6 @@ impl App {
             || self.ctx_menu.is_some()
             || self.type_filter_menu.is_some()
             || self.breadcrumb_menu.is_some()
-            || self.size_filter_menu.is_some()
             || self.tag_picker_menu.is_some()
             || self.state.ext.show_manager
             || {
@@ -788,6 +831,12 @@ pub(crate) fn is_vim_navigation_key(key: &str, shift: bool) -> bool {
         "g" | "G" => true,
         _ => shift && key.eq_ignore_ascii_case("g"),
     }
+}
+
+/// Alt+P shows and hides the preview pane, as in Explorer, beside its own shortcut.
+fn is_preview_pane_key(keys: &Keystroke) -> bool {
+    let modifiers = keys.modifiers;
+    keys.key == "p" && modifiers.alt && modifiers.number_of_modifiers() == 1
 }
 
 fn reserved_static_shortcut(keystroke: &str) -> bool {
@@ -862,6 +911,20 @@ mod tests {
             prefs.shortcut_string("view.quick-look").as_deref(),
             Some("space")
         );
+    }
+
+    #[test]
+    fn the_preview_pane_has_two_keys_of_its_own() {
+        let prefs = CommandShortcutPrefs::default();
+        let pane = prefs.shortcut_string("view.inspector");
+        assert_eq!(pane.as_deref(), Some("ctrl-i"));
+        let pressed = |keys: &str| is_preview_pane_key(&Keystroke::parse(keys).unwrap());
+        assert!(pressed("alt-p"));
+        assert!(!pressed("space") && !pressed("p") && !pressed("ctrl-alt-p"));
+        let mut defaults = COMMANDS
+            .iter()
+            .filter_map(|command| command.default_shortcut);
+        assert!(!defaults.any(pressed));
     }
 
     #[test]

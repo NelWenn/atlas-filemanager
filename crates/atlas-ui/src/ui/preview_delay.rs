@@ -1,6 +1,9 @@
 //! One cancellable preview timer per inspector, before any heavy work is queued.
 use atlas_model::{app_state::BgResult, pane::TabId, preview_cache::PreviewRequest};
 
+/// A selection this old is one that the user stopped at.
+const STILL: std::time::Duration = std::time::Duration::from_millis(45);
+
 #[derive(Default)]
 pub(crate) struct PreviewDelay {
     pending: Option<(TabId, PreviewRequest)>,
@@ -23,7 +26,7 @@ impl PreviewDelay {
         self.pending = Some((tab, request.clone()));
         let generation = self.generation;
         self.task = Some(rt.spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::time::sleep(STILL).await;
             let _ = tx.send(BgResult::PreviewDelayElapsed {
                 tab,
                 request,
@@ -74,9 +77,9 @@ mod tests {
             tokio::time::advance(Duration::from_millis(5)).await;
         }
         assert!(rx.is_empty());
-        tokio::time::advance(Duration::from_millis(94)).await;
+        tokio::time::advance(Duration::from_millis(39)).await;
         tokio::task::yield_now().await;
-        assert!(rx.is_empty(), "no preview before 100 ms of stability");
+        assert!(rx.is_empty(), "no preview before 45 ms of stability");
         tokio::time::advance(Duration::from_millis(1)).await;
         tokio::task::yield_now().await;
         let BgResult::PreviewDelayElapsed {
@@ -106,9 +109,9 @@ mod tests {
         let request = PreviewRequest::Single("photo.jpg".into());
         delay.schedule(TileId(1), request.clone(), &rt, tx.clone());
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(80)).await;
+        tokio::time::advance(Duration::from_millis(30)).await;
         delay.schedule(TileId(1), request.clone(), &rt, tx.clone());
-        tokio::time::advance(Duration::from_millis(20)).await;
+        tokio::time::advance(Duration::from_millis(15)).await;
         tokio::task::yield_now().await;
         assert_eq!(rx.len(), 1);
         delay.schedule(TileId(2), request, &rt, tx);

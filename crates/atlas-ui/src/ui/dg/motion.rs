@@ -54,31 +54,9 @@ impl ColumnReveal {
         }
     }
 
+    /// `column(i)` is the `(left, width)` of column `i` and `total_w` the width of the whole
+    /// cascade.
     pub fn sample(
-        &mut self,
-        focus: usize,
-        count: usize,
-        col_w: f32,
-        viewport_w: f32,
-        offset: f32,
-        instant: bool,
-        now: Instant,
-    ) -> (f32, bool) {
-        self.sample_layout(
-            focus,
-            count,
-            count as f32 * col_w,
-            |i| (i as f32 * col_w, col_w),
-            viewport_w,
-            offset,
-            instant,
-            now,
-        )
-    }
-
-    /// Like `sample`, for columns of differing widths: `column(i)` is the
-    /// `(left, width)` of column `i` and `total_w` the width of the whole cascade.
-    pub fn sample_layout(
         &mut self,
         focus: usize,
         count: usize,
@@ -230,6 +208,7 @@ pub(crate) struct GridItemBounds {
 
 #[derive(Clone, Copy, Debug)]
 struct GridMotionItem {
+    index: usize,
     visual: GridItemBounds,
     target: GridItemBounds,
     start_delta: GridItemBounds,
@@ -239,21 +218,21 @@ struct GridMotionItem {
 }
 
 /// 2D FLIP motion for grid cells tracking both (x, y) position and (w, h) dimensions.
-/// Animates smoothly during zoom (Ctrl+wheel / size slider), column reflow, window resize,
-/// and pane splits/spawns without snapping or jumping.
+/// Animates zoom, column reflow and reordering. A pane that merely gets wider or
+/// narrower takes its cells along at once, so a resize never drags them behind it.
 pub(crate) struct GridMotion<K> {
     items: HashMap<K, GridMotionItem>,
-    epoch: u64,
+    cols: usize,
     frame: u64,
 }
 
 impl<K: Eq + Hash + Clone> GridMotion<K> {
-    pub const DURATION: Duration = Duration::from_millis(180);
+    pub const DURATION: Duration = Duration::from_millis(220);
 
-    pub fn new(epoch: u64) -> Self {
+    pub fn new(cols: usize) -> Self {
         Self {
             items: HashMap::new(),
-            epoch,
+            cols,
             frame: 0,
         }
     }
@@ -261,14 +240,14 @@ impl<K: Eq + Hash + Clone> GridMotion<K> {
     pub fn sample(
         &mut self,
         targets: &[(K, usize, GridItemBounds)],
-        epoch: u64,
+        cols: usize,
         instant: bool,
         now: Instant,
     ) -> (Vec<(usize, GridItemBounds)>, bool) {
+        let same_cols = std::mem::replace(&mut self.cols, cols) == cols;
         let mut identities = std::collections::HashSet::with_capacity(targets.len());
         if targets.iter().any(|(key, _, _)| !identities.insert(key)) {
             self.items.clear();
-            self.epoch = epoch;
             return (
                 targets
                     .iter()
@@ -292,6 +271,17 @@ impl<K: Eq + Hash + Clone> GridMotion<K> {
                     // from that stale geometry.
                     let stale = existing.seen_frame.wrapping_add(1) != current_frame;
                     existing.seen_frame = current_frame;
+                    let stretched = same_cols
+                        && existing.index == *index
+                        && (existing.target.y - target.y).abs() <= 0.5
+                        && (existing.target.h - target.h).abs() <= 0.5;
+                    existing.index = *index;
+                    if stretched {
+                        existing.target = *target;
+                        if !existing.animating {
+                            existing.visual = *target;
+                        }
+                    }
                     if instant || stale {
                         existing.visual = *target;
                         existing.target = *target;
@@ -353,6 +343,7 @@ impl<K: Eq + Hash + Clone> GridMotion<K> {
                     self.items.insert(
                         key.clone(),
                         GridMotionItem {
+                            index: *index,
                             visual: *target,
                             target: *target,
                             start_delta: GridItemBounds {
@@ -379,7 +370,6 @@ impl<K: Eq + Hash + Clone> GridMotion<K> {
             });
         }
 
-        self.epoch = epoch;
         (results, active)
     }
 }
@@ -684,6 +674,11 @@ impl RetainedSpring {
         self.sample_with_precision(target, instant, now, config, 0.1)
     }
 
+    /// Moves the value without touching its velocity: what it is measured from has moved.
+    pub(crate) fn shift(&mut self, by: f32) {
+        self.state.position += by;
+    }
+
     /// Normalized opacity/rotation needs a tighter tolerance than pixel geometry.
     pub(crate) fn sample_unit(&mut self, target: f32, instant: bool, now: Instant) -> (f32, bool) {
         self.sample_with_precision(
@@ -695,7 +690,7 @@ impl RetainedSpring {
         )
     }
 
-    fn sample_with_precision(
+    pub(crate) fn sample_with_precision(
         &mut self,
         target: f32,
         instant: bool,
@@ -704,12 +699,11 @@ impl RetainedSpring {
         epsilon: f32,
     ) -> (f32, bool) {
         // Advance the old goal before changing it. There is exactly one step per sample.
+        // After a pause the motion goes on from where it was, by one ordinary step: with none,
+        // a machine that late at every frame would never open a menu.
         let elapsed = now.saturating_duration_since(self.sampled_at).as_secs_f32();
-        self.state = config.step(
-            self.state,
-            self.target,
-            if elapsed > 0.25 { 0.0 } else { elapsed },
-        );
+        let step = if elapsed > 0.25 { 1.0 / 60.0 } else { elapsed };
+        self.state = config.step(self.state, self.target, step);
         self.sampled_at = now;
         self.target = target;
         if instant || config.is_settled(self.state, target, epsilon) {
@@ -783,11 +777,11 @@ mod tests {
         let mut spring = RetainedSpring::new(0.0, now);
         spring.sample(100.0, false, now);
         let resumed = now + Duration::from_secs(10);
-        let (position, active) = spring.sample(100.0, false, resumed);
-        assert_eq!(position, 0.0);
+        let (first, active) = spring.sample(100.0, false, resumed);
+        assert!(first > 0.0 && first < 20.0, "one step, not ten seconds");
         assert!(active);
         let (position, _) = spring.sample(100.0, false, resumed + Duration::from_millis(16));
-        assert!(position > 0.0 && position < 100.0);
+        assert!(position > first && position < 100.0);
     }
 
     #[test]
@@ -858,55 +852,34 @@ mod tests {
     fn column_reveal_retargets_and_manual_scroll_interrupts_without_fighting_the_pointer() {
         let now = Instant::now();
         let mut reveal = ColumnReveal::new(0.0, now);
-        assert_eq!(
-            reveal.sample(0, 1, 250.0, 500.0, 0.0, false, now),
-            (0.0, false)
-        );
-        assert_eq!(
-            reveal.sample(2, 3, 250.0, 500.0, 0.0, false, now),
-            (0.0, true)
-        );
-        let (offset, active) = reveal.sample(
-            2,
-            3,
-            250.0,
-            500.0,
-            0.0,
-            false,
-            now + Duration::from_millis(40),
-        );
+        let mut sample = |focus, count: usize, viewport, offset, instant, now| {
+            let column = |i| (i as f32 * 250.0, 250.0);
+            let total = count as f32 * 250.0;
+            reveal.sample(focus, count, total, column, viewport, offset, instant, now)
+        };
+        assert_eq!(sample(0, 1, 500.0, 0.0, false, now), (0.0, false));
+        assert_eq!(sample(2, 3, 500.0, 0.0, false, now), (0.0, true));
+        let (offset, active) = sample(2, 3, 500.0, 0.0, false, now + Duration::from_millis(40));
         assert!(active && offset > 0.0 && offset < 250.0);
         assert_eq!(
-            reveal.sample(
-                2,
-                3,
-                250.0,
-                500.0,
-                30.0,
-                false,
-                now + Duration::from_millis(40)
-            ),
+            sample(2, 3, 500.0, 30.0, false, now + Duration::from_millis(40)),
             (30.0, false)
         );
-        assert_eq!(
-            reveal.sample(2, 3, 250.0, 300.0, 30.0, true, now),
-            (450.0, false)
-        );
-        assert_eq!(
-            reveal.sample(0, 1, 250.0, 500.0, 450.0, true, now),
-            (0.0, false)
-        );
+        assert_eq!(sample(2, 3, 300.0, 30.0, true, now), (450.0, false));
+        assert_eq!(sample(0, 1, 500.0, 450.0, true, now), (0.0, false));
     }
 
     #[test]
     fn appended_child_column_is_revealed_even_when_focus_stays_on_its_parent() {
         let now = Instant::now();
         let mut reveal = ColumnReveal::new(0.0, now);
-        reveal.sample(0, 1, 250.0, 400.0, 0.0, false, now);
-        assert_eq!(
-            reveal.sample(0, 2, 250.0, 400.0, 0.0, true, now),
-            (100.0, false)
-        );
+        let mut sample = |focus, count: usize, viewport, offset, instant, now| {
+            let column = |i| (i as f32 * 250.0, 250.0);
+            let total = count as f32 * 250.0;
+            reveal.sample(focus, count, total, column, viewport, offset, instant, now)
+        };
+        sample(0, 1, 400.0, 0.0, false, now);
+        assert_eq!(sample(0, 2, 400.0, 0.0, true, now), (100.0, false));
     }
 
     #[test]
@@ -1172,6 +1145,24 @@ mod tests {
         );
         let (x, _) = column.sample(260.0, false, now + Duration::from_millis(100));
         assert!(x > 260.0 && x < 380.0);
+    }
+
+    #[test]
+    fn a_wider_pane_stretches_its_grid_without_any_lag() {
+        let now = Instant::now();
+        let cell = |x, w| GridItemBounds {
+            x,
+            y: 0.0,
+            w,
+            h: 120.0,
+        };
+        let mut motion = GridMotion::new(3);
+        motion.sample(&[("a", 1, cell(150.0, 140.0))], 3, false, now);
+        let (cells, active) = motion.sample(&[("a", 1, cell(160.0, 150.0))], 3, false, now);
+        assert_eq!((cells[0].1, active), (cell(160.0, 150.0), false));
+        // One column fewer is a new arrangement: that one glides.
+        let (cells, active) = motion.sample(&[("a", 1, cell(230.0, 220.0))], 2, false, now);
+        assert_eq!((cells[0].1, active), (cell(160.0, 150.0), true));
     }
 
     #[test]

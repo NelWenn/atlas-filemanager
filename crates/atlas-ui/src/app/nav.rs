@@ -329,6 +329,7 @@ impl App {
         }
 
         self.rubber = None;
+        self.forget_hover();
         self.pending_folder_click = None;
         self.typed_selection = None;
         self.state.clear_preview(tab_id);
@@ -337,6 +338,14 @@ impl App {
         self.preview_editor = None;
         self.state.focused_tile = tab_id;
         self.restore_miller_snapshot(tab_id, snapshot, &reusable);
+    }
+
+    /// Hovered files are known by their place, which other files are about to take.
+    pub(crate) fn forget_hover(&mut self) {
+        self.grid_hover = None;
+        self.list_hover = None;
+        self.miller_hover = None;
+        self.details_hover = None;
     }
 
     /// Single entry point for all navigation. Handles history, watcher lifecycle,
@@ -429,6 +438,7 @@ impl App {
         }
         self.file_filter_projections.remove(&tab_id);
         self.rubber = None;
+        self.forget_hover();
         self.pending_folder_click = None;
         // A glide belongs to its current listing, never to the next folder.
         if let Some(handle) = self.scroll_handles.get(&tab_id) {
@@ -533,22 +543,7 @@ impl App {
             }
         }
 
-        // ── 2. Watcher lifecycle ─────────────────────────────────────────────
-        // Only Directory locations get a watcher; entering an archive/tag/remote
-        // drops any lingering watcher for this pane (fixes stale-watcher bug on back).
-        match &loc {
-            Location::Directory(path) => {
-                self.watchers.remove(&tab_id);
-                if let Ok(handle) = atlas_core::fs::watcher::watch_path(path, self.tx.clone()) {
-                    self.watchers.insert(tab_id, handle);
-                }
-            }
-            _ => {
-                self.watchers.remove(&tab_id);
-            }
-        }
-
-        // ── 3. Recent folders (Directory only) ──────────────────────────────
+        // ── 2. Recent folders (Directory only) ──────────────────────────────
         let recent_loc = restore_miller
             .as_ref()
             .and_then(|s| s.columns.last().map(|c| &c.location))
@@ -557,7 +552,7 @@ impl App {
             self.push_recent_folder(path);
         }
 
-        // ── 4. Begin navigation ──────────────────────────────────────────────
+        // ── 3. Begin navigation ──────────────────────────────────────────────
         let had_entries = self
             .state
             .tab_states
@@ -575,7 +570,7 @@ impl App {
         self.multi_textures.remove(&tab_id);
         self.preview_editor = None;
 
-        // ── 5. Stale drag geometry ───────────────────────────────────────────
+        // ── 4. Stale drag geometry ───────────────────────────────────────────
         // Navigating mid-drag (spring-load) leaves this pane's row-level hover
         // targets and OLE zone dest pointing at the *previous* listing — a drop
         // would route to a folder that is no longer on screen. Prune the row
@@ -605,7 +600,7 @@ impl App {
             }
         }
 
-        // ── 6. Focused tile + listing ────────────────────────────────────────
+        // ── 5. Focused tile + listing ────────────────────────────────────────
         self.state.focused_tile = tab_id;
         self.spawn_list(tab_id, loc);
         if let Some(snap) = restore_miller {
@@ -616,8 +611,6 @@ impl App {
                 self.restore_miller_snapshot(tab_id, snap, &reusable_miller);
             }
         }
-        #[cfg(windows)]
-        self.publish_native_drop_snapshot();
         // Keep an already-painted pane mounted until BgResult atomically replaces
         // it. Repainting the empty begin_navigation state caused a visible flash.
         // New/empty panes still need their initial loading state painted.
@@ -846,6 +839,20 @@ impl App {
         self.state.all_pane_tile_ids().into_iter().next()
     }
 
+    /// Watches the folder a tab shows. Anything else has nothing to watch.
+    pub(crate) fn watch_location(&mut self, tab: TileId, shown: &Location) {
+        let folder = shown.fs_dir();
+        let watched = self.watchers.get(&tab).map(|w| w.watched_path.as_path());
+        if watched == folder {
+            return;
+        }
+        self.watchers.remove(&tab);
+        let watch = |folder| atlas_core::fs::watcher::watch_path(folder, self.tx.clone()).ok();
+        if let Some(watcher) = folder.and_then(watch) {
+            self.watchers.insert(tab, watcher);
+        }
+    }
+
     /// Dispatch a background listing based on location type (for refresh/toggle-hidden).
     /// Does NOT manipulate history or begin_navigation; use `navigate_to` for navigation.
     pub(crate) fn dispatch_list(
@@ -855,6 +862,7 @@ impl App {
         col: atlas_model::file_entry::SortColumn,
         dir: atlas_model::file_entry::SortDir,
     ) {
+        self.watch_location(tab_id, &loc);
         match loc {
             Location::Directory(path) => self.spawn_list_dir(tab_id, path, col, dir),
             Location::Archive { archive, inner } => {

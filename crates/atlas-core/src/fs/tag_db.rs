@@ -37,6 +37,11 @@ pub enum TagDbCmd {
         name: String,
     },
     DeleteTag(TagId),
+    /// The tags a profile keeps to itself know it by its name.
+    RenameProfile {
+        old: String,
+        new: String,
+    },
     // --- associations (fire-and-forget) ---
     AssignTag {
         tag: TagId,
@@ -185,6 +190,13 @@ fn handle(
             )?;
             send_defs(conn, bg_tx)?;
         }
+        TagDbCmd::RenameProfile { old, new } => {
+            conn.execute(
+                "UPDATE OR IGNORE tags SET profile = ?2 WHERE profile = ?1",
+                params![old, new],
+            )?;
+            send_defs(conn, bg_tx)?;
+        }
         TagDbCmd::AssignTag { tag, mut paths } => {
             paths.retain(|path| !crate::vault::live::is_private(path));
             let result = (|| -> rusqlite::Result<()> {
@@ -205,6 +217,7 @@ fn handle(
                 result: result.as_ref().map(|_| ()).map_err(ToString::to_string),
             });
             result?;
+            send_defs(conn, bg_tx)?;
         }
         TagDbCmd::UnassignTag { tag, paths } => {
             let tx = conn.unchecked_transaction()?;
@@ -216,6 +229,7 @@ fn handle(
                 }
             }
             tx.commit()?;
+            send_defs(conn, bg_tx)?;
         }
         TagDbCmd::RenamePath { old, new } => {
             if crate::vault::live::is_private(&new) {
@@ -232,7 +246,7 @@ fn handle(
             conn.execute(
                 "UPDATE OR IGNORE file_tags
                  SET path = ?2 || substr(path, length(?1) + 1)
-                 WHERE path LIKE ?1 || '/%'",
+                 WHERE substr(path, 1, length(?1) + 1) = ?1 || '/'",
                 params![old_key, new_key],
             )?;
         }
@@ -241,6 +255,7 @@ fn handle(
             let key = path_key(&path);
             conn.execute("DELETE FROM file_tags WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'", [key])?;
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            send_defs(conn, bg_tx)?;
         }
         TagDbCmd::QueryTagsForPaths(paths) => {
             let mut map: HashMap<PathBuf, Vec<TagId>> = HashMap::with_capacity(paths.len());
@@ -308,8 +323,11 @@ fn send_defs(conn: &Connection, bg_tx: &flume::Sender<BgResult>) -> rusqlite::Re
 }
 
 fn load_defs(conn: &Connection) -> rusqlite::Result<Vec<TagDef>> {
-    let mut stmt = conn
-        .prepare("SELECT id, name, color_r, color_g, color_b, profile FROM tags ORDER BY name")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, name, color_r, color_g, color_b, profile,
+                (SELECT COUNT(*) FROM file_tags WHERE tag_id = tags.id)
+         FROM tags ORDER BY name",
+    )?;
     let defs = stmt
         .query_map([], |row| {
             Ok(TagDef {
@@ -317,6 +335,7 @@ fn load_defs(conn: &Connection) -> rusqlite::Result<Vec<TagDef>> {
                 name: row.get(1)?,
                 color: [row.get(2)?, row.get(3)?, row.get(4)?],
                 profile: row.get(5)?,
+                files: row.get(6)?,
             })
         })?
         .filter_map(Result::ok)
@@ -402,6 +421,28 @@ mod tests {
         assert!(!rx
             .try_iter()
             .any(|event| matches!(event, BgResult::TagAssignmentComplete { .. })));
+    }
+
+    #[test]
+    fn the_tags_of_a_profile_follow_its_new_name() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        let (tx, _rx) = flume::unbounded();
+        let mut run = |cmd| handle(&conn, cmd, &tx).unwrap();
+        for profile in [Some("Home"), Some("Work"), None] {
+            run(TagDbCmd::CreateTag {
+                name: "Urgent".into(),
+                color: [1, 2, 3],
+                profile: profile.map(Into::into),
+            });
+        }
+        run(TagDbCmd::RenameProfile {
+            old: "Home".into(),
+            new: "House".into(),
+        });
+        let defs = load_defs(&conn).unwrap();
+        let mut profiles: Vec<_> = defs.iter().map(|def| def.profile.as_deref()).collect();
+        profiles.sort_unstable();
+        assert_eq!(profiles, [None, Some("House"), Some("Work")]);
     }
 
     #[test]

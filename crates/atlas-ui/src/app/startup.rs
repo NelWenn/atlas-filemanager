@@ -23,7 +23,7 @@ pub(crate) struct PreloadedStartup {
     pub(crate) cloud_remotes: Vec<atlas_core::cloud::CloudRemote>,
     #[cfg(feature = "provider-host")]
     pub(crate) network_shares: Vec<atlas_model::network_share::NetworkShare>,
-    pub(crate) liquid_glass: crate::app::liquid_glass::LiquidGlassCache,
+    pub(crate) type_icons: crate::app::type_icons::TypeIconCache,
 }
 
 impl App {
@@ -48,8 +48,8 @@ impl App {
         let cloud_remotes = atlas_core::util::config::load_cloud_remotes();
         #[cfg(feature = "provider-host")]
         let network_shares = atlas_core::util::config::load_network_shares();
-        let liquid_glass =
-            crate::app::liquid_glass::LiquidGlassCache::start_prewarm(crate::ui_wake::wake);
+        let type_icons =
+            crate::app::type_icons::TypeIconCache::start_prewarm(crate::ui_wake::redraw);
         Self::new_with_preloaded(
             rt,
             PreloadedStartup {
@@ -61,7 +61,7 @@ impl App {
                 cloud_remotes,
                 #[cfg(feature = "provider-host")]
                 network_shares,
-                liquid_glass,
+                type_icons,
             },
             startup_started,
             initial_paths,
@@ -88,8 +88,9 @@ impl App {
             cloud_remotes,
             #[cfg(feature = "provider-host")]
             network_shares,
-            liquid_glass,
+            type_icons,
         } = preloaded;
+        crate::input::shortcuts::release_tab(cx);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let rubber_escape_listener = cx.listener(|this, ev: &gpui::KeystrokeEvent, window, cx| {
@@ -132,9 +133,30 @@ impl App {
         let wake_rx = crate::ui_wake::subscribe();
         cx.observe_self(|_, _| crate::ui_wake::wake()).detach();
         cx.on_release(|_, _| crate::ui_wake::wake()).detach();
+        // A menu of the component kit takes the keyboard away with it when it closes.
+        cx.on_focus_lost(window, |this, window, cx| {
+            window.focus(&this.focus_handle, cx);
+        })
+        .detach();
+        cx.observe_window_appearance(window, |this, window, cx| {
+            this.system_dark = super::theme::is_dark(window.appearance());
+            this.theme_dirty = true;
+            cx.notify();
+        })
+        .detach();
         cx.observe_global::<gpui_component::ThemeRegistry>(|this, cx| {
             this.theme_dirty = true;
             cx.notify();
+        })
+        .detach();
+        #[cfg(windows)]
+        cx.observe_window_activation(window, |this, window, cx| {
+            use windows::UI::ViewManagement::UISettings;
+            if window.is_window_active() {
+                let animated = UISettings::new().and_then(|system| system.AnimationsEnabled());
+                this.system_still = animated.is_ok_and(|on| !on);
+                cx.notify();
+            }
         })
         .detach();
         // Forward off the foreground executor: the retained ingress queues must
@@ -392,16 +414,24 @@ impl App {
                 });
                 continue;
             }
-            let path = match location.fs_dir() {
-                Some(p) => p.to_path_buf(),
-                None => continue,
-            };
             let op_id = state.next_op_id();
             let ts = state.tab_states.entry(tile_id).or_default();
             ts.load_state = LoadState::Loading;
             ts.last_nav_op_id = op_id;
 
             let tx_clone = tx.clone();
+            let Some(path) = location.fs_dir().map(std::path::Path::to_path_buf) else {
+                // Only the bin is left.
+                rt.spawn(async move {
+                    use atlas_core::fs::recycle_bin::list_recycle_bin;
+                    let _ = tx_clone.send(BgResult::DirListed {
+                        tab: tile_id,
+                        op_id,
+                        entries: list_recycle_bin(sort_col, sort_dir).await,
+                    });
+                });
+                continue;
+            };
             rt.spawn(async move {
                 let started = std::time::Instant::now();
                 let preview_tx = tx_clone.clone();
@@ -480,6 +510,10 @@ impl App {
 
         let update_tx = tx.clone();
         rt.spawn(async move {
+            // Screenshots must not depend on what was released this week.
+            if cfg!(feature = "ui-lab") {
+                return;
+            }
             match atlas_core::update::check_for_update(atlas_core::update::APP_VERSION).await {
                 Ok(Some(update)) => {
                     let _ = update_tx.send(BgResult::AppUpdateAvailable {
@@ -662,20 +696,23 @@ impl App {
                 let alive = this
                     .update(cx, |app, cx| {
                         let mut dirty = app.drain_bg_results(cx);
+                        if crate::ui_wake::take_redraw() {
+                            app.notify_all_panes(cx);
+                            dirty = true;
+                        }
                         #[cfg(target_os = "linux")]
                         {
                             dirty |= app.flush_os_clipboard(cx);
                         }
-                        dirty |= app.tick_ctx_input_blink();
-                        dirty |= app.tick_batch_blink(cx);
                         // Drive matching only until this query's snapshot is ready;
                         // streamed items must not repaint an already published list.
                         if app.state.overlay.show_goto_bar
                             && !app.state.profiles.active().search_in_content
                             && !app.state.overlay.goto_state.query.trim().is_empty()
                             && app.goto_snapshot.is_pending()
+                            && (app.nucleo.tick() || app.goto_snapshot.is_overdue())
                         {
-                            dirty |= app.nucleo.tick();
+                            app.notify_palette(cx);
                         }
                         // Drain Windows OLE drop payloads enqueued by our IDropTarget.
                         #[cfg(windows)]
@@ -683,12 +720,10 @@ impl App {
                             dirty |= app.drain_dnd_queue();
                             dirty |= app.drain_shell_menu_events(cx);
                         }
-                        // Finalize a palette's exit animation once its fade-out has elapsed.
-                        dirty |= app.tick_palette_close();
                         // Finalize pane close-out animations: queue their dock removal.
                         dirty |= app.tick_pane_close();
                         dirty |= app.tick_tab_close();
-                        dirty |= app.tick_toasts();
+                        dirty |= app.tick_activity();
                         if dirty {
                             cx.notify();
                         }
@@ -826,7 +861,7 @@ impl App {
         }
 
         let thumbnail_cache_mb = state.settings.thumbnail_cache_mb;
-        Self {
+        let mut app = Self {
             mounted_volumes: Vec::new(),
             state,
             startup_started,
@@ -866,16 +901,17 @@ impl App {
             // Phase5: preview texture caches + overlay focus start empty.
             preview_textures: HashMap::new(),
             multi_textures: HashMap::new(),
-            dir_ring: None,
+            preview_on_gpu: Vec::new(),
+            preview_sizing: None,
+            quick_look_open: false,
+            quick_look: None,
             tree_rows_cache: HashMap::new(),
 
-            preview_view: HashMap::new(),
             inspector_animating: false,
+            inspector_width: 0.0,
             last_viewport_size: None,
             window_resize_suppress_until: None,
-            preview_drag: None,
             overlay_focus: None,
-            batch_rename_field: BatchRenameField::Pattern,
             // Phase4: grid thumbnail cache starts empty.
             thumb_textures: crate::ui::thumbnail_cache::ThumbnailCache::new(thumbnail_cache_mb),
             shell_icons: std::collections::HashMap::new(),
@@ -886,13 +922,11 @@ impl App {
             // VSCode auto-discovery).
             icon_theme,
             icon_cache: HashMap::new(),
-            liquid_glass,
-            light_surfaces: false,
+            type_icons,
             icon_tx,
             icon_rx,
             // Phase A: dock built lazily on first render from the restored pane_tree.
             file_panel_cache: HashMap::new(),
-            space_lens: HashMap::new(),
             pane_tabs_cache: HashMap::new(),
             pane_tabs_fp: HashMap::new(),
             pane_tabs_bounds: HashMap::new(),
@@ -903,7 +937,6 @@ impl App {
             dock_host: None,
             focus_history: std::collections::VecDeque::new(),
             palette_host: None,
-            palette_closing: None,
             layout_revision: 0,
             // Phase C: rubber-band selection state.
             rubber: None,
@@ -912,16 +945,11 @@ impl App {
             row_rects: std::cell::RefCell::new(HashMap::new()),
             miller_row_rects: std::cell::RefCell::new(HashMap::new()),
             details_hit: HashMap::new(),
-            details_row_rings: HashMap::new(),
-            details_row_texts: Default::default(),
             grid_hit: HashMap::new(),
             grid_hover: None,
-            file_surface_shapes: Default::default(),
             list_hit: HashMap::new(),
             list_hover: None,
             miller_hover: None,
-            grid_flip_states: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
-
             details_hover: None,
             miller_column_bounds: HashMap::new(),
             miller_col_widths: HashMap::new(),
@@ -932,13 +960,15 @@ impl App {
             dropzone_pending_tags: HashMap::new(),
             operation_feedback: Default::default(),
             hidden_operation_notices: Default::default(),
-            toast_stack: Default::default(),
+            activity: None,
             recycle_bin_full: None,
             recycle_bin_status_inflight: false,
             recycle_bin_status_checked: false,
             recycle_bin_status_dirty: false,
             recycle_bin_icon_dirty: false,
             folder_size_cache: HashMap::new(),
+            kept_weight: None,
+            folder_counts: Default::default(),
             folder_size_cancels: HashMap::new(),
             discovered_hosts: Vec::new(),
             network_scanning: false,
@@ -953,45 +983,38 @@ impl App {
             palette_input: None,
             ext_palette_input: None,
             search_inputs: HashMap::new(),
-            batch_pattern_input: None,
-            batch_replacement_input: None,
+            batch_form: None,
             rename_profile_input: None,
             getting_started_profile_input: None,
-            getting_started_pass_pointer: None,
-            getting_started_view_change: None,
             guide_anchors: HashMap::new(),
             create_tag_input: None,
             renaming_profile_idx: None,
-            settings_input: None,
+            question: None,
             theme_editor: None,
             theme_fork_error: None,
-            accent_picker: None,
             settings_ui: crate::ui::settings_palette::SettingsUi::default(),
             settings_font_families: None,
             rename_edit: None,
-            batch_input_sub: None,
             content_results: Vec::new(),
+            content_results_gen: 0,
             content_gen: 0,
             content_cancel: None,
             theme_dirty: true,
+            system_dark: super::theme::is_dark(window.appearance()),
             theme_preview_before: None,
-            settings_theme_previewing: false,
-            view_preview_before: None,
             icon_style_preview_before: None,
-            sidebar_width_dirty: true,
-            sidebar_render_width: None,
-            sidebar_visual_collapsed: false,
             sidebar_peek: false,
+            system_still: false,
+            sidebar_pinned: false,
             sidebar_peek_task: None,
             sidebar_width_animating: false,
+            sidebar_squeezed: false,
             #[cfg(windows)]
             hwnd: hwnd_opt,
             #[cfg(windows)]
             dnd: dnd_opt,
             #[cfg(windows)]
             shell_menu,
-            dropped_in_background: false,
-            sidebar_hit_model: None,
             was_inactive: false,
             inactive_since: None,
             eco_cleared: false,
@@ -1004,14 +1027,10 @@ impl App {
             ctx_menu_seq: 0,
             #[cfg(windows)]
             ctx_native: Default::default(),
-            suppress_next_shell_ctx_menu: false,
             type_filter_scroll: gpui::ScrollHandle::new(),
-            settings_scroll: gpui::ScrollHandle::new(),
-            getting_started_theme_scroll: gpui::ScrollHandle::new(),
             ext_manager_scroll: gpui::ScrollHandle::new(),
             pane_zoom_sliders: HashMap::new(),
             pane_zoom_slider_subs: HashMap::new(),
-            open_view_selectors: HashSet::new(),
             preview_editor: None,
             tag_picker_menu: None,
             tag_picker_input: None,
@@ -1026,14 +1045,13 @@ impl App {
             dirty_panes: HashSet::new(),
             focus_painted: None,
             sidebar_scroll_region: None,
-            atlas_launcher_profiles_anchor: gpui::Point::default(),
             pane_layout_bounds: HashMap::new(),
             pane_layout_animations: HashMap::new(),
             dock_root_bounds: None,
+            dock_cards: Vec::new(),
             dock_split_animations: HashMap::new(),
             pane_closing: HashMap::new(),
             tab_closing: HashMap::new(),
-            pending_column_reflow: HashSet::new(),
             pane_items_appear: HashMap::new(),
             pane_view_transitions: HashMap::new(),
             ext_manager_input: None,
@@ -1045,8 +1063,6 @@ impl App {
             pending_rename: None,
             pending_select: None,
             pending_batch_select: None,
-            batch_blink_origin: std::time::Instant::now(),
-            batch_blink_visible: true,
             col_widths: details_prefs.widths,
             typed_selection: None,
             #[cfg(any(windows, target_os = "linux"))]
@@ -1067,9 +1083,9 @@ impl App {
             type_filter_input: None,
             type_filter_sub: None,
             breadcrumb_menu: None,
+            breadcrumb_menu_task: None,
             breadcrumb_menu_input: None,
             breadcrumb_menu_sub: None,
-            size_filter_menu: None,
             drag_hover: crate::ui::drag_hover::DragHoverState::default(),
             pending_drag_hover_targets: Vec::new(),
             active_external_drag: None,
@@ -1082,7 +1098,11 @@ impl App {
             command_shortcut_capture: None,
             command_shortcut_conflict: None,
             vim_pending_key: None,
+        };
+        if app.state.settings.getting_started_seen {
+            app.name_factory_profile();
         }
+        app
     }
 }
 

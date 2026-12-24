@@ -39,11 +39,6 @@ pub struct LayoutRegionTimings {
     pub paint: &'static str,
 }
 
-pub const PANE_CRUMBS_TIMINGS: LayoutRegionTimings = LayoutRegionTimings {
-    request_layout: "pane.crumbs.request_layout",
-    prepaint: "pane.crumbs.prepaint",
-    paint: "pane.crumbs.paint",
-};
 pub const PANE_VIEWPORT_TIMINGS: LayoutRegionTimings = LayoutRegionTimings {
     request_layout: "pane.viewport.request_layout",
     prepaint: "pane.viewport.prepaint",
@@ -53,11 +48,6 @@ pub const PANE_DETAILS_HEADER_TIMINGS: LayoutRegionTimings = LayoutRegionTimings
     request_layout: "pane.details_header.request_layout",
     prepaint: "pane.details_header.prepaint",
     paint: "pane.details_header.paint",
-};
-pub const PANE_PILLS_TIMINGS: LayoutRegionTimings = LayoutRegionTimings {
-    request_layout: "pane.pills.request_layout",
-    prepaint: "pane.pills.prepaint",
-    paint: "pane.pills.paint",
 };
 
 pub struct LayoutRegion {

@@ -118,14 +118,9 @@ impl App {
         self.multi_res_icon(&icon_key(kind, ext))
     }
 
-    /// Resolve `(kind, ext)` to default Icons8 Liquid Glass mip tiers.
-    pub(crate) fn liquid_glass_icon(
-        &self,
-        kind: &FileKind,
-        ext: Option<&str>,
-    ) -> Arc<MultiResIcon> {
-        self.liquid_glass
-            .multi_for_entry_on(kind, ext, self.light_surfaces)
+    /// Resolve `(kind, ext)` to the built-in full-colour icon.
+    pub(crate) fn type_icon(&self, kind: &FileKind, ext: Option<&str>) -> Arc<MultiResIcon> {
+        self.type_icons.for_entry(kind, ext)
     }
 }
 
@@ -215,7 +210,12 @@ fn rasterize_tier(tree: &resvg::usvg::Tree, target_px: u32) -> Option<Arc<Render
         resvg::tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, dx, dy),
         &mut pixmap.as_mut(),
     );
+    texture_of(pixmap)
+}
 
+/// A square drawing as a texture for GPUI.
+pub(crate) fn texture_of(pixmap: resvg::tiny_skia::Pixmap) -> Option<Arc<RenderImage>> {
+    let side = pixmap.width();
     let mut raw = pixmap.take();
 
     // tiny_skia emits premultiplied RGBA. Un-premultiply and swap to straight BGRA for GPUI.
@@ -230,9 +230,9 @@ fn rasterize_tier(tree: &resvg::usvg::Tree, target_px: u32) -> Option<Arc<Render
         px.swap(0, 2); // R↔B → BGRA
     }
 
-    bleed_straight_edges(&mut raw, target_px as usize);
+    bleed_straight_edges(&mut raw, side as usize);
 
-    let buf = image::RgbaImage::from_raw(target_px, target_px, raw)?;
+    let buf = image::RgbaImage::from_raw(side, side, raw)?;
     let frame = image::Frame::new(buf);
     Some(Arc::new(RenderImage::new(vec![frame])))
 }
@@ -253,6 +253,7 @@ fn rasterize_multi(svg_path: &Path) -> Option<Arc<MultiResIcon>> {
         medium,
         large,
         full,
+        huge: None,
     }))
 }
 

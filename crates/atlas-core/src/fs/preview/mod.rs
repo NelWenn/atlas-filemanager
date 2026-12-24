@@ -57,7 +57,8 @@ use atlas_model::pane::TabId;
 use atlas_model::preview_cache::{is_audio_ext, is_image_ext, MultiPreviewKey, PreviewResult};
 
 pub(crate) const MAX_TEXT_BYTES: usize = 256 * 1024;
-pub(crate) const MAX_IMAGE_PREVIEW_EDGE: u32 = 1600;
+/// Sharp in Quick Look on a 2560 px screen; drawn smaller, it is averaged down first.
+pub(crate) const MAX_IMAGE_PREVIEW_EDGE: u32 = 2048;
 pub(crate) const MAX_MULTI_THUMBNAIL_EDGE: u32 = 384;
 pub(crate) const MAX_PDF_PREVIEW_EDGE: &str = "1024";
 

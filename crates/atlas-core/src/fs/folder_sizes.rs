@@ -148,37 +148,29 @@ pub fn resolve_folder_sizes(
     }
 }
 
-/// Iterative, symlink-safe recursive byte total for one directory.
-/// Never opens file contents, so cloud placeholders (OneDrive/iCloud) are never hydrated.
+/// Recursive byte total for one directory, `None` when cancelled.
 pub fn walk_dir_size(root: &Path, cancel: &AtomicBool) -> Option<u64> {
+    let mut total: u64 = 0;
+    walk_dir(root, cancel, |bytes| total = total.saturating_add(bytes)).then_some(total)
+}
+
+/// Iterative, symlink-safe walk that gives `visit` the size of every item under
+/// `root`, 0 for a folder. False when cancelled.
+/// Never opens file contents, so cloud placeholders (OneDrive/iCloud) are never hydrated.
+pub fn walk_dir(root: &Path, cancel: &AtomicBool, mut visit: impl FnMut(u64)) -> bool {
     if cancel.load(Ordering::Relaxed) {
-        return None;
+        return false;
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if let Ok(meta) = fs::symlink_metadata(root) {
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Some(0);
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(meta) = fs::symlink_metadata(root) {
-            if meta.file_type().is_symlink() {
-                return Some(0);
-            }
-        }
+    if fs::symlink_metadata(root).is_ok_and(|meta| is_link(&meta)) {
+        return true;
     }
 
-    let mut total: u64 = 0;
     let mut stack = vec![root.to_path_buf()];
     let mut visited: u32 = 0;
 
     while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
-            return None;
+            return false;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -186,41 +178,36 @@ pub fn walk_dir_size(root: &Path, cancel: &AtomicBool) -> Option<u64> {
         for entry in entries.flatten() {
             visited = visited.wrapping_add(1);
             if visited & 0x7f == 0 && cancel.load(Ordering::Relaxed) {
-                return None;
+                return false;
             }
-            let Ok(ft) = entry.file_type() else {
+            // Of the entry itself, never of what a link points to.
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if ft.is_symlink() {
+            if is_link(&meta) {
                 continue;
             }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    continue;
-                }
-                if ft.is_dir() {
-                    stack.push(entry.path());
-                } else {
-                    total = total.saturating_add(meta.len());
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                if ft.is_dir() {
-                    stack.push(entry.path());
-                } else if let Ok(meta) = entry.metadata() {
-                    total = total.saturating_add(meta.len());
-                }
+            if meta.is_dir() {
+                visit(0);
+                stack.push(entry.path());
+            } else {
+                visit(meta.len());
             }
         }
     }
 
-    Some(total)
+    true
+}
+
+#[cfg(windows)]
+fn is_link(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 #[cfg(test)]

@@ -358,9 +358,6 @@ pub struct DropZones {
     pub paths: Vec<PathBuf>,
     pub ctrl: bool,
     pub shift: bool,
-    /// Same ordered hover targets and live tab destinations used by drop routing.
-    #[cfg(windows)]
-    pub(crate) hover_snapshot: Option<crate::ui::drag_hover::NativeDropSnapshot>,
     zones: Vec<DropZone>,
 }
 

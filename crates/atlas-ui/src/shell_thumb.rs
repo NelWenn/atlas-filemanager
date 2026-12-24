@@ -12,14 +12,17 @@
 use std::mem::size_of;
 use std::path::Path;
 
-use windows::core::{Interface, PCWSTR};
+use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, DIB_RGB_COLORS, HGDIOBJ,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::UI::Shell::{IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName};
+use windows::Win32::UI::Shell::{
+    AssocQueryStringW, IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName,
+    ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME,
+};
 
 // SIIGBF flag constants (from Windows SDK ShObjIdl_core.h).
 // Declare locally — named constants appeared later in windows-rs; avoids tracking
@@ -388,6 +391,28 @@ fn crop_rgba(pixels: &[u8], w: usize, x: usize, y: usize, crop_w: usize, crop_h:
         out.extend_from_slice(&pixels[start..end]);
     }
     out
+}
+
+/// Name of the application that opens this kind of file, as Explorer writes it.
+pub(crate) fn default_app(path: &Path) -> Option<String> {
+    let kind = format!(".{}\0", path.extension()?.to_str()?);
+    let kind: Vec<u16> = kind.encode_utf16().collect();
+    let mut name = [0u16; 260];
+    let mut room = name.len() as u32;
+    // SAFETY: both buffers outlive the call, `kind` ends with a zero and `room` is the
+    // length of `name`.
+    let answer = unsafe {
+        AssocQueryStringW(
+            ASSOCF_INIT_IGNOREUNKNOWN,
+            ASSOCSTR_FRIENDLYAPPNAME,
+            PCWSTR(kind.as_ptr()),
+            PCWSTR::null(),
+            Some(PWSTR(name.as_mut_ptr())),
+            &mut room,
+        )
+    };
+    let end = name.iter().position(|unit| *unit == 0)?;
+    (answer.is_ok() && end > 0).then(|| String::from_utf16_lossy(&name[..end]))
 }
 
 fn shell_image(path: &Path, max_edge: u32, flags: i32) -> Option<(Vec<u8>, usize, usize)> {

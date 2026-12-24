@@ -21,6 +21,8 @@ pub struct TagDef {
     pub color: [u8; 3],
     /// `None` = global tag (visible in every profile); `Some(name)` = profile-local.
     pub profile: Option<String>,
+    /// How many files wear it.
+    pub files: u32,
 }
 
 #[derive(Default)]
@@ -30,6 +32,8 @@ pub struct TagCache {
     /// Cached associations for the paths the UI has asked about (selection/dir).
     /// A present-but-empty entry means "known to have no tags" (avoids re-querying).
     pub for_path: HashMap<PathBuf, Vec<TagId>>,
+    /// Goes up with every change to `for_path`.
+    pub revision: u64,
 }
 
 impl TagCache {
@@ -51,6 +55,7 @@ impl TagCache {
     }
 
     pub fn apply_for_paths(&mut self, m: HashMap<PathBuf, Vec<TagId>>) {
+        self.revision += 1;
         for (p, tags) in m {
             self.for_path.insert(p, tags);
         }
@@ -66,6 +71,7 @@ impl TagCache {
 
     /// Optimistic local assign (DB write-through happens separately).
     pub fn assign_local(&mut self, tag: TagId, paths: &[PathBuf]) {
+        self.revision += 1;
         for p in paths {
             let entry = self.for_path.entry(p.clone()).or_default();
             if !entry.contains(&tag) {
@@ -76,6 +82,7 @@ impl TagCache {
 
     /// Optimistic local unassign.
     pub fn unassign_local(&mut self, tag: TagId, paths: &[PathBuf]) {
+        self.revision += 1;
         for p in paths {
             if let Some(entry) = self.for_path.get_mut(p) {
                 entry.retain(|t| *t != tag);

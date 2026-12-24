@@ -1,23 +1,17 @@
-//! Shared selected-item checkbox for file views.
-//!
-//! Grid uses the element form as an overlay; canvas-backed views use `paint` so
-//! they retain their virtualized paint path. Both forms share the same palette.
+//! Checkbox of file cards, table rows and the table header, painted on the canvas.
 
-use gpui::prelude::FluentBuilder;
+use crate::ui::motion::Spring;
 use gpui::ColorExt as _;
-use gpui::{
-    div, point, px, size, AnimationExt, Bounds, Hsla, InteractiveElement, IntoElement,
-    ParentElement, RenderOnce, SharedString, Styled, Window,
-};
+use gpui::{hsla, px, size, Bounds, Pixels, Point, Window};
 use gpui_component::ActiveTheme;
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-pub const ANIM_SECS: f32 = 0.18;
-/// Checkbox size (logical px) in row views; it replaces the row's file icon.
+/// Checkbox size (logical px) in row views.
 pub const ROW_SIZE: f32 = 15.0;
-pub const SPRING: crate::ui::motion::Spring = crate::ui::motion::Spring {
+/// The mark lands with a small bounce.
+const POP: Spring = Spring {
     omega: 34.0,
     zeta: 0.56,
 };
@@ -37,12 +31,17 @@ impl<K: Eq + Hash + Clone> Default for SelectionFeedback<K> {
 }
 
 impl<K: Eq + Hash + Clone> SelectionFeedback<K> {
+    /// Since when each of these is selected. One that comes into view selected always was.
     pub(crate) fn sample(&mut self, items: &[(K, bool)], now: Instant) -> Vec<Option<Instant>> {
+        let long_ago = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
         let mut next = HashMap::with_capacity(items.len());
         let timestamps = items
             .iter()
             .map(|(key, shown)| {
-                let at = shown.then(|| self.visible.get(key).copied().flatten().unwrap_or(now));
+                let at = shown.then(|| match self.visible.get(key) {
+                    Some(since) => since.unwrap_or(now),
+                    None => long_ago,
+                });
                 next.insert(key.clone(), at);
                 at
             })
@@ -55,7 +54,6 @@ impl<K: Eq + Hash + Clone> SelectionFeedback<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn checkbox_feedback_follows_identity_without_restarting_on_repaint_or_sort() {
@@ -89,6 +87,11 @@ mod tests {
         feedback.sample(&[("b", true)], now);
         assert_eq!(feedback.visible.len(), 1);
         assert!(!feedback.visible.contains_key("a"));
+        let back = feedback.sample(&[("a", true)], now);
+        assert!(
+            back[0].is_some_and(|since| since < now),
+            "the mark pops again"
+        );
         feedback.sample(&[], now);
         assert!(feedback.visible.is_empty());
     }
@@ -101,222 +104,57 @@ pub(crate) enum CheckState {
     Checked,
 }
 
-/// DG control form, including the indeterminate state used by table headers.
-pub(crate) fn paint_control(
+/// Paints a checkbox around `center`, inverted when it lies on the accent colour. Its
+/// mark pops in just after `checked_at`; `None` for one that was there all along.
+pub(crate) fn paint(
     window: &mut Window,
     cx: &mut gpui::App,
-    center: gpui::Point<gpui::Pixels>,
+    center: Point<Pixels>,
     size_px: f32,
     state: CheckState,
-    disabled: bool,
+    on_accent: bool,
+    checked_at: Option<Instant>,
 ) {
     let theme = cx.theme();
-    let filled = state != CheckState::Empty;
-    let border = if filled {
-        theme.accent
-    } else {
-        theme
-            .muted_foreground
-            .opacity(if disabled { 0.3 } else { 0.65 })
-    };
-    let mark = theme.accent_foreground;
-    let fill = if filled {
-        theme.accent
-    } else {
-        gpui::transparent_black()
-    };
-    let bounds = Bounds {
-        origin: point(center.x - px(size_px * 0.5), center.y - px(size_px * 0.5)),
-        size: size(px(size_px), px(size_px)),
-    };
-    window.paint_quad(gpui::quad(
-        bounds,
-        gpui::Corners::all(px(size_px * 0.30)),
-        fill,
-        gpui::Edges::all(px(size_px * (1.5 / 14.0))),
-        border,
-        Default::default(),
-    ));
-    if state == CheckState::Mixed {
-        window.paint_quad(gpui::fill(
-            Bounds {
-                origin: point(center.x - px(size_px * 0.24), center.y - px(0.75)),
-                size: size(px(size_px * 0.48), px(1.5)),
-            },
-            mark,
-        ));
-    } else if state == CheckState::Checked {
-        let mark_size = size_px * 0.8;
-        let _ = window.paint_svg(
-            Bounds {
-                origin: point(
-                    center.x - px(mark_size * 0.5),
-                    center.y - px(mark_size * 0.5),
-                ),
-                size: size(px(mark_size), px(mark_size)),
-            },
-            "icons/check.svg".into(),
-            None,
-            Default::default(),
-            mark,
-            cx,
-        );
+    let (mut accent, mut mark) = (theme.accent, theme.accent_foreground);
+    if on_accent {
+        std::mem::swap(&mut accent, &mut mark);
     }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct SelectionCheckboxColors {
-    pub surface: Hsla,
-    pub mark: Hsla,
-    pub border: Hsla,
-    pub shadow: Hsla,
-}
-
-impl SelectionCheckboxColors {
-    fn from_theme(cx: &gpui::App) -> Self {
-        let theme = cx.theme();
-        Self {
-            // The check floats over selected artwork rather than cutting a solid
-            // white hole through it. These values remain legible on dark, light,
-            // glass, and high-saturation accent themes.
-            surface: theme.background.opacity(0.56),
-            mark: theme.accent_foreground,
-            border: theme.accent_foreground.opacity(0.72),
-            shadow: theme.background,
-        }
-    }
-}
-
-/// Paint form for canvas/custom Elements. `progress` is 0..1 and `scale` may
-/// overshoot slightly for the selection pop.
-pub(crate) fn paint_animated(
-    window: &mut Window,
-    cx: &mut gpui::App,
-    center: gpui::Point<gpui::Pixels>,
-    size_px: f32,
-    selected_at: Option<std::time::Instant>,
-) {
-    let elapsed = selected_at.map(|at| at.elapsed().as_secs_f32());
-    let active = !cx.reduce_motion() && elapsed.is_some_and(|t| t < SPRING.settle_secs(0.02));
-    let (progress, scale) = if active {
-        let elapsed = elapsed.unwrap();
-        (
-            (elapsed / ANIM_SECS).clamp(0.0, 1.0),
-            SPRING.value(elapsed).max(0.0),
-        )
+    let (fill, border) = if theme.mode.is_dark() {
+        (gpui::black().opacity(0.30), gpui::white().opacity(0.36))
     } else {
-        (1.0, 1.0)
+        (gpui::white().opacity(0.92), hsla(0.64, 0.10, 0.20, 0.28))
     };
-    if active {
+    let elapsed = checked_at
+        .map(|at| at.elapsed().as_secs_f32())
+        .filter(|t| !cx.reduce_motion() && *t < POP.settle_secs(0.02));
+    if elapsed.is_some() {
         window.request_animation_frame();
     }
-    let colors = SelectionCheckboxColors::from_theme(cx);
-    let box_size = size_px * scale;
-    let radius = px((box_size * 0.26).max(3.0));
-    let bounds = Bounds {
-        origin: point(center.x - px(box_size * 0.5), center.y - px(box_size * 0.5)),
-        size: size(px(box_size), px(box_size)),
-    };
-    // The small shadow separates the control from both bright thumbnails and
-    // saturated selection fills. The border gets its color from the active theme.
+    let pop = elapsed.map_or(1.0, |t| POP.value(t).max(0.0));
+    let square = |edge: f32| Bounds::centered_at(center, size(px(edge), px(edge)));
+
+    if state == CheckState::Empty || pop < 1.0 {
+        window.paint_quad(gpui::quad(
+            square(size_px),
+            px(size_px * 0.30),
+            fill,
+            px(1.0),
+            border,
+            Default::default(),
+        ));
+    }
+    if state == CheckState::Empty {
+        return;
+    }
+    let edge = size_px * (0.5 + 0.5 * pop);
     window.paint_quad(
-        gpui::fill(
-            Bounds {
-                origin: point(bounds.origin.x + px(1.0), bounds.origin.y + px(1.0)),
-                size: bounds.size,
-            },
-            colors.shadow.opacity(0.28 * progress),
-        )
-        .corner_radii(radius),
+        gpui::fill(square(edge), accent.opacity(pop.min(1.0))).corner_radii(px(edge * 0.30)),
     );
-    window.paint_quad(gpui::fill(bounds, colors.surface).corner_radii(radius));
-    window
-        .paint_quad(gpui::outline(bounds, colors.border, Default::default()).corner_radii(radius));
-
-    let check_size = size_px * (0.64 + 0.28 * crate::ui::motion::ease_out_quart(progress));
-    let mut mark = colors.mark;
-    mark.alpha *= progress;
-    let _ = window.paint_svg(
-        Bounds {
-            origin: point(
-                center.x - px(check_size * 0.5),
-                center.y - px(check_size * 0.5),
-            ),
-            size: size(px(check_size), px(check_size)),
-        },
-        SharedString::from("icons/check.svg"),
-        None,
-        Default::default(),
-        mark,
-        cx,
-    );
-}
-
-/// Element form for layout-based views such as Grid. It is positioned by the
-/// caller and animates only when the selected overlay is mounted.
-#[derive(IntoElement)]
-pub(crate) struct SelectionCheckbox {
-    id: SharedString,
-    size_px: f32,
-}
-
-impl SelectionCheckbox {
-    pub(crate) fn new(id: impl Into<SharedString>, size_px: f32) -> Self {
-        Self {
-            id: id.into(),
-            size_px,
-        }
-    }
-}
-
-impl RenderOnce for SelectionCheckbox {
-    fn render(self, _window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
-        let colors = SelectionCheckboxColors::from_theme(cx);
-        let visual_id = SharedString::from(format!("{}-visual", self.id));
-        let size_px = self.size_px;
-        div()
-            .id(self.id)
-            .size(px(size_px))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .id(visual_id)
-                    .size(px(size_px))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px((size_px * 0.26).max(3.0)))
-                    .bg(colors.surface)
-                    .border_1()
-                    .border_color(colors.border)
-                    .shadow_sm()
-                    .text_color(colors.mark)
-                    .child(
-                        gpui::svg()
-                            .path("icons/check.svg")
-                            .size(px(size_px * 0.62))
-                            .text_color(colors.mark),
-                    )
-                    .map(|this| {
-                        if cx.reduce_motion() {
-                            this.into_any_element()
-                        } else {
-                            this.with_spring(
-                                SharedString::from("selection-checkbox-pop"),
-                                gpui::SpringAnimation::new(SPRING.config())
-                                    .to(1.0_f32)
-                                    .from(0.0),
-                                move |this, scale| {
-                                    this.opacity(scale.clamp(0.0, 1.0))
-                                        .size(px(size_px * scale.max(0.0)))
-                                },
-                            )
-                            .into_any_element()
-                        }
-                    }),
-            )
-    }
+    let glyph = if state == CheckState::Mixed {
+        crate::ui::icons::AtlasIcon::Minus.path()
+    } else {
+        "icons/check.svg"
+    };
+    crate::ui::surface::paint_svg_icon(window, cx, square(edge * 0.78), glyph, mark);
 }

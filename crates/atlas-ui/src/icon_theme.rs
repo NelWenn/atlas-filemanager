@@ -28,6 +28,8 @@ pub struct MultiResIcon {
     pub large: Arc<RenderImage>,
     /// 256px: for large grid thumbnails (> 128px physical edge)
     pub full: Arc<RenderImage>,
+    /// 512px, when the source has that much detail (> 192px physical edge)
+    pub huge: Option<Arc<RenderImage>>,
 }
 
 static ICON_SCALE_BITS: std::sync::atomic::AtomicU32 =
@@ -64,8 +66,10 @@ impl MultiResIcon {
             self.medium.clone()
         } else if px <= 96.0 {
             self.large.clone()
-        } else {
+        } else if px <= 192.0 {
             self.full.clone()
+        } else {
+            self.huge.as_ref().unwrap_or(&self.full).clone()
         }
     }
 
@@ -77,6 +81,7 @@ impl MultiResIcon {
             medium: tex.clone(),
             large: tex.clone(),
             full: tex,
+            huge: None,
         }
     }
 }

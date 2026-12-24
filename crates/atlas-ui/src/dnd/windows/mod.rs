@@ -17,28 +17,29 @@ mod archiver_drop;
 pub mod clipboard_formats;
 pub mod data_object;
 mod drop_description;
-pub mod drop_source;
 pub mod drop_target;
 pub mod ole_clipboard;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
-use windows::Win32::System::Ole::IDropTarget;
-use windows::Win32::System::Ole::{DoDragDrop, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE};
+use windows::Win32::System::Ole::{IDropSource, IDropTarget};
+use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY};
+use windows::Win32::UI::Shell::SHDoDragDrop;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, GetCursorPos, PostMessageW, SetWindowLongPtrW, GWLP_WNDPROC,
-    WM_CLIPBOARDUPDATE, WM_LBUTTONUP, WM_USER,
+    WM_CLIPBOARDUPDATE, WM_LBUTTONUP, WM_MOUSEMOVE, WM_USER,
 };
 
 use crate::dnd::DropZones;
+use crate::ui::drag::DragPicture;
 use data_object::AtlasDataObject;
-use drop_source::AtlasDropSource;
 use drop_target::DropPayload;
 
 /// Events pushed by the OLE layer and drained by `App::drain_dnd_queue`.
@@ -84,6 +85,8 @@ pub type DndQueue = Arc<Mutex<Vec<DndEvent>>>;
 // our WndProc hook *after* the on_drag closure returns and the RefCell borrow is
 // released.
 
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
 /// Custom Win32 message: start an OLE drag. Posted by `trigger_drag()`.
 const WM_ATLAS_START_DRAG: u32 = WM_USER + 0x0D1A;
 
@@ -100,6 +103,7 @@ struct PendingDrag {
     archive_items: Option<Vec<(PathBuf, PathBuf)>>,
     /// Where to report extraction errors back to the App.
     queue: Option<DndQueue>,
+    picture: Option<DragPicture>,
 }
 
 thread_local! {
@@ -135,12 +139,14 @@ unsafe extern "system" fn atlas_wndproc(
     if msg == WM_ATLAS_START_DRAG {
         let pending = PENDING_DRAG.with(|p| p.take());
         if let Some(pd) = pending {
+            // The pointer now belongs to the drag: nothing stays lit where it started.
+            let _ = PostMessageW(Some(hwnd), WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
             if let Some(items) = pd.archive_items {
                 if !items.is_empty() {
-                    start_drag_archive(pd.hwnd, &items, pd.queue.as_ref());
+                    start_drag_archive(&items, pd.queue.as_ref(), pd.picture.as_ref());
                 }
             } else if !pd.paths.is_empty() {
-                start_drag_files(pd.hwnd, &pd.paths);
+                start_drag_files(&pd.paths, pd.picture.as_ref());
             }
             // DoDragDrop's nested message loop consumes the real WM_LBUTTONUP that
             // ends the drag, so gpui never sees it and leaves cx.active_drag set,
@@ -178,6 +184,8 @@ unsafe fn inject_mouse_up(hwnd: HWND) {
     // Pack (x, y) into lParam: low word = x, high word = y.
     let lparam = LPARAM(((pt.y as u32) << 16 | (pt.x as u16 as u32)) as isize);
     let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), lparam);
+    // Nor has gpui seen where the pointer went meanwhile.
+    let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), lparam);
 }
 
 /// Install the Atlas WndProc hook for `hwnd`. Called once from `setup_dnd`.
@@ -200,6 +208,7 @@ pub fn trigger_drag(
     paths: Vec<PathBuf>,
     archive_items: Option<Vec<(PathBuf, PathBuf)>>,
     queue: Option<DndQueue>,
+    picture: Option<DragPicture>,
 ) {
     PENDING_DRAG.with(|p| {
         p.set(Some(PendingDrag {
@@ -207,25 +216,7 @@ pub fn trigger_drag(
             paths,
             archive_items,
             queue,
-        }));
-    });
-    unsafe {
-        let _ = PostMessageW(
-            Some(HWND(hwnd_raw as *mut _)),
-            WM_ATLAS_START_DRAG,
-            WPARAM(0),
-            LPARAM(0),
-        );
-    }
-}
-
-pub fn trigger_drag_copy_only(hwnd_raw: isize, paths: Vec<PathBuf>) {
-    PENDING_DRAG.with(|p| {
-        p.set(Some(PendingDrag {
-            hwnd: hwnd_raw,
-            paths,
-            archive_items: None,
-            queue: None,
+            picture,
         }));
     });
     unsafe {
@@ -306,79 +297,79 @@ pub fn setup_dnd(hwnd_raw: isize, scale_factor: f32) -> Option<DndState> {
 
 // ─── start_drag_real ─────────────────────────────────────────────────────────
 
-/// Start an OLE drag of real filesystem `paths`.
-///
-/// Blocks until the drag operation completes (drop or cancel). Returns the
-/// `DROPEFFECT` reported by the receiving target. A receiving application must
-/// never be allowed to trigger source deletion merely by reporting MOVE.
+/// Start an OLE drag of real filesystem `paths`. Blocks until it is dropped or cancelled.
+/// A receiving application must never be allowed to trigger source deletion merely by
+/// reporting MOVE.
 ///
 /// # Blocking behaviour
-/// `DoDragDrop` runs a nested Win32 message loop. During this loop:
+/// `SHDoDragDrop` runs a nested Win32 message loop. During this loop:
 /// - Mouse events go to the OS drag subsystem, not to our WndProc.
 /// - WM_PAINT is serviced by DirectX/gpui's existing compositor; no re-entrant
 ///   `&mut App` access occurs (render is a separate path from event dispatch).
-pub fn start_drag_real(hwnd_raw: isize, paths: &[PathBuf], allowed: DROPEFFECT) -> DROPEFFECT {
+fn start_drag_real(paths: &[PathBuf], allowed: DROPEFFECT, picture: Option<&DragPicture>) {
     let performed = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let Some(data_obj) = AtlasDataObject::new(paths, allowed, performed.clone()) else {
         tracing::error!("drag aborted: CF_HDROP allocation failed");
-        return DROPEFFECT_NONE;
+        return;
     };
-    let source: windows::Win32::System::Ole::IDropSource = AtlasDropSource.into();
-    unsafe {
-        use windows::Win32::UI::Shell::{
-            CLSID_DragDropHelper, IDragSourceHelper2, DSH_ALLOWDROPDESCRIPTIONTEXT,
-        };
-        if let Ok(helper) = windows::Win32::System::Com::CoCreateInstance::<_, IDragSourceHelper2>(
-            &CLSID_DragDropHelper,
-            None,
-            windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
-        ) {
-            let _ = helper.SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32);
-            let _ = helper.InitializeFromWindow(Some(HWND(hwnd_raw as *mut _)), None, &data_obj);
-        }
+    if let Some(Err(error)) = picture.map(|picture| show_picture(&data_obj, picture)) {
+        tracing::warn!(?error, "nothing follows the pointer during this drag");
     }
-
-    let mut effect = DROPEFFECT_NONE;
-    let hr = unsafe { DoDragDrop(&data_obj, &source, allowed, &mut effect) };
-
-    // Some targets only report via CFSTR_PERFORMEDDROPEFFECT on the data object.
-    let performed_val = performed.load(std::sync::atomic::Ordering::Relaxed);
-    effect = completed_drop_effect(
-        allowed,
-        effect,
-        DROPEFFECT(performed_val),
-        hr == windows::Win32::Foundation::DRAGDROP_S_DROP,
-    );
+    // The shell brings its own source: it keeps cursor, picture and label in step.
+    let effect = unsafe { SHDoDragDrop(None, &data_obj, None::<&IDropSource>, allowed) };
     tracing::debug!(
         allowed = allowed.0,
-        effect = effect.0,
-        performed = performed_val,
+        ?effect,
+        // Some targets only report via CFSTR_PERFORMEDDROPEFFECT on the data object.
+        performed = performed.load(std::sync::atomic::Ordering::Relaxed),
         paths = paths.len(),
         "dnd drag-out completed"
     );
-
-    if hr.is_err() && hr != windows::Win32::Foundation::DRAGDROP_S_DROP {
-        tracing::warn!("DoDragDrop returned unexpected hr: {:?}", hr);
-    }
-
-    effect
 }
 
-fn completed_drop_effect(
-    allowed: DROPEFFECT,
-    reported: DROPEFFECT,
-    performed: DROPEFFECT,
-    completed: bool,
-) -> DROPEFFECT {
-    if !completed {
-        return DROPEFFECT_NONE;
-    }
-    let effect = if performed != DROPEFFECT_NONE {
-        performed
-    } else {
-        reported
+/// Give the shell the picture to carry under the pointer; it then writes there what a drop does.
+fn show_picture(data: &IDataObject, picture: &DragPicture) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::{COLORREF, E_INVALIDARG, SIZE};
+    use windows::Win32::Graphics::Gdi::{
+        CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
     };
-    DROPEFFECT(effect.0 & allowed.0)
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{
+        CLSID_DragDropHelper, IDragSourceHelper2, DSH_ALLOWDROPDESCRIPTIONTEXT, SHDRAGIMAGE,
+    };
+    let size = picture.image.size(0);
+    let (cx, cy) = (size.width.0, size.height.0);
+    let pixels = picture.image.as_bytes(0).ok_or(E_INVALIDARG)?;
+    let (x, y) = picture.grip();
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: cx,
+        // Top row first.
+        biHeight: -cy,
+        biPlanes: 1,
+        biBitCount: 32,
+        ..Default::default()
+    };
+    unsafe {
+        let helper: IDragSourceHelper2 =
+            CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)?;
+        helper.SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32)?;
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        // SAFETY: a 32-bit section of cx by cy holds exactly the bytes of the picture.
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast(), pixels.len());
+        let image = SHDRAGIMAGE {
+            sizeDragImage: SIZE { cx, cy },
+            ptOffset: POINT { x, y },
+            hbmpDragImage: bitmap,
+            crColorKey: COLORREF(u32::MAX),
+        };
+        // The shell owns the bitmap once it accepts it.
+        helper.InitializeFromBitmap(&image, data).inspect_err(|_| {
+            let _ = DeleteObject(bitmap.into());
+        })
+    }
 }
 
 fn push_event(queue: Option<&DndQueue>, event: DndEvent) {
@@ -395,16 +386,11 @@ fn push_event(queue: Option<&DndQueue>, event: DndEvent) {
 /// Advertises `COPY | MOVE | LINK` so Windows Explorer / Desktop can perform its
 /// native optimized move on the same volume (and copy across volumes), while
 /// Atlas still never deletes source files based on `DoDragDrop`'s return value.
-pub fn start_drag_files(hwnd_raw: isize, paths: &[PathBuf]) {
+fn start_drag_files(paths: &[PathBuf], picture: Option<&DragPicture>) {
     let allowed = DROPEFFECT_COPY
         | windows::Win32::System::Ole::DROPEFFECT_MOVE
         | windows::Win32::System::Ole::DROPEFFECT_LINK;
-    let _ = start_drag_real(hwnd_raw, paths, allowed);
-}
-
-/// Outgoing copy-only drag (used for temporary extracted archive entries).
-pub fn start_drag_copy_only(hwnd_raw: isize, paths: &[PathBuf]) {
-    let _ = start_drag_real(hwnd_raw, paths, DROPEFFECT_COPY);
+    start_drag_real(paths, allowed, picture);
 }
 
 /// Phase 5: Start an OLE drag of virtual files (inside an archive).
@@ -412,7 +398,11 @@ pub fn start_drag_copy_only(hwnd_raw: isize, paths: &[PathBuf]) {
 /// Extracts `items` (archive_path, inner_path pairs) to a session-unique temp
 /// directory synchronously, then starts a copy-only drag.
 /// The temp directory is left on disk; the OS (or next startup) cleans it up.
-pub fn start_drag_archive(hwnd_raw: isize, items: &[(PathBuf, PathBuf)], queue: Option<&DndQueue>) {
+fn start_drag_archive(
+    items: &[(PathBuf, PathBuf)],
+    queue: Option<&DndQueue>,
+    picture: Option<&DragPicture>,
+) {
     if items.is_empty() {
         return;
     }
@@ -425,11 +415,13 @@ pub fn start_drag_archive(hwnd_raw: isize, items: &[(PathBuf, PathBuf)], queue: 
     let temp_dir = std::env::temp_dir()
         .join("atlas-dnd")
         .join(session.to_string());
+    let failed = |path: &Path| {
+        let name = atlas_core::util::display::display_name(path);
+        DndEvent::Error(rust_i18n::t!("fs_sync_open_err", path = name).into_owned())
+    };
     if let Err(e) = std::fs::create_dir_all(&temp_dir) {
-        push_event(
-            queue,
-            DndEvent::Error(format!("No se pudo preparar la carpeta temporal: {e}")),
-        );
+        tracing::warn!("no temporary folder to extract a drag into: {e}");
+        push_event(queue, failed(&temp_dir));
         return;
     }
 
@@ -446,16 +438,7 @@ pub fn start_drag_archive(hwnd_raw: isize, items: &[(PathBuf, PathBuf)], queue: 
     let mut extracted: Vec<PathBuf> = Vec::new();
     for (archive_path, inners) in &by_archive {
         let Some(provider) = atlas_core::fs::archive::open(archive_path) else {
-            push_event(
-                queue,
-                DndEvent::Error(format!(
-                    "No se pudo abrir el archivo «{}» (¿dañado o protegido?)",
-                    archive_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                )),
-            );
+            push_event(queue, failed(archive_path));
             continue;
         };
         for inner in inners {
@@ -466,10 +449,10 @@ pub fn start_drag_archive(hwnd_raw: isize, items: &[(PathBuf, PathBuf)], queue: 
             let dest = temp_dir.join(&name);
             match provider.extract_to(inner, &dest) {
                 Ok(()) => extracted.push(dest),
-                Err(e) => push_event(
-                    queue,
-                    DndEvent::Error(format!("No se pudo extraer «{name}»: {e}")),
-                ),
+                Err(e) => {
+                    tracing::warn!("could not extract a dragged file: {e}");
+                    push_event(queue, failed(inner));
+                }
             }
         }
     }
@@ -479,36 +462,31 @@ pub fn start_drag_archive(hwnd_raw: isize, items: &[(PathBuf, PathBuf)], queue: 
     }
 
     // Virtual items are always COPY — the source lives in a zip, not on disk.
-    let _ = start_drag_real(hwnd_raw, &extracted, DROPEFFECT_COPY);
+    start_drag_real(&extracted, DROPEFFECT_COPY, picture);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
 
     #[test]
-    fn external_target_cannot_upgrade_copy_to_move() {
-        for (reported, performed) in [
-            (DROPEFFECT_MOVE, DROPEFFECT_NONE),
-            (DROPEFFECT_COPY, DROPEFFECT_MOVE),
-        ] {
-            assert_eq!(
-                completed_drop_effect(DROPEFFECT_COPY, reported, performed, true),
-                DROPEFFECT_NONE
-            );
-        }
-        assert_eq!(
-            completed_drop_effect(DROPEFFECT_COPY, DROPEFFECT_COPY, DROPEFFECT_NONE, true),
-            DROPEFFECT_COPY
-        );
-    }
-
-    #[test]
-    fn cancelled_or_failed_drag_has_no_effect_even_if_target_reports_success() {
-        assert_eq!(
-            completed_drop_effect(DROPEFFECT_COPY, DROPEFFECT_COPY, DROPEFFECT_COPY, false),
-            DROPEFFECT_NONE
-        );
+    fn the_shell_takes_the_picture_of_a_drag() {
+        use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+        use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+        use windows::Win32::System::Ole::OleInitialize;
+        let paths = [PathBuf::from(r"C:\fixture.txt")];
+        let object = AtlasDataObject::new(&paths, DROPEFFECT_COPY, Arc::default()).unwrap();
+        unsafe { OleInitialize(None) }.unwrap();
+        show_picture(&object, &DragPicture::sample()).unwrap();
+        let format = FORMATETC {
+            cfFormat: unsafe {
+                RegisterClipboardFormatW(windows::core::w!("DragImageBits")) as u16
+            },
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        assert!(unsafe { object.QueryGetData(&format) }.is_ok());
     }
 }

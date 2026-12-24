@@ -37,7 +37,7 @@ pub(crate) struct ColumnTransfer {
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(crate) struct ViewFilters {
     pub types: std::collections::HashSet<String>,
-    pub sizes: std::collections::HashSet<crate::ui::size_filter_menu::SizeFilter>,
+    pub sizes: std::collections::HashSet<crate::ui::file_filter::SizeFilter>,
     pub show_hidden: Option<bool>,
 }
 
@@ -714,7 +714,7 @@ mod transfer_tests {
             restore_initialized: false,
             view_filters: ViewFilters {
                 types: ["Imagen".into()].into(),
-                sizes: [crate::ui::size_filter_menu::SizeFilter::Large].into(),
+                sizes: [crate::ui::file_filter::SizeFilter::Large].into(),
                 show_hidden: Some(true),
             },
             search: None,

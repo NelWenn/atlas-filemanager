@@ -81,7 +81,7 @@ fn main() {
 
     let app_started = std::time::Instant::now();
 
-    #[cfg(all(windows, not(feature = "conversion-lab")))]
+    #[cfg(windows)]
     if let Err(error) = atlas_win_space::crash::install_for(version) {
         eprintln!("failed to install crash handler: {error}");
     }

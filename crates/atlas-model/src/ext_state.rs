@@ -28,16 +28,16 @@ pub struct ExtState {
     pub show_manager: bool,
     /// Active tab in the extension manager panel.
     pub manager_tab: ExtManagerTab,
+    /// Extension whose page takes the place of the list.
+    pub details: Option<String>,
     /// Cached marketplace catalogue from R2 registry.json.
     pub remote: Option<Vec<RemoteExtension>>,
     /// Rows mounted from the remote catalogue. Paging bounds icon/network work.
     pub marketplace_visible: usize,
     /// True while a registry fetch is in flight.
     pub remote_loading: bool,
-    /// Extension IDs currently being downloaded + installed.
-    pub installing: HashSet<String>,
+    /// Extension IDs being downloaded and installed, or stopping before they go.
+    pub busy: HashSet<String>,
     /// A command collecting prompt answers in a modal before running.
     pub pending: Option<PendingCommand>,
-    pub last_error: Option<String>,
-    pub feedback: Option<String>,
 }

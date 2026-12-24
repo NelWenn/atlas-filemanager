@@ -4,12 +4,15 @@
 //! Mirrors what the cloud worker reports via `BgResult`; the worker owns the
 //! authoritative rclone state, this is just what the sidebar/dialogs render.
 
-use crate::cloud_model::{AccessKind, CloudRemote, RemoteId, TransferSnapshot};
+use crate::cloud_model::{
+    AccessKind, CloudRemote, RemoteId, Transfer, TransferId, TransferSnapshot, TransferState,
+};
+use std::collections::HashMap;
+use std::time::Instant;
 
 /// Which backend the add-remote dialog is configuring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddRemoteKind {
-    #[default]
     Sftp,
     Ftp,
     WebDav,
@@ -26,10 +29,18 @@ impl AddRemoteKind {
     }
 }
 
+/// Part of the add-remote dialog an error is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddRemoteField {
+    Host,
+    SignIn,
+}
+
 /// Scratch fields for the add-remote dialog.
 #[derive(Debug, Clone)]
 pub struct AddRemoteForm {
-    pub kind: AddRemoteKind,
+    /// `None` while the dialog still asks which service.
+    pub kind: Option<AddRemoteKind>,
     pub name: String,
     pub host: String,
     pub port: String,
@@ -41,7 +52,7 @@ pub struct AddRemoteForm {
 impl Default for AddRemoteForm {
     fn default() -> Self {
         Self {
-            kind: AddRemoteKind::Sftp,
+            kind: None,
             name: String::new(),
             host: String::new(),
             port: String::new(),
@@ -50,6 +61,13 @@ impl Default for AddRemoteForm {
             access: AccessKind::Mount,
         }
     }
+}
+
+/// Since when a transfer runs, and when it ended.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Followed {
+    pub running: Option<Instant>,
+    pub ended: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -63,9 +81,15 @@ pub struct CloudState {
     pub rclone_progress: Option<(u64, u64)>,
     pub ready: bool,
     pub last_error: Option<String>,
+    /// Why the add dialog could not go on, and the field that says so.
+    pub add_error: Option<(AddRemoteField, String)>,
     pub show_add_dialog: bool,
     pub add_form: AddRemoteForm,
-    pub show_transfers: bool,
+    /// Transfers seen at work since launch. What the snapshot holds besides them is
+    /// history.
+    pub followed: HashMap<TransferId, Followed>,
+    /// The first snapshot, with that history, has come.
+    history_read: bool,
     /// ID of the remote currently being renamed (`None` = overlay closed).
     pub renaming_remote_id: Option<RemoteId>,
     /// SMB shares opened through the OS (Windows), listed under Network.
@@ -81,5 +105,109 @@ impl CloudState {
     }
     pub fn remote_mut(&mut self, id: &str) -> Option<&mut CloudRemote> {
         self.remotes.iter_mut().find(|r| r.id == id)
+    }
+
+    /// Take the manager's new snapshot, noting which transfers start and end with it.
+    /// `false` when only byte counts moved.
+    pub fn follow(&mut self, snapshot: TransferSnapshot, now: Instant) -> bool {
+        let mut followed = std::mem::take(&mut self.followed);
+        let history = !std::mem::replace(&mut self.history_read, true);
+        let listed = std::mem::take(&mut self.transfers);
+        self.followed = snapshot
+            .iter()
+            .filter_map(|transfer| {
+                let ended = transfer.state.is_terminal();
+                let mut times = match followed.remove(&transfer.id) {
+                    Some(times) => times,
+                    // One that is refused at once is born ended.
+                    None if ended && (history || listed.iter().any(|t| t.id == transfer.id)) => {
+                        return None
+                    }
+                    None => Followed::default(),
+                };
+                if ended {
+                    times.ended.get_or_insert(now);
+                } else {
+                    times.ended = None;
+                }
+                // A transfer that waited starts over.
+                if transfer.state == TransferState::Running {
+                    times.running.get_or_insert(now);
+                } else {
+                    times.running = None;
+                }
+                Some((transfer.id, times))
+            })
+            .collect();
+        let states = |list: &TransferSnapshot| -> Vec<(TransferId, TransferState)> {
+            list.iter().map(|t| (t.id, t.state.clone())).collect()
+        };
+        let news = states(&snapshot) != states(&listed);
+        self.transfers = snapshot;
+        news
+    }
+
+    /// When a transfer that went well leaves the screen. A failure waits to be dismissed.
+    pub fn leaves_at(&self, transfer: &Transfer) -> Option<Instant> {
+        let failed = matches!(
+            transfer.state,
+            TransferState::Failed(_) | TransferState::Interrupted(_)
+        );
+        let ended = self.followed.get(&transfer.id)?.ended?;
+        (!failed).then(|| ended + crate::ops::ENDED_LINGER)
+    }
+
+    /// Stop following what has been on screen long enough; `true` if anything left.
+    pub fn forget_ended(&mut self, now: Instant) -> bool {
+        let gone: Vec<TransferId> = self
+            .transfers
+            .iter()
+            .filter(|transfer| self.leaves_at(transfer).is_some_and(|at| at <= now))
+            .map(|transfer| transfer.id)
+            .collect();
+        for id in &gone {
+            self.followed.remove(id);
+        }
+        !gone.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud_model::TransferKind;
+
+    fn transfer(id: TransferId, state: TransferState) -> Transfer {
+        Transfer {
+            id,
+            kind: TransferKind::Upload,
+            label: String::new(),
+            remote_id: "drive".into(),
+            remote_path: String::new(),
+            local_path: Default::default(),
+            state,
+            bytes_done: 0,
+            bytes_total: 0,
+            retries: 0,
+            open_on_done: false,
+            delete_source: false,
+            source: None,
+        }
+    }
+
+    #[test]
+    fn a_transfer_refused_at_once_is_shown_and_history_is_not() {
+        let now = Instant::now();
+        let mut cloud = CloudState::default();
+        let old = transfer(1, TransferState::Failed("yesterday".into()));
+        let refused = transfer(2, TransferState::Failed("offline".into()));
+        cloud.follow(vec![old.clone()], now);
+        assert!(cloud.followed.is_empty());
+        assert!(cloud.follow(vec![old.clone(), refused.clone()], now));
+        assert!(cloud.followed.keys().eq([&2]));
+        // Dismissed, it stays away.
+        cloud.followed.clear();
+        cloud.follow(vec![old, refused], now);
+        assert!(cloud.followed.is_empty());
     }
 }

@@ -11,23 +11,20 @@
 use crate::app::App;
 use crate::input::action::Action;
 use crate::ui::drag_hover::drag_hover_layer;
-use crate::ui::glass::{backdrop_tint, GlassExt};
-use crate::ui::icons::is_windows_theme;
 use crate::ui::interactions::{ctrl_scroll_layer, rubber_layer};
+use crate::ui::kit;
+use crate::ui::overlay_focus::OverlayClaim;
+use crate::ui::BASE_PX;
 use atlas_model::pane::TabId;
 use atlas_model::settings::ViewMode;
 use gpui::prelude::*;
 use gpui::ColorExt as _;
-use gpui::{
-    div, px, Context, Entity, MouseButton, MouseDownEvent, NavigationDirection, SharedString,
-    Window,
-};
+use gpui::{div, px, Context, Entity, MouseButton, MouseDownEvent, NavigationDirection, Window};
 use gpui_component::{h_flex, v_flex, ActiveTheme, ElementExt as _};
 use std::path::PathBuf;
 
-/// A small clickable glyph in the tab toolbar, bound to an `App` mutation.
 /// Phase F: payload for an internal file drag (paths dragged between panes / onto
-/// folders). The platform/gpui renders the drag image from this view.
+/// folders).
 #[derive(Clone)]
 pub struct DraggedFiles {
     pub(crate) paths: Vec<PathBuf>,
@@ -38,40 +35,7 @@ pub struct DraggedFiles {
 #[derive(Clone)]
 pub(crate) struct DraggedCloudFiles {
     pub account: String,
-    pub account_label: String,
     pub paths: Vec<PathBuf>,
-}
-
-impl Render for DraggedCloudFiles {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(cx.theme().accent)
-            .text_color(cx.theme().accent_foreground)
-            .child(format!(
-                "{} · {}",
-                self.account_label,
-                rust_i18n::t!("root_elements", count = self.paths.len())
-            ))
-    }
-}
-
-impl Render for DraggedFiles {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let n = self.paths.len();
-        div()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(cx.theme().accent)
-            .text_color(cx.theme().accent_foreground)
-            .child(SharedString::from(rust_i18n::t!(
-                "root_elements",
-                count = n
-            )))
-    }
 }
 
 /// Phase F (Windows): placeholder drag view used instead of `DraggedFiles` when the
@@ -87,67 +51,6 @@ pub(crate) struct DragNoop;
 impl Render for DragNoop {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
-    }
-}
-
-/// Phase C: record a visible item's window-space rect for rubber-band hit-testing.
-/// Returns an `on_prepaint` closure to spread onto the item element. The per-pane
-/// `row_rects` vec is cleared at the start of each view's render.
-pub(crate) fn rect_recorder(
-    pane: TabId,
-    idx: usize,
-    view: &Entity<App>,
-) -> impl Fn(gpui::Bounds<gpui::Pixels>, &mut Window, &mut gpui::App) + 'static {
-    let view = view.clone();
-    move |bounds, _window, cx| {
-        crate::perf::count("prepaint.row_rect");
-        view.read(cx)
-            .row_rects
-            .borrow_mut()
-            .entry(pane)
-            .or_default()
-            .push((idx, bounds));
-    }
-}
-
-pub(crate) fn miller_rect_recorder(
-    pane: TabId,
-    column: usize,
-    idx: usize,
-    view: &Entity<App>,
-) -> impl Fn(gpui::Bounds<gpui::Pixels>, &mut Window, &mut gpui::App) + 'static {
-    let view = view.clone();
-    move |bounds, _window, cx| {
-        crate::perf::count("prepaint.miller_row_rect");
-        let app = view.read(cx);
-        let mut rects = app.miller_row_rects.borrow_mut();
-        let rows = rects.entry((pane, column)).or_default();
-        if let Some((_, old)) = rows.iter_mut().find(|(row, _)| *row == idx) {
-            *old = bounds;
-        } else {
-            rows.push((idx, bounds));
-        }
-    }
-}
-
-pub(crate) fn miller_column_bounds_recorder(
-    pane: TabId,
-    column: usize,
-    view: &Entity<App>,
-) -> impl Fn(gpui::Bounds<gpui::Pixels>, &mut Window, &mut gpui::App) + 'static {
-    let view = view.clone();
-    move |bounds, _window, cx| {
-        let should_update = view
-            .read(cx)
-            .miller_column_bounds
-            .get(&(pane, column))
-            .copied()
-            != Some(bounds);
-        if should_update {
-            view.update(cx, |this, _| {
-                this.miller_column_bounds.insert((pane, column), bounds);
-            });
-        }
     }
 }
 
@@ -186,13 +89,266 @@ pub(crate) fn zone_recorder(
     }
 }
 
-/// Rest on the collapsed rail this long before it peeks open.
+/// Rest on the window's edge this long before the hidden sidebar peeks in.
 const PEEK_OPEN: std::time::Duration = std::time::Duration::from_millis(280);
 /// Grace after leaving the peek, so a brief slip past its edge doesn't close it.
 const PEEK_CLOSE: std::time::Duration = std::time::Duration::from_millis(220);
 
+/// Side panels give way before panes get narrower than this.
+const PANE_MIN: f32 = 240.0;
+const PREVIEW_MIN: f32 = 180.0;
+
+/// How a `window` shares its width: whether a sidebar still fits beside the panes, and
+/// what those leave to the panels. The preview narrows first, then the sidebar leaves.
+fn side_panels(
+    window: f32,
+    sidebar: f32,
+    preview_shown: bool,
+    columns: usize,
+    zoom: f32,
+) -> (bool, f32) {
+    let gutter = crate::ui::dock::GUTTER;
+    let free = window - gutter - columns as f32 * (PANE_MIN * zoom + gutter);
+    let preview = if preview_shown {
+        PREVIEW_MIN * zoom + gutter
+    } else {
+        0.0
+    };
+    (free >= sidebar + gutter + preview, free - gutter)
+}
+
 impl App {
-    fn sidebar_rail_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+    /// The sidebar lies on the window itself and slides out past its edge. Its panel keeps
+    /// its bounds the whole way, so only the panes beside it are laid out again. Comes with
+    /// the width they leave to it.
+    fn render_sidebar_slot(
+        &mut self,
+        still: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (gpui::AnyElement, f32) {
+        let skip = crate::perf::skip_sidebar();
+        let open = self.sidebar_open() && !skip;
+        // A dialog comes in front of everything, a peeking sidebar included.
+        self.sidebar_peek &= !open && !self.window_covered();
+        let peeking = self.sidebar_peek && !skip;
+        let still = still || self.sidebar_resize.is_some();
+        let goal = if open { 1.0 } else { 0.0 };
+        let openness = kit::glide("sidebar-open", goal, kit::PANEL, still, window, cx);
+        let peek = kit::glide(
+            "sidebar-peek",
+            if peeking { 1.0 } else { 0.0 },
+            kit::PANEL,
+            still || open,
+            window,
+            cx,
+        );
+        self.sidebar_width_animating = openness != goal;
+        self.sidebar_pinned &= self.sidebar_width_animating;
+        // Kept open from a peek it is already in place, and stays in front of the panes that
+        // make room for it.
+        let floats = peek > 0.0 || self.sidebar_pinned;
+        let shown = if self.sidebar_pinned {
+            1.0
+        } else {
+            peek.max(openness)
+        };
+
+        let gutter = crate::ui::dock::GUTTER;
+        let width = self.state.settings.sidebar_width * f32::from(window.rem_size()) / BASE_PX;
+        let taken = (width + gutter) * openness;
+        let slot = div().relative().flex_none().h_full().w(px(taken));
+        // A hidden sidebar waits behind the window's edge, for the pointer or a file drag.
+        let edge = (!open && !skip).then(|| {
+            div()
+                .id("sidebar-edge")
+                .absolute()
+                .left(px(-gutter))
+                .top(crate::ui::rem_px(kit::TOOLBAR_HEIGHT))
+                .bottom_0()
+                .w(px(gutter))
+                .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                    this.sidebar_edge_hover(*hovered, cx);
+                }))
+                .on_prepaint_child(crate::ui::drag_hover::drag_hover_recorder(
+                    crate::ui::drag_hover::DragHoverId::Sidebar("edge-peek".into()),
+                    crate::ui::drag_hover::DragHoverKind::Nav,
+                    crate::ui::drag_hover::DragHoverCommand::Process(Action::SetSidebarPeek(true)),
+                    &cx.entity(),
+                ))
+        });
+        if shown <= 0.0 {
+            // It must not keep catching drops where it used to be.
+            self.sidebar_scroll_region = None;
+            self.dropzone_bounds = None;
+            self.dropzone_rects.clear();
+            self.pending_drag_hover_targets.retain(|target| {
+                !matches!(target.id, crate::ui::drag_hover::DragHoverId::Sidebar(_))
+            });
+            return (slot.children(edge).into_any_element(), taken);
+        }
+
+        let panel = match &self.sidebar_panel {
+            Some(panel) => panel.clone(),
+            None => {
+                let app = cx.entity();
+                let panel = cx.new(|cx| crate::ui::sidebar::SidebarPanel::new(&app, cx));
+                self.sidebar_panel = Some(panel.clone());
+                panel
+            }
+        };
+        // Hiding it cleared its hit geometry; a retained view only records it again
+        // when it is drawn afresh.
+        if self.sidebar_scroll_region.is_none() {
+            panel.update(cx, |_, cx| cx.notify());
+        }
+        let pill = panel.read(cx).pill.clone();
+        let panel = gpui::AnyView::from(panel).cached(gpui::StyleRefinement::default().size_full());
+        // Floating over files, the panel needs a surface of its own. As the panes leave it
+        // room, its shadow goes first, which would show through, then the surface.
+        let surface = floats.then(|| {
+            let left = (1.0 - openness).max(0.0);
+            let (surface, raised) = ((4.0 * left).min(1.0), (4.0 * left - 1.0).clamp(0.0, 1.0));
+            let mut shadow = gpui_component::floating_shadow(cx.theme().mode.is_dark());
+            for layer in &mut shadow {
+                layer.color = layer.color.opacity(raised);
+            }
+            let mut ground = cx.theme().popover;
+            ground.alpha = surface;
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(crate::ui::rem_px(kit::CARD_RADIUS))
+                .rounded_smoothing_ios()
+                .bg(ground)
+                .border_1()
+                .border_color(cx.theme().border.opacity(surface))
+                .shadow(shadow)
+        });
+        let place = div()
+            .id("sidebar-shell")
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(px(width))
+            .h_full()
+            .paint_offset(gpui::point(px((shown - 1.0) * (width + gutter)), px(0.0)))
+            .children(surface)
+            .child(pill)
+            .child(panel)
+            .child(crate::ui::sidebar::top_zone(shown, self, cx));
+        let content = if floats {
+            let place =
+                place
+                    .occlude()
+                    .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                        this.sidebar_peek_hover(*hovered, cx);
+                    }));
+            gpui::deferred(place).priority(1usize).into_any_element()
+        } else {
+            place.into_any_element()
+        };
+        let slot = slot.children(edge).child(content);
+        let slot = crate::ui::layout_region::layout_region("sidebar", slot);
+        (slot.into_any_element(), taken)
+    }
+
+    /// Mirror of the sidebar on the right: same spring, same constant bounds.
+    fn render_inspector_slot(
+        &mut self,
+        still: bool,
+        widest: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let visible = self.preview_visible_for_focused();
+        let goal = if visible { 1.0 } else { 0.0 };
+        let openness = kit::glide(
+            "inspector-open",
+            goal,
+            kit::PANEL,
+            still || self.inspector_resize.is_some(),
+            window,
+            cx,
+        );
+        self.inspector_animating = openness != goal;
+        if openness <= 0.0 || crate::perf::skip_inspector() {
+            return None;
+        }
+        crate::perf::count("render.inspector");
+        let gutter = crate::ui::dock::GUTTER;
+        let zoom = f32::from(window.rem_size()) / BASE_PX;
+        let least = PREVIEW_MIN * zoom;
+        let width = (self.state.settings.inspector_width * zoom).clamp(least, widest.max(least));
+        self.inspector_width = width;
+        let travel = width + gutter;
+        let accent = cx.theme().primary;
+        let resizing = self.inspector_resize.is_some();
+        // The grab zone reaches into the gutter, so the edge is easy to hit.
+        let resizer = (visible && !self.inspector_animating).then(|| {
+            div()
+                .id("inspector-resize-handle")
+                .accessibility_id("inspector-resize-handle")
+                .role(gpui::Role::Splitter)
+                .absolute()
+                .left(-px(6.0))
+                .top_0()
+                .w(px(12.0))
+                .h_full()
+                .group("inspector-resize")
+                .cursor_col_resize()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                        this.inspector_resize = Some(crate::app::InspectorResizeState {
+                            start_x: f32::from(ev.position.x),
+                            start_width: width / zoom,
+                        });
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(9.0))
+                        .top_0()
+                        .w(px(2.0))
+                        .h_full()
+                        .rounded(px(1.0))
+                        .when(resizing, |s| s.bg(accent))
+                        .group_hover("inspector-resize", move |s| s.bg(accent.opacity(0.5))),
+                )
+        });
+        let content = gpui::AnyView::from(self.ensure_inspector_host(cx))
+            .cached(gpui::StyleRefinement::default().size_full());
+        // The window buttons stand above it.
+        let head = if self.show_client_titlebar(window) {
+            kit::TOOLBAR_HEIGHT
+        } else {
+            0.0
+        };
+        let slot = div()
+            .relative()
+            .flex_none()
+            .h_full()
+            .w(px(travel * openness))
+            .child(
+                div()
+                    .absolute()
+                    .top(crate::ui::rem_px(head))
+                    .bottom_0()
+                    .right_0()
+                    .w(px(width))
+                    .paint_offset(gpui::point(px((1.0 - openness) * travel), px(0.0)))
+                    .child(content),
+            )
+            .children(resizer);
+        Some(crate::ui::layout_region::layout_region("inspector", slot).into_any_element())
+    }
+
+    fn sidebar_edge_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if hovered {
             self.schedule_sidebar_peek(true, PEEK_OPEN, cx);
         } else if !self.sidebar_peek {
@@ -348,6 +504,15 @@ impl Render for App {
             }
         }
         self.last_viewport_size = Some(viewport_size);
+        let zoom = f32::from(window.rem_size()) / BASE_PX;
+        let (fits, room) = side_panels(
+            f32::from(viewport_size.width),
+            self.state.settings.sidebar_width * zoom,
+            self.preview_visible_for_focused(),
+            self.state.pane_tree.columns(),
+            zoom,
+        );
+        self.sidebar_squeezed = !fits;
         let suppress_resize_animations = self.suppress_window_resize_animations();
         // Drain any results that arrived between the 60Hz background loop and this
         // render frame.  The startup loop already calls cx.notify() when dirty; the
@@ -358,16 +523,18 @@ impl Render for App {
             let _perf = crate::perf::span("app.render.drain_bg_state");
             self.drain_bg_results_state_only();
             self.tick_eco_mode(window);
+            self.release_thumbnails(window);
         }
-        // Phase C: reset per-frame item rects only when idle. During rubber-band drag
-        // the pane content may be cached, so clearing here can leave hit-testing with
-        // no geometry until the pane decides to repaint.
+        // A pane that is not drawn again keeps its geometry: only what left the screen goes.
+        // The sidebar is retained independently. Its geometry stays valid
+        // until SidebarPanel actually rebuilds; clearing it here lets targets
+        // scrolled behind the dropzone receive its clicks and file drops.
         if self.rubber.is_none() && !self.drag_hover_maybe_active() {
-            self.row_rects.borrow_mut().clear();
-            self.pane_view_bounds.clear();
-            // The sidebar is retained independently. Its geometry stays valid
-            // until SidebarPanel actually rebuilds; clearing it here lets targets
-            // scrolled behind the dropzone receive its clicks and file drops.
+            let shown = self.state.pane_tree.visible_panes();
+            self.row_rects
+                .borrow_mut()
+                .retain(|pane, _| shown.contains(pane));
+            self.pane_view_bounds.retain(|pane, _| shown.contains(pane));
         }
         self.dock_linear_bounds.clear();
         {
@@ -376,8 +543,8 @@ impl Render for App {
             let tree = &self.state.pane_tree;
             let closing = &self.tab_closing;
             let pane_closing = &self.pane_closing;
-            let sidebar_visible = self.state.settings.show_sidebar && !crate::perf::skip_sidebar();
-            let inspector_visible = self.preview_visible_for_focused();
+            let sidebar_visible =
+                (self.sidebar_open() || self.sidebar_peek) && !crate::perf::skip_sidebar();
             let breadcrumb_menu_visible = self.breadcrumb_menu.is_some();
             if !self.pending_drag_hover_targets.is_empty() {
                 let visible_panes: std::collections::HashSet<_> = tree
@@ -401,7 +568,6 @@ impl Render for App {
                     },
                     |tab| visible_panes.contains(&tab),
                     sidebar_visible,
-                    inspector_visible,
                     breadcrumb_menu_visible,
                 );
             }
@@ -418,8 +584,6 @@ impl Render for App {
         // Phase F (Windows): publish last frame's pane drop-zones to the OLE drop
         // target, then clear the vec so this frame re-populates it via on_prepaint.
         // One frame of lag is harmless — layout is stable between frames.
-        #[cfg(windows)]
-        self.publish_native_drop_snapshot();
         #[cfg(windows)]
         if let Some(dnd) = &self.dnd {
             if let Some(mut z) = dnd.zones.lock().or_else(atlas_model::sync::recover).ok() {
@@ -451,7 +615,7 @@ impl Render for App {
                 .tab_states
                 .get(&pane)
                 .is_some_and(|ts| ts.selection.scroll_to_selected);
-            if needs_scroll && self.scroll_selected_into_view(pane, gpui::ScrollStrategy::Center) {
+            if needs_scroll && self.scroll_selected_into_view(pane, gpui::ScrollStrategy::Nearest) {
                 if let Some(ts) = self.state.tab_states.get_mut(&pane) {
                     ts.selection.scroll_to_selected = false;
                 }
@@ -495,26 +659,16 @@ impl Render for App {
         }
         // (Rename-profile is now a normal overlay layer rendered by `render_overlays`
         // + focused via the overlay-focus arbiter; no render-time dialog open.)
-        cx.set_reduce_motion(self.state.settings.disable_animations);
-        self.sidebar_width_dirty = false;
+        cx.set_reduce_motion(self.still());
         let (fg, _muted, _status_border, root_bg) = {
             let t = cx.theme();
             (t.foreground, t.muted_foreground, t.border, t.background)
         };
-        let active_theme = self.state.profiles.active().theme.as_str();
-        let windows_theme = is_windows_theme(active_theme);
-        let glass_theme = active_theme.ends_with(" Glass");
-        // Breathing room so cards never touch the window edges. Solid Windows stays
-        // flush like Explorer; Windows Glass floats its cards like every Glass preset.
-        let windows_flush = windows_theme && !glass_theme;
-        let workspace_inset = px(if windows_flush {
-            3.0
-        } else {
-            crate::ui::dock::GUTTER
-        });
-        let caption_height = workspace_inset
-            + crate::ui::rem_px(if windows_theme { 46.0 } else { 40.0 })
-                .to_pixels(window.rem_size());
+        // Breathing room so cards never touch the window edges.
+        let inset = px(crate::ui::dock::GUTTER);
+        let caption_height =
+            inset + crate::ui::rem_px(kit::TOOLBAR_HEIGHT).to_pixels(window.rem_size());
+        let still = self.still() || suppress_resize_animations;
         self.sync_linux_window_decorations(window, cx);
         let show_client_titlebar = self.show_client_titlebar(window);
         let center_content = {
@@ -529,165 +683,9 @@ impl Render for App {
             )
             .into_any_element()
         };
-        // ATLAS_PERF_SKIP_SIDEBAR=1: omit sidebar build/paint for isolation runs.
-        if !self.state.settings.show_sidebar
-            || self.state.settings.sidebar_collapsed
-            || crate::perf::skip_sidebar()
-        {
-            self.dropzone_bounds = None;
-            self.dropzone_rects.clear();
-        }
-        self.sidebar_width_animating = false;
-        let sidebar =
-            (self.state.settings.show_sidebar && !crate::perf::skip_sidebar()).then(|| {
-                let collapsed_width = if windows_theme { 64.0 } else { 56.0 };
-                let expanded_width = self.state.settings.sidebar_width;
-                let target_width = if self.state.settings.sidebar_collapsed {
-                    collapsed_width
-                } else {
-                    expanded_width
-                };
-                let width_sample = crate::ui::motion::panel_transition(
-                    window,
-                    cx,
-                    "atlas-sidebar-width",
-                    target_width,
-                    target_width,
-                    // Critically damped and unhurried (~350 ms) so the panel glides.
-                    gpui::spring(300.0, 34.6, 1.0),
-                    self.sidebar_resize.is_some()
-                        || self.state.settings.disable_animations
-                        || suppress_resize_animations,
-                );
-                let width = width_sample.value;
-                self.sidebar_width_animating = width_sample.is_active;
-                self.sidebar_render_width = Some(width);
-                // A peek floats the full sidebar over the content; the rail keeps
-                // its place, so nothing beside it reflows (#80).
-                let peek = self.sidebar_peek
-                    && self.state.settings.sidebar_collapsed
-                    && !width_sample.is_active;
-                let visual_collapsed = !peek && width < (collapsed_width + expanded_width) * 0.5;
-                let layout_flipped = visual_collapsed != self.sidebar_visual_collapsed;
-                self.sidebar_visual_collapsed = visual_collapsed;
-                let panel = if let Some(panel) = &self.sidebar_panel {
-                    panel.clone()
-                } else {
-                    let app = cx.entity();
-                    let profile_names: Vec<String> = self
-                        .state
-                        .profiles
-                        .profiles
-                        .iter()
-                        .map(|p| p.name.clone())
-                        .collect();
-                    let active_profile = self.state.profiles.active_idx;
-                    let panel = cx.new(|cx| {
-                        crate::ui::sidebar::SidebarPanel::new(
-                            app,
-                            profile_names,
-                            active_profile,
-                            window,
-                            cx,
-                        )
-                    });
-                    self.sidebar_panel = Some(panel.clone());
-                    panel
-                };
-                // A hidden sidebar clears its hit geometry. Re-showing a cached
-                // view must record it again before it can accept drops.
-                if layout_flipped
-                    || (!self.state.settings.sidebar_collapsed && self.dropzone_bounds.is_none())
-                {
-                    panel.update(cx, |_, cx| cx.notify());
-                }
-                let is_glass = glass_theme;
-                let panel_bg = if glass_theme || windows_theme {
-                    cx.theme().sidebar
-                } else {
-                    backdrop_tint(cx.theme().secondary, 0.10)
-                };
-                let collapsed = self.state.settings.sidebar_collapsed;
-                let rail_drag_target = (collapsed && !peek).then(|| {
-                    crate::ui::drag_hover::drag_hover_recorder(
-                        crate::ui::drag_hover::DragHoverId::Sidebar("rail-peek".into()),
-                        crate::ui::drag_hover::DragHoverKind::Nav,
-                        crate::ui::drag_hover::DragHoverCommand::Process(Action::SetSidebarPeek(
-                            true,
-                        )),
-                        &cx.entity(),
-                    )
-                });
-                let shell = div()
-                    .id("sidebar-shell")
-                    .relative()
-                    .w(px(width))
-                    .h_full()
-                    .flex_none()
-                    .when(!peek, |s| s.overflow_hidden())
-                    // Glass: the sidebar sits directly on the blurred window canvas.
-                    .when(is_glass, |s| s.bg(gpui::transparent_black()))
-                    .when(!is_glass, |s| s.rounded(cx.theme().radius_lg).bg(panel_bg))
-                    .when(collapsed && !peek, |s| {
-                        s.on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-                            this.sidebar_rail_hover(*hovered, cx);
-                        }))
-                    })
-                    // Dragging files onto the rail opens it too, so the
-                    // Dropzone stays reachable while collapsed.
-                    .when_some(rail_drag_target, |s, record| s.on_prepaint_child(record));
-                // Keep the expensive sidebar tree, hitboxes, and paint commands
-                // retained while its fingerprint and bounds are unchanged.
-                let panel =
-                    gpui::AnyView::from(panel).cached(gpui::StyleRefinement::default().size_full());
-                // While expanded content is visible, keep its full width and let
-                // the shell clip it: the panel slides closed instead of reflowing.
-                let content_width = if visual_collapsed {
-                    width
-                } else {
-                    width.max(expanded_width)
-                };
-                let content = if peek {
-                    // The panel's own fill is a tint meant for the window canvas;
-                    // floating over files it must be solid.
-                    let mut peek_bg = cx.theme().popover;
-                    peek_bg.alpha = 1.0;
-                    gpui::deferred(
-                        div()
-                            .id("sidebar-peek")
-                            .occlude()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .w(px(expanded_width))
-                            .h_full()
-                            .rounded(cx.theme().radius_lg)
-                            .bg(peek_bg)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .shadow_lg()
-                            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-                                this.sidebar_peek_hover(*hovered, cx);
-                            }))
-                            .child(panel),
-                    )
-                    .priority(1usize)
-                    .into_any_element()
-                } else {
-                    div()
-                        .w(px(content_width))
-                        .h_full()
-                        .flex_none()
-                        .child(panel)
-                        .into_any_element()
-                };
-                crate::ui::layout_region::layout_region("sidebar", shell.child(content))
-                    .into_any_element()
-            });
-        let sidebar_resizer = (self.state.settings.show_sidebar
-            && !self.state.settings.sidebar_collapsed
-            && !crate::perf::skip_sidebar())
-        .then(|| {
+        // A sidebar that no longer fits slides away even while the window is being resized.
+        let (sidebar, taken) = self.render_sidebar_slot(self.still(), window, cx);
+        let sidebar_resizer = (self.sidebar_open() && !crate::perf::skip_sidebar()).then(|| {
             div()
                 .absolute()
                 .left(-px(6.))
@@ -706,127 +704,8 @@ impl Render for App {
                         cx.stop_propagation();
                     }),
                 )
-                .into_any_element()
         });
-
-        // Phase5: inspector panel (right of body) + overlay layers (above root).
-        let preview_visible = self.preview_visible_for_focused();
-        let preview_goal = if preview_visible { 1.0 } else { 0.0 };
-        let openness = crate::ui::motion::panel_transition(
-            window,
-            cx,
-            "atlas-preview-openness",
-            preview_goal,
-            preview_goal,
-            gpui::spring(1100.0, 66.0, 1.0),
-            self.state.settings.disable_animations
-                || suppress_resize_animations
-                || self.inspector_resize.is_some(),
-        );
-        let preview_progress = openness.value.clamp(0.0, 1.0);
-        self.inspector_animating = openness.is_active;
-        let preview_closing = !preview_visible && self.inspector_animating;
-        let preview_expanded = self
-            .preview_view
-            .get(&self.state.focused_tile)
-            .is_some_and(|v| v.expanded);
-        let preview_should_render = preview_visible || preview_closing;
-        let viewport = window.viewport_size();
-        let inspector_width = if preview_expanded {
-            self.state
-                .settings
-                .inspector_width
-                .max(180.0)
-                .min((f32::from(viewport.width) - 32.0).max(180.0))
-        } else {
-            self.state
-                .settings
-                .inspector_width
-                .max(180.0)
-                .min((f32::from(viewport.width) - 96.0).max(180.0))
-        };
-        let inspector_container = (preview_should_render
-            && !preview_expanded
-            && !crate::perf::skip_inspector())
-        .then(|| {
-            crate::perf::count("render.inspector");
-            // The grab zone lives outside the clipped panel shell and reaches
-            // well into the dock, so the edge is easy to hit.
-            let accent = cx.theme().accent;
-            let resizing = self.inspector_resize.is_some();
-            let resize_handle =
-                (preview_visible && !preview_expanded && !preview_closing).then(|| {
-                    div()
-                        .id("inspector-resize-handle")
-                        .accessibility_id("inspector-resize-handle")
-                        .role(gpui::Role::Splitter)
-                        .absolute()
-                        .left(-px(14.0))
-                        .top_0()
-                        .w(px(20.0))
-                        .h_full()
-                        .group("inspector-resize")
-                        .cursor_col_resize()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
-                                this.inspector_resize = Some(crate::app::InspectorResizeState {
-                                    start_x: f32::from(ev.position.x),
-                                    start_width: this.state.settings.inspector_width,
-                                });
-                                cx.stop_propagation();
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(13.0))
-                                .top_0()
-                                .w(px(2.0))
-                                .h_full()
-                                .rounded(px(1.0))
-                                .bg(if resizing {
-                                    accent
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .group_hover("inspector-resize", |s| s.bg(accent.opacity(0.7))),
-                        )
-                        .occlude()
-                });
-            let panel = div()
-                .relative()
-                .h_full()
-                .w(px(inspector_width))
-                .flex_shrink_0()
-                .overflow_hidden()
-                // Keep preview content in a retained, cached host. The App root
-                // still owns the panel shell/resize animation, while unrelated
-                // App notifications reuse the retained preview render tree.
-                .child(
-                    gpui::AnyView::from(self.ensure_inspector_host(cx))
-                        .cached(gpui::StyleRefinement::default().size_full()),
-                );
-            let panel = div()
-                .relative()
-                .h_full()
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .h_full()
-                        .w(px(inspector_width * preview_progress))
-                        .overflow_hidden()
-                        .opacity(preview_progress)
-                        .paint_offset(gpui::point(px(10.0 * (1.0 - preview_progress)), px(0.0)))
-                        .child(panel),
-                )
-                .children(resize_handle);
-            crate::ui::layout_region::layout_region("inspector", panel).into_any_element()
-        });
-        let expanded_inspector =
-            (preview_visible && preview_expanded && !crate::perf::skip_inspector())
-                .then(|| self.render_expanded_preview(window, cx));
+        let inspector = self.render_inspector_slot(still, room - taken, window, cx);
         let overlays = if crate::perf::skip_overlays() {
             crate::perf::count("render.overlays.skipped");
             Vec::new()
@@ -840,11 +719,6 @@ impl Render for App {
                 })
                 .collect()
         };
-        let marquee = self.render_rubber_marquee(cx);
-        // Floating search pill hidden for now (per request). Re-enable by
-        // restoring `(!self.state.overlay.show_goto_bar).then(...)`.
-        let search_pill: Option<gpui::AnyElement> = None;
-
         // While a modal owns the keyboard (an overlay or inline rename), drop the
         // "Atlas" key context so its nav/open shortcuts don't resolve and fire on the
         // file pane behind the overlay. The overlay's own `capture_key_down` (and the
@@ -864,9 +738,7 @@ impl Render for App {
         v_flex()
             .size_full()
             // gpui-component's Root already paints `background` under this view.
-            // Painting a translucent canvas twice compounds it: the DX11 alpha
-            // blend is additive (ONE + ONE), so two 45% layers cover ~90% and
-            // dark Glass turned opaque black regardless of the opacity setting.
+            // Painting a translucent canvas twice would double its density.
             .when(root_bg.alpha >= 0.999, |s| s.bg(root_bg))
             .relative()
             .text_color(fg)
@@ -1018,6 +890,9 @@ impl Render for App {
             // window root because keyboard focus often rests on untracked handles
             // (Dock panels), so per-pane listeners never see these keys.
             .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                if gpui_component::menu::in_popup_menu(window) {
+                    return;
+                }
                 let editing_shortcut = this.command_shortcut_capture.is_some();
                 if this.handle_global_command_shortcut_key(ev, window, cx) {
                     cx.stop_propagation();
@@ -1048,22 +923,6 @@ impl Render for App {
                 }
                 this.handle_global_type_to_filter(ev, window, cx);
             }))
-            .on_action(
-                cx.listener(|this, _: &crate::TogglePreviewExpanded, _w, cx| {
-                    // Space only acts when the file list is the active surface and the
-                    // preview is visible — never while a text input/overlay has focus.
-                    if this.preview_visible_for_focused()
-                        && !this.state.overlay.show_goto_bar
-                        && !this.state.overlay.show_palette
-                        && !this.state.overlay.show_settings
-                        && this.rename_edit.is_none()
-                        && this.state.batch_rename.is_none()
-                    {
-                        this.toggle_preview_expanded();
-                        cx.notify();
-                    }
-                }),
-            )
             .on_action(cx.listener(|this, _: &crate::ToggleInspector, _w, cx| {
                 this.process_actions(vec![Action::ToggleInspector]);
                 cx.notify();
@@ -1211,43 +1070,36 @@ impl Render for App {
             }))
             // Behind the workspace: foreground controls block caption hit testing,
             // while padding and gaps stay draggable even in very narrow splits.
+            // The files stay in reach while they are filtered or renamed, and so does the window.
             .children(
-                (show_client_titlebar && !self.modal_overlay_active())
-                    .then(|| crate::ui::window_chrome::drag_region(caption_height)),
+                (show_client_titlebar
+                    && matches!(
+                        self.active_claim(),
+                        None | Some(OverlayClaim::SearchFilter | OverlayClaim::InlineRename)
+                    ))
+                .then(|| crate::ui::window_chrome::drag_region(caption_height)),
             )
             .child(
                 h_flex()
                     .flex_1()
                     .min_h(px(0.))
-                    .p(workspace_inset)
-                    .gap(px(if windows_flush {
-                        0.0
-                    } else {
-                        crate::ui::dock::GUTTER
-                    }))
-                    .children(sidebar)
+                    .p(inset)
+                    .child(sidebar)
                     .child(
-                        div()
+                        v_flex()
                             .relative()
                             .flex_1()
                             .h_full()
                             .min_w(px(0.))
-                            .children(sidebar_resizer)
-                            .child(
-                                v_flex()
-                                    .size_full()
-                                    .child(div().flex_1().min_h_0().child(center_content))
-                                    .children(self.render_private_session_bar(cx)),
-                            ),
+                            .child(div().flex_1().min_h_0().child(center_content))
+                            .children(self.render_private_session_bar(cx))
+                            .children(sidebar_resizer),
                     )
-                    .children(inspector_container),
+                    .children(inspector),
             )
             // Phase5: overlay layers (goto bar, palette, settings, paste conflict, …).
-            .children(self.render_hidden_operation_notices(cx))
-            .children(expanded_inspector)
+            .children(self.render_hidden_operation_notices(window, cx))
             .children(overlays)
-            // Phase C: the rubber-band selection rectangle, painted over the panes.
-            .children(marquee)
             // Phase C: global rubber-band motor (invisible canvas, registers window-wide
             // mouse move/up listeners that fire even outside the pane hitbox).
             .child(rubber_layer(cx.entity()))
@@ -1267,16 +1119,9 @@ impl Render for App {
             })
             .children(self.render_drag_hover_blink(window, cx))
             .child(drag_hover_layer(cx.entity()))
-            // Floating glass search pill (Figma "Window/Search Global"), bottom-center.
-            .children(search_pill)
-            .children(show_client_titlebar.then(|| {
-                let top = crate::ui::window_chrome::controls_top(
-                    caption_height - workspace_inset,
-                    workspace_inset,
-                    f32::from(window.rem_size()) / crate::ui::BASE_PX,
-                );
-                crate::ui::window_chrome::corner_titlebar(top, window, cx)
-            }))
+            .children(
+                show_client_titlebar.then(|| crate::ui::window_chrome::window_controls(window, cx)),
+            )
     }
 }
 
@@ -1305,4 +1150,21 @@ pub(crate) fn ctrl_scroll(
         this.pane_ctrl_scroll(pane_id, dy);
         cx.notify();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_panels_yield_before_the_panes() {
+        // Room for everything.
+        assert_eq!(side_panels(1200.0, 220.0, true, 1, 1.0), (true, 936.0));
+        // Half a laptop screen, two panes and a preview: the sidebar leaves.
+        assert_eq!(side_panels(756.0, 220.0, true, 2, 1.0), (false, 244.0));
+        assert!(side_panels(756.0, 220.0, false, 2, 1.0).0);
+        // Drawn larger, everything needs more room.
+        assert!(side_panels(700.0, 220.0, true, 1, 1.0).0);
+        assert!(!side_panels(700.0, 330.0, true, 1, 1.5).0);
+    }
 }

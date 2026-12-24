@@ -9,7 +9,7 @@ use atlas_core::cloud::{
     AccessKind, CloudCmd, CloudRemote, RemoteId, RemoteKind, RemoteStatus, TransferId,
 };
 use atlas_model::app_state::BgResult;
-use atlas_model::cloud_state::AddRemoteKind;
+use atlas_model::cloud_state::{AddRemoteField, AddRemoteKind};
 use atlas_model::location::Location;
 use atlas_model::settings::ViewMode;
 use atlas_model::tab::LoadState;
@@ -62,7 +62,6 @@ pub enum CloudAction {
     OpenAccess(RemoteId),
     /// Navigate to the mount point of an already-mounted remote.
     OpenMount(RemoteId),
-    ShowTransfers(bool),
     PauseTransfer(TransferId),
     ResumeTransfer(TransferId),
     CancelTransfer(TransferId),
@@ -170,24 +169,21 @@ impl App {
                 });
             }
         }
-        self.state.cloud.show_transfers = true;
         true
     }
 
-    pub(crate) fn cloud_drop_label(&self, destination: &std::path::Path) -> String {
-        match parse_remote_sentinel(destination) {
-            Some((id, path)) => {
-                let account = self
-                    .state
-                    .cloud
-                    .remotes
-                    .iter()
-                    .find(|remote| remote.id == id)
-                    .map_or(id.as_str(), |remote| remote.name.as_str());
-                format!("{account} / {}", atlas_model::remote_path::display(&path))
-            }
-            None => destination.display().to_string(),
+    /// Name of a folder kept in an account, or of the account itself at its root.
+    pub(crate) fn cloud_folder_name(&self, folder: &std::path::Path) -> Option<String> {
+        let (id, path) = parse_remote_sentinel(folder)?;
+        if let Some(name) = path.rsplit('/').find(|part| !part.is_empty()) {
+            return Some(atlas_model::remote_path::display(name));
         }
+        let name = self
+            .state
+            .cloud
+            .remote(&id)
+            .map(|remote| remote.name.clone());
+        Some(name.unwrap_or(id))
     }
 
     pub(crate) fn cloud_drag_destination_allowed(
@@ -260,20 +256,30 @@ impl App {
     pub(crate) fn handle_cloud_action(&mut self, action: CloudAction) {
         match action {
             CloudAction::ShowAddDialog(show) => {
-                if show {
-                    if !self.allow_edition_action(
+                if show
+                    && !self.allow_edition_action(
                         atlas_model::edition::Feature::SavedConnections,
                         self.state.cloud.remotes.len().saturating_add(1),
-                    ) {
-                        return;
-                    }
-                    self.state.cloud.add_form = atlas_model::cloud_state::AddRemoteForm::default();
+                    )
+                {
+                    return;
                 }
+                self.close_add_cloud();
                 self.state.cloud.show_add_dialog = show;
             }
             CloudAction::SubmitAddRemote => self.submit_add_remote(),
             CloudAction::RemoveRemote(id) => {
-                let _ = self.cloud_tx.send(CloudCmd::RemoveRemote(id));
+                let Some(remote) = self.state.cloud.remote(&id) else {
+                    return;
+                };
+                self.confirm(
+                    rust_i18n::t!("confirm_remove_connection", name = remote.name.clone()),
+                    rust_i18n::t!("confirm_remove_connection_note"),
+                    rust_i18n::t!("cleanup_delete"),
+                    move |this| {
+                        let _ = this.cloud_tx.send(CloudCmd::RemoveRemote(id));
+                    },
+                );
             }
             CloudAction::Mount(id) => {
                 // User-initiated: navigate into it once mounted.
@@ -290,7 +296,6 @@ impl App {
                     self.navigate(self.state.focused_tile, mount);
                 }
             }
-            CloudAction::ShowTransfers(show) => self.state.cloud.show_transfers = show,
             CloudAction::PauseTransfer(id) => {
                 let _ = self.cloud_tx.send(CloudCmd::PauseTransfer(id));
             }
@@ -337,9 +342,12 @@ impl App {
             return;
         }
         let form = self.state.cloud.add_form.clone();
+        let Some(service) = form.kind else {
+            return;
+        };
         let host = form.host.trim().to_string();
         let user = form.user.trim().to_string();
-        let kind = match form.kind {
+        let kind = match service {
             AddRemoteKind::Sftp => RemoteKind::Sftp {
                 host: host.clone(),
                 port: form.port.trim().parse().unwrap_or(22),
@@ -381,7 +389,10 @@ impl App {
         };
         // Non-OAuth backends need a host; OAuth backends need nothing but a name.
         if !kind.is_oauth() && host.is_empty() {
-            self.state.cloud.last_error = Some(rust_i18n::t!("cloud_host_required").into());
+            self.state.cloud.add_error = Some((
+                AddRemoteField::Host,
+                rust_i18n::t!("cloud_host_required").into(),
+            ));
             return;
         }
         let display = match form.name.trim() {
@@ -422,7 +433,7 @@ impl App {
         let path = match parse_share_path(&form.host) {
             Ok(path) => path,
             Err(error) => {
-                self.state.cloud.last_error = Some(match error {
+                let text = match error {
                     ShareParseError::Empty => rust_i18n::t!("cloud_share_err_empty").into(),
                     ShareParseError::MissingShare { server } => {
                         rust_i18n::t!("cloud_share_err_missing_share", server = server).into()
@@ -430,7 +441,8 @@ impl App {
                     ShareParseError::NotNetwork => {
                         rust_i18n::t!("cloud_share_err_not_network").into()
                     }
-                });
+                };
+                self.state.cloud.add_error = Some((AddRemoteField::Host, text));
                 return;
             }
         };
@@ -452,7 +464,7 @@ impl App {
         let user = form.user.trim().to_string();
         let password = form.password;
         self.state.cloud.share_connecting = true;
-        self.state.cloud.last_error = None;
+        self.state.cloud.add_error = None;
         let (tx, rx) = flume::bounded(1);
         let target = path.clone();
         // Windows can take tens of seconds to give up on an unreachable server.
@@ -503,7 +515,13 @@ impl App {
             }
             Err(error) => {
                 let server = atlas_model::network_share::server_of(&path);
-                self.state.cloud.last_error = Some(match error.kind {
+                let field = match error.kind {
+                    ShareErrorKind::SignIn
+                    | ShareErrorKind::AccessDenied
+                    | ShareErrorKind::OtherAccount => AddRemoteField::SignIn,
+                    _ => AddRemoteField::Host,
+                };
+                let text = match error.kind {
                     ShareErrorKind::Unreachable => {
                         rust_i18n::t!("cloud_share_err_unreachable", server = server).into()
                     }
@@ -517,7 +535,8 @@ impl App {
                     }
                     ShareErrorKind::NoNetwork => rust_i18n::t!("cloud_share_err_no_network").into(),
                     ShareErrorKind::Other => error.message,
-                });
+                };
+                self.state.cloud.add_error = Some((field, text));
             }
         }
     }
@@ -529,9 +548,23 @@ impl App {
         self.navigate(tile, PathBuf::from(path));
     }
 
+    pub(crate) fn ask_to_remove_network_share(&mut self, path: &str) {
+        let shares = &self.state.cloud.network_shares;
+        let Some(share) = shares.iter().find(|share| share.path == path) else {
+            return;
+        };
+        let path = share.path.clone();
+        self.confirm(
+            rust_i18n::t!("confirm_remove_connection", name = share.name.clone()),
+            rust_i18n::t!("confirm_remove_connection_note"),
+            rust_i18n::t!("cleanup_delete"),
+            move |this| this.remove_network_share(&path),
+        );
+    }
+
     /// Forget a network share; Windows drops the session and, once no share of
     /// that server is left, the sign-in Atlas saved for it.
-    pub(crate) fn remove_network_share(&mut self, path: &str) {
+    fn remove_network_share(&mut self, path: &str) {
         let shares = &mut self.state.cloud.network_shares;
         let Some(index) = shares
             .iter()
@@ -636,17 +669,21 @@ impl App {
     /// If `dest` is an Access-mode remote sentinel (`remote:<id>/<path>`), enqueue
     /// uploads of `paths` into it via the Transfer Manager and return `true`.
     /// Used to intercept drag/paste into a remote tab, which would otherwise run a
-    /// local filesystem copy/move on a non-existent path. `delete_source` trashes
-    /// each local source after its upload succeeds (move-semantics).
+    /// local filesystem copy/move on a non-existent path. A move is refused: nothing
+    /// proves the upload before the original would go.
     pub(crate) fn try_remote_upload(
         &mut self,
         paths: &[PathBuf],
         dest: &std::path::Path,
-        delete_source: bool,
+        is_move: bool,
     ) -> bool {
         let Some((id, base)) = parse_remote_sentinel(dest) else {
             return false;
         };
+        if is_move {
+            self.toast_error(rust_i18n::t!("cloud_cross_remote_move_unavailable").into_owned());
+            return true;
+        }
         for src in paths {
             let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
@@ -661,10 +698,9 @@ impl App {
                 local_path: src.clone(),
                 remote_path,
                 label: name,
-                delete_source,
+                delete_source: false,
             });
         }
-        self.state.cloud.show_transfers = true;
         true
     }
 
@@ -722,7 +758,11 @@ impl App {
         let Some(cb) = self.state.ops.clipboard.take() else {
             return;
         };
-        let is_cut = cb.is_cut;
+        if cb.is_cut {
+            self.state.ops.clipboard = Some(cb);
+            self.toast_error(rust_i18n::t!("cloud_cross_remote_move_unavailable").into_owned());
+            return;
+        }
         for local_path in cb.paths {
             let name = local_path
                 .file_name()
@@ -742,7 +782,7 @@ impl App {
                 local_path: local_path.clone(),
                 remote_path,
                 label,
-                delete_source: is_cut,
+                delete_source: false,
             });
         }
     }
@@ -847,7 +887,6 @@ impl App {
                         label,
                     });
                 }
-                self.state.cloud.show_transfers = true;
             }
         }
     }
@@ -887,8 +926,28 @@ impl App {
                 open_on_done: true,
             });
         }
-        self.state.cloud.show_transfers = true;
         true
+    }
+
+    /// Apply the transfer manager's new snapshot; `false` when only byte counts moved.
+    pub(crate) fn follow_transfers(
+        &mut self,
+        snapshot: atlas_model::cloud_model::TransferSnapshot,
+    ) -> bool {
+        let completed = snapshot
+            .iter()
+            .filter(|transfer| {
+                transfer.kind == atlas_model::cloud_model::TransferKind::Upload
+                    && transfer.state == atlas_model::cloud_model::TransferState::Done
+                    && !self.state.cloud.transfers.iter().any(|old| {
+                        old.id == transfer.id
+                            && old.state == atlas_model::cloud_model::TransferState::Done
+                    })
+            })
+            .map(|transfer| transfer.local_path.clone())
+            .collect::<Vec<_>>();
+        self.consume_completed_staged_paths(&completed);
+        self.state.cloud.follow(snapshot, std::time::Instant::now())
     }
 
     /// Apply a cloud-related `BgResult` to `CloudState`.
@@ -968,17 +1027,20 @@ impl App {
                     RemoteStatus::Mounted(p) => Some(p.clone()),
                     RemoteStatus::Error(e) => {
                         self.state.cloud.navigate_on_mount.remove(&id);
-                        let msg = format!("{id}: {e}");
-                        self.state.cloud.last_error = Some(msg.clone());
-                        self.toast_error(msg);
+                        self.state.cloud.last_error = Some(format!("{id}: {e}"));
+                        let name = self.state.cloud.remote(&id).map_or(&id, |r| &r.name);
+                        let text = rust_i18n::t!("cloud_drive_failed", name = name, error = e);
+                        self.toast_error(text.into_owned());
                         None
                     }
-                    RemoteStatus::BrowseFallback(reason) => {
+                    RemoteStatus::BrowseFallback(_) => {
                         // A capability downgrade the sidebar already shows. Only a
                         // mount the user asked for gets a toast; auto-mount at
                         // startup must not announce it on every launch.
                         if self.state.cloud.navigate_on_mount.remove(&id) {
-                            self.toast_info(format!("{id}: {reason}"));
+                            let name = self.state.cloud.remote(&id).map_or(&id, |r| &r.name);
+                            let text = rust_i18n::t!("cloud_drive_browse_only", name = name);
+                            self.toast_info(text.into_owned());
                         }
                         None
                     }
@@ -1025,26 +1087,6 @@ impl App {
                     }
                 }
             }
-            BgResult::TransferUpdate(snapshot) => {
-                let completed = snapshot
-                    .iter()
-                    .filter(|transfer| {
-                        transfer.kind == atlas_model::cloud_model::TransferKind::Upload
-                            && transfer.state == atlas_model::cloud_model::TransferState::Done
-                            && !self.state.cloud.transfers.iter().any(|old| {
-                                old.id == transfer.id
-                                    && old.state == atlas_model::cloud_model::TransferState::Done
-                            })
-                    })
-                    .map(|transfer| transfer.local_path.clone())
-                    .collect::<Vec<_>>();
-                self.consume_completed_staged_paths(&completed);
-                let any_active = snapshot.iter().any(|t| !t.state.is_terminal());
-                self.state.cloud.transfers = snapshot;
-                if any_active {
-                    self.state.cloud.show_transfers = true;
-                }
-            }
             #[cfg(windows)]
             BgResult::WinFspProgress { done, total } => {
                 // Re-use the rclone download progress indicator for WinFsp.
@@ -1054,7 +1096,7 @@ impl App {
             }
             #[cfg(windows)]
             BgResult::WinFspInstalled { retry_id } => {
-                self.toast_info("WinFsp installed. Drive mounting is now available.".to_string());
+                self.toast_info(rust_i18n::t!("cloud_winfsp_installed").into_owned());
                 if let Some(id) = retry_id {
                     // Retry the mount that originally triggered the install prompt.
                     let _ = self.cloud_tx.send(CloudCmd::Mount { id });

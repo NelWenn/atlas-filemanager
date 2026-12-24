@@ -123,8 +123,11 @@ pub fn filename_match_quality(name: &str, query: &str) -> u8 {
         return 0;
     }
     let sensitive = query.chars().any(char::is_uppercase);
-    let name = normalized_name(name, sensitive);
-    let query = normalized_name(query, sensitive);
+    let bare = |text: &str| {
+        let text: String = atlas_model::file_entry::unaccented(text.chars()).collect();
+        normalized_name(&text, sensitive)
+    };
+    let (name, query) = (bare(name), bare(query));
     if query.is_empty() {
         return 0;
     }

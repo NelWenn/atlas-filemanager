@@ -7,7 +7,7 @@
 //!
 //! # Formats consumed (written by target)
 //! - `CFSTR_PERFORMEDDROPEFFECT` — stored in `performed_effect`; caller reads it
-//!   after `DoDragDrop` returns to decide whether to delete source files.
+//!   once the drag is over, for the log only: Atlas never deletes the sources.
 //!
 //! # Future (Phase 5 — virtual / archive)
 //! Add `CFSTR_FILEDESCRIPTORW` + `CFSTR_FILECONTENTS` (TYMED_ISTREAM) here.
@@ -26,7 +26,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Com::{
     IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA,
-    DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL,
+    IStream, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL, TYMED_ISTREAM,
 };
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -174,6 +174,8 @@ unsafe fn clone_hglobal(src: isize) -> isize {
 pub(super) struct FormatEntry {
     fmt: FORMATETC,
     hglobal: isize,
+    /// What the shell keeps about its drag picture comes as a stream.
+    stream: Option<IStream>,
 }
 
 impl FormatEntry {
@@ -187,6 +189,7 @@ impl FormatEntry {
                 tymed: TYMED_HGLOBAL.0 as u32,
             },
             hglobal: hg,
+            stream: None,
         }
     }
 }
@@ -216,7 +219,7 @@ impl Drop for FormatEntry {
 #[implement(IDataObject)]
 pub struct AtlasDataObject {
     formats: Vec<FormatEntry>,
-    /// Shell drag-image helpers and targets add HGLOBAL formats during a drag.
+    /// Shell drag-image helpers and targets add formats of their own during a drag.
     dynamic: std::cell::RefCell<Vec<FormatEntry>>,
     /// Receives the `CFSTR_PERFORMEDDROPEFFECT` written by the drop target.
     pub performed_effect: Arc<AtomicU32>,
@@ -371,14 +374,17 @@ impl IDataObject_Impl for AtlasDataObject_Impl {
         }
         let fmt = unsafe { &*pformatetcin };
         let dynamic = self.dynamic.borrow();
-        let dyn_hg = dynamic
-            .iter()
-            .find(|entry| {
-                AtlasDataObject::matches_format(entry, fmt)
-                    && AtlasDataObject::matches_tymed(entry, fmt)
-            })
-            .map(|entry| entry.hglobal);
-        let hg = match dyn_hg {
+        let added = dynamic.iter().find(|entry| {
+            AtlasDataObject::matches_format(entry, fmt)
+                && AtlasDataObject::matches_tymed(entry, fmt)
+        });
+        let mut med: STGMEDIUM = unsafe { std::mem::zeroed() };
+        if let Some(stream) = added.and_then(|entry| entry.stream.clone()) {
+            med.tymed = TYMED_ISTREAM.0 as u32;
+            med.u.pstm = std::mem::ManuallyDrop::new(Some(stream));
+            return Ok(med);
+        }
+        let hg = match added.map(|entry| entry.hglobal) {
             Some(hg) => hg,
             None => match self.find(fmt) {
                 Ok(idx) => self.formats[idx].hglobal,
@@ -392,7 +398,6 @@ impl IDataObject_Impl for AtlasDataObject_Impl {
         if cloned == 0 {
             return Err(Error::from(E_OUTOFMEMORY));
         }
-        let mut med: STGMEDIUM = unsafe { std::mem::zeroed() };
         med.tymed = TYMED_HGLOBAL.0 as u32;
         med.u.hGlobal = HGLOBAL(cloned as *mut _);
         med.pUnkForRelease = std::mem::ManuallyDrop::new(None);
@@ -472,11 +477,20 @@ impl IDataObject_Impl for AtlasDataObject_Impl {
             return Ok(());
         }
         let medium = unsafe { &*pmedium };
-        if medium.tymed != TYMED_HGLOBAL.0 as u32 {
-            return Err(Error::from(E_INVALIDARG));
+        let mut entry = FormatEntry::new_hglobal(fmt.cfFormat, 0);
+        entry.fmt = *fmt;
+        entry.fmt.ptd = std::ptr::null_mut();
+        // SAFETY: `tymed` tells which member of the union is set.
+        unsafe {
+            if medium.tymed == TYMED_ISTREAM.0 as u32 {
+                entry.stream = (*medium.u.pstm).clone();
+            } else if medium.tymed == TYMED_HGLOBAL.0 as u32
+                && GlobalSize(medium.u.hGlobal) <= 16 * 1024 * 1024
+            {
+                entry.hglobal = clone_hglobal(medium.u.hGlobal.0 as isize);
+            }
         }
-        let size = unsafe { GlobalSize(medium.u.hGlobal) };
-        if size == 0 || size > 16 * 1024 * 1024 {
+        if entry.stream.is_none() && entry.hglobal == 0 {
             return Err(Error::from(E_INVALIDARG));
         }
         let mut dynamic = self.dynamic.borrow_mut();
@@ -486,13 +500,6 @@ impl IDataObject_Impl for AtlasDataObject_Impl {
         if existing.is_none() && dynamic.len() >= 64 {
             return Err(Error::from(E_OUTOFMEMORY));
         }
-        let copy = unsafe { clone_hglobal(medium.u.hGlobal.0 as isize) };
-        if copy == 0 {
-            return Err(Error::from(E_OUTOFMEMORY));
-        }
-        let mut entry = FormatEntry::new_hglobal(fmt.cfFormat, copy);
-        entry.fmt = *fmt;
-        entry.fmt.ptd = std::ptr::null_mut();
         if let Some(index) = existing {
             dynamic[index] = entry;
         } else {

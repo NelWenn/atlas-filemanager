@@ -1,6 +1,7 @@
 //! Preserve file identity when switching between flat, tree and column indices.
 use crate::app::App;
 use atlas_model::{location::Location, pane::TabId, settings::ViewMode, tab::SelectionState};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Long keyboard jumps reveal only the final 400 logical pixels of travel.
@@ -30,10 +31,8 @@ pub(crate) fn remap(
     old: &[PathBuf],
     new: &[PathBuf],
 ) -> SelectionState {
-    let index = |idx: usize| {
-        old.get(idx)
-            .and_then(|path| new.iter().position(|candidate| candidate == path))
-    };
+    let places: HashMap<_, _> = new.iter().enumerate().map(|(i, path)| (path, i)).collect();
+    let index = |idx: usize| old.get(idx).and_then(|path| places.get(path).copied());
     SelectionState {
         selected: selection
             .selected
@@ -173,7 +172,7 @@ impl App {
         base: &gpui::ScrollHandle,
         target: gpui::Point<gpui::Pixels>,
     ) {
-        if self.state.settings.disable_animations
+        if self.still()
             || self.state.settings.scroll_smoothness <= 0.0
             || self.pending_rename.is_some()
         {
@@ -233,7 +232,7 @@ impl App {
                 return false;
             }
             let clearance = if count > 0 {
-                crate::ui::chrome::FLOATING_CHROME_BOTTOM_CLEARANCE
+                crate::ui::kit::LIST_BOTTOM
             } else {
                 0.0
             };
@@ -314,10 +313,11 @@ impl App {
                     // Column-major List scrolls horizontally, one column at a time.
                     let rows = hit.major_rows.max(1);
                     let columns = visible.len().div_ceil(rows);
+                    let gap = hit.pitch_x - hit.cell_w;
                     (
-                        (position / rows) as f32 * hit.pitch_x,
+                        hit.pad_x + (position / rows) as f32 * hit.pitch_x,
                         hit.cell_w,
-                        columns as f32 * hit.pitch_x,
+                        hit.pad_x * 2.0 + columns as f32 * hit.pitch_x - gap,
                         true,
                     )
                 }
@@ -341,7 +341,7 @@ impl App {
         let clearance = if horizontal || content <= 0.0 {
             0.0
         } else {
-            crate::ui::chrome::FLOATING_CHROME_BOTTOM_CLEARANCE
+            crate::ui::kit::LIST_BOTTOM
         };
         let max = if horizontal {
             (content - viewport).max(0.0)
@@ -448,13 +448,12 @@ impl App {
         let Some(ts) = self.state.tab_states.get_mut(&pane) else {
             return;
         };
+        let mut open = None;
         match mode {
             ViewMode::Miller => {
-                let Some(col) = ts
-                    .miller
-                    .columns
-                    .iter_mut()
-                    .find(|col| col.location == snapshot.location)
+                let mut columns = ts.miller.columns.iter_mut().enumerate();
+                let Some((column, col)) =
+                    columns.find(|(_, col)| col.location == snapshot.location)
                 else {
                     return;
                 };
@@ -463,6 +462,10 @@ impl App {
                 }
                 let paths: Vec<_> = col.entries.iter().map(|entry| entry.path()).collect();
                 col.selection = remap(&snapshot.selection, &snapshot.paths, &paths);
+                let mut chosen = col.selection.selected.iter();
+                if let (Some(&idx), None) = (chosen.next(), chosen.next()) {
+                    open = Some((column, idx));
+                }
             }
             ViewMode::Tree => {
                 let paths: Vec<_> = ts
@@ -481,6 +484,10 @@ impl App {
             }
         }
         self.view_selection_pending.remove(&pane);
+        // The folder chosen in the other view shows what it holds in the next column.
+        if let Some((column, idx)) = open {
+            self.miller_select(pane, column, idx);
+        }
         if let Some(path) = snapshot.scroll {
             self.view_scroll_pending
                 .insert(pane, (snapshot.location, path));
@@ -505,7 +512,7 @@ impl App {
                 ViewMode::Miller => ts.miller.columns.iter().enumerate().find_map(|(ci, col)| {
                     col.entries
                         .iter()
-                        .position(|entry| entry.path() == path)
+                        .position(|entry| entry.is_at(&path))
                         .and_then(|idx| {
                             ts.miller_visible_indices(ci).iter().position(|i| *i == idx)
                         })
@@ -514,12 +521,12 @@ impl App {
                 ViewMode::Tree => ts
                     .visible_tree_rows()
                     .iter()
-                    .position(|(entry, ..)| entry.path() == path)
+                    .position(|(entry, ..)| entry.is_at(&path))
                     .map(|idx| (0, idx)),
                 _ => ts
                     .entries
                     .iter()
-                    .position(|entry| entry.path() == path)
+                    .position(|entry| entry.is_at(&path))
                     .and_then(|idx| ts.visible_indices().iter().position(|entry| *entry == idx))
                     .map(|pos| (0, pos)),
             };
@@ -636,7 +643,7 @@ mod tests {
         ));
         let eased = handle.offset().y;
         assert!(eased < px(0.0) && eased > px(-78.0));
-        handle.apply_scroll_delta(ScrollDelta::PreciseLines(point(0.0, -0.25)), now);
+        handle.apply_scroll_delta(ScrollDelta::Pixels(point(px(0.0), px(-6.5))), now);
         assert_eq!(handle.offset().y, eased - px(6.5));
         assert!(!handle.update_scroll_geometry(
             viewport,

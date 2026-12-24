@@ -7,14 +7,17 @@
 //! The fuzzy palettes (goto bar, command palette, ext palette) are built on the
 //! unified engine in `ui::palette` and hosted in `ui::palette_host`; this module
 //! keeps their thin per-frame entry points plus the non-fuzzy modals:
-//!   - `paste_conflict` — overwrite/skip/rename/cancel modal.
+//!   - `transfer_conflict` — what to do with an item whose name is taken.
 //!   - settings — rendered by `ui::settings_palette`.
-//!   - `batch_rename` — mode, text fields, preview, apply.
-//!   - `create_tag`, `op_errors` toasts; context menu lives in `ui/root.rs`.
+//!   - `batch_rename` — how, and the names it makes.
+//!   - `create_tag`; context menu lives in `ui/root.rs`.
+//!   - `confirm` — asks before something is gone for good, in front of everything.
+//!   - `activity` — notifications and transfers, in front of the dialogs.
 
 use crate::app::App;
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Window};
+use std::collections::HashSet;
 
 pub(crate) use getting_started::SETUP_PROFILE_STEP;
 pub(crate) use guide::{guide_anchor, ANCHOR_CLOUD, ANCHOR_DRIVES, ANCHOR_TAGS, ANCHOR_VIEWS};
@@ -28,47 +31,21 @@ impl App {
     ) -> Vec<AnyElement> {
         let mut layers: Vec<AnyElement> = Vec::new();
 
+        // Nothing left to look at: another folder, or the file is gone.
+        if self.quick_look_open && self.state.chosen().is_none_or(HashSet::is_empty) {
+            self.quick_look_open = false;
+        }
+
         // Route keyboard focus: text overlays focus their native `InputState` (so
         // editing + clipboard work), modals without text use the neutral overlay
         // focus handle, and an active inline rename focuses its row input.
         self.sync_overlay_focus(window, cx);
 
-        if self.converter.is_some() {
-            layers.push(self.render_converter(window, cx));
-        }
+        layers.extend(self.render_quick_look(window, cx));
+        layers.extend(self.converter_layer(cx));
 
-        // Live previews belong to the open settings picker; any other way of
-        // closing Settings (Esc elsewhere, CloseOverlays, links) reverts them.
-        let show_settings = self.state.overlay.show_settings;
-        if !show_settings && self.settings_ui.drill.is_some() {
-            self.settings_cancel_drill();
-        }
-        let drilling = self
-            .settings_ui
-            .drill
-            .as_ref()
-            .filter(|_| show_settings)
-            .map(|d| d.setting);
-        let mut reverted = false;
-        if self.settings_theme_previewing && drilling != Some("theme") {
-            self.settings_theme_previewing = false;
-            self.restore_theme_preview();
-            reverted = true;
-        }
-        if self.view_preview_before.is_some() && drilling != Some("default-view") {
-            self.restore_pane_view_preview();
-            reverted = true;
-        }
-        if self.icon_style_preview_before.is_some() && drilling != Some("icon-style") {
-            self.restore_icon_style_preview();
-            reverted = true;
-        }
-        if reverted {
-            self.notify_all_panes(cx);
-            cx.notify();
-        }
         if self.state.overlay.show_settings {
-            layers.push(self.render_settings(window, cx));
+            layers.push(self.render_settings(cx));
         }
         if self.state.overlay.show_guide {
             layers.push(self.render_guide(window, cx));
@@ -84,12 +61,10 @@ impl App {
         }
 
         // Each palette is hosted in its own view so the open animation only
-        // re-renders the overlay, not App + every file pane. The goto is kept
-        // mounted while `palette_closing` is set so the exit animation can play.
+        // re-renders the overlay, not App + every file pane.
         // Palettes and prompt dialogs render above full-screen sheets like ExtManager.
         use crate::ui::palette::PaletteKind;
-        let goto_closing = matches!(self.palette_closing, Some((PaletteKind::Goto, _)));
-        if self.state.overlay.show_goto_bar || goto_closing {
+        if self.state.overlay.show_goto_bar {
             layers.push(
                 self.ensure_palette_host(PaletteKind::Goto, window, cx)
                     .into_any_element(),
@@ -111,7 +86,7 @@ impl App {
             layers.push(self.render_ext_prompt(window, cx));
         }
         if self.state.overlay.transfer_conflict.is_some() {
-            layers.push(self.render_transfer_conflict(cx));
+            layers.push(self.render_transfer_conflict(window, cx));
         }
         if self.state.overlay.properties.is_some() {
             layers.push(self.render_properties(window, cx));
@@ -133,18 +108,7 @@ impl App {
         if self.state.cloud.renaming_remote_id.is_some() {
             layers.push(self.render_rename_remote(window, cx));
         }
-        let has_local_transfers = !self.state.ops.active_ops.is_empty();
-        #[cfg(feature = "provider-host")]
-        let has_visible_cloud_transfers =
-            self.state.cloud.show_transfers && !self.state.cloud.transfers.is_empty();
-        #[cfg(not(feature = "provider-host"))]
-        let has_visible_cloud_transfers = false;
-        if has_local_transfers || has_visible_cloud_transfers {
-            layers.push(self.render_transfer_center(window, cx));
-        }
-        if !self.state.overlay.op_errors.is_empty() || !self.toast_stack.is_empty() {
-            layers.push(self.render_op_errors(window, cx));
-        }
+        layers.extend(self.render_activity(cx));
         // Details type-filter overlay. Painted below the right-click menu.
         if self.type_filter_menu.is_some() {
             layers.push(self.render_type_filter_layer(window, cx));
@@ -152,12 +116,11 @@ impl App {
         if self.breadcrumb_menu.is_some() {
             layers.push(self.render_breadcrumb_menu_layer(window, cx));
         }
-        if self.size_filter_menu.is_some() {
-            layers.push(self.render_size_filter_layer(window, cx));
-        }
-        // Tag-picker overlay (inspector add-tag button).
+        // Tag-picker overlay (add-tag button of the inspector and of the properties window,
+        // above which it has to stay).
         if self.tag_picker_menu.is_some() {
-            layers.push(self.render_tag_picker_layer(window, cx));
+            let picker = self.render_tag_picker_layer(window, cx);
+            layers.push(gpui::deferred(picker).into_any_element());
         }
         // Right-click menu (Atlas items + native shell items). Painted last so it
         // sits above the other overlays; it owns the keyboard via the branch in
@@ -171,11 +134,12 @@ impl App {
         if self.vault.is_some() {
             layers.push(self.render_vault(window, cx));
         }
+        layers.extend(self.render_question(window, cx));
         layers
     }
 
-    // Overlay focus arbiter (`sync_overlay_focus`, `batch_focus_handle`,
-    // `overlay_focus`) lives in `ui/overlay_focus.rs`.
+    // Overlay focus arbiter (`sync_overlay_focus`, `overlay_focus`) lives in
+    // `ui/overlay_focus.rs`.
 
     // ── palettes (unified engine in `ui::palette`) ───────────────────────────
 
@@ -202,7 +166,7 @@ impl App {
             self.relaunch_content_search(cx);
         }
         let spec = self.goto_spec(cx);
-        self.palette_panel(spec, &input, window, cx)
+        self.render_palette_panel(spec, &input, window, cx)
     }
 
     // ── command palette ──────────────────────────────────────────────────────
@@ -216,7 +180,7 @@ impl App {
         let input = self.palette_input_for(kind, window, cx);
         self.sync_palette_query(kind, &input, cx);
         let spec = self.command_palette_spec(cx);
-        self.palette_panel(spec, &input, window, cx)
+        self.render_palette_panel(spec, &input, window, cx)
     }
 
     fn render_ext_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -224,29 +188,31 @@ impl App {
         let input = self.palette_input_for(kind, window, cx);
         self.sync_palette_query(kind, &input, cx);
         let spec = self.ext_palette_spec();
-        self.palette_panel(spec, &input, window, cx)
+        self.render_palette_panel(spec, &input, window, cx)
     }
 
     // ── transfer conflict ──────────────────────────────────────────────────────
 }
 
+pub(crate) mod activity;
 #[cfg(feature = "provider-host")]
 pub(crate) mod add_cloud;
-mod batch_rename;
-mod brand;
+pub(crate) mod batch_rename;
+pub(crate) mod confirm;
 mod create_tag;
 mod ext_manager;
 mod ext_prompt;
 mod getting_started;
 mod guide;
-mod keycap;
 pub(crate) mod legal;
+mod mini_window;
 mod properties;
+pub(crate) mod quick_look;
 mod rename_profile;
 #[cfg(feature = "provider-host")]
 mod rename_remote;
 mod scrim;
-pub(crate) mod toasts;
+mod toasts;
 mod transfer_conflict;
-mod transfers_bar;
+pub(crate) mod transfers_bar;
 mod vault;

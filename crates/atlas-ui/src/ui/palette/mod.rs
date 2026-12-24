@@ -1,20 +1,12 @@
-//! Unified fuzzy-palette engine.
+//! Atlas' Spotlight: file search, the command palette and the extension palette.
 //!
-//! Every searchable overlay (goto bar, command palette, extension palette) is
-//! expressed as a declarative [`PaletteSpec`] — sections of items with icons,
-//! descriptions, shortcut badges and per-item buttons — rendered by one shared
-//! panel (`render.rs`) with one shared keyboard model: up/down to move, enter to
-//! run, escape to dismiss, tab to toggle the description lines, click on a
-//! section header to collapse it.
-//!
-//! The per-overlay builders live in `specs.rs`; neutral state (query, selection,
-//! expansion, collapsed sections) lives in `atlas-model`'s `FuzzyOverlayState`.
-#![allow(dead_code)] // reason: declarative engine API; variants exist for specs to use
+//! Each of them is described by a [`PaletteSpec`] (built in `specs.rs`): titled sections of
+//! rows, and what every row runs. `render.rs` draws them all with one panel and one keyboard
+//! model. The query, the selection and the expanded flag live in `atlas-model`'s
+//! `FuzzyOverlayState`.
 
-pub(crate) mod palette_dg;
 mod render;
 mod specs;
-pub(crate) use palette_dg::{PaletteListElement, PaletteListRow};
 pub(crate) use specs::{GotoSnapshot, ShortcutCommand};
 
 use crate::app::App;
@@ -22,48 +14,47 @@ use crate::input::action::Action;
 use crate::ui::file_icons::FileIconRef;
 use crate::ui::icons::AtlasIcon;
 use atlas_model::overlay::FuzzyOverlayState;
-use gpui::{AnyElement, Keystroke, SharedString};
+use gpui::{Keystroke, SharedString};
+use std::ops::Range;
 
-/// Resolved to the first visible result once the current spec has been built.
+/// Resolved to the first row once the current spec has one.
 pub(crate) const INITIAL_SELECTION: usize = usize::MAX;
 
-/// A complete palette: what to search, how rows look, and what surrounds them.
+/// What one palette shows for the current query.
 pub(crate) struct PaletteSpec {
     pub id: &'static str,
     pub kind: PaletteKind,
     pub sections: Vec<PaletteSection>,
-    /// Rendered between the magnifier and the input (e.g. the goto bar's
-    /// folder-scope pill while drilled into a folder).
-    pub search_prefix: Option<AnyElement>,
-    /// Extra controls rendered to the right of the search input (e.g. the goto
-    /// bar's "Contenido" pill).
-    pub search_buttons: Vec<AnyElement>,
-    pub footer: FooterSpec,
-    pub empty_text: SharedString,
+    /// Nobody has answered the query yet: the list on screen stays as it is until then.
+    pub waiting: bool,
+    /// The rows on screen can be selected and run. A list that waits for the first answer of
+    /// another search is only there to look at.
+    pub live: bool,
+    /// File search only: whether it looks inside the files instead of at their names.
+    pub contents: Option<bool>,
+    /// Said when there is no row; without it the search row stands alone.
+    pub empty_text: Option<SharedString>,
 }
 
-/// A titled, optionally collapsible group of items. `title: None` renders a
-/// flat header-less list.
-pub(crate) struct PaletteSection {
-    /// Stable key for `FuzzyOverlayState::collapsed_sections`.
-    pub id: &'static str,
-    pub icon: Option<AtlasIcon>,
-    pub title: Option<SharedString>,
-    pub collapsible: bool,
-    pub items: Vec<PaletteItem>,
-}
-
-impl PaletteSection {
-    /// A flat, header-less list (the whole palette is one anonymous section).
-    pub(crate) fn flat(items: Vec<PaletteItem>) -> Self {
+impl PaletteSpec {
+    pub(crate) fn new(id: &'static str, kind: PaletteKind, sections: Vec<PaletteSection>) -> Self {
         Self {
-            id: "",
-            icon: None,
-            title: None,
-            collapsible: false,
-            items,
+            id,
+            kind,
+            sections,
+            waiting: false,
+            live: true,
+            contents: None,
+            empty_text: Some(rust_i18n::t!("palette_no_results").into()),
         }
     }
+}
+
+/// A group of rows under a small title, or a plain list without one.
+pub(crate) struct PaletteSection {
+    pub id: &'static str,
+    pub title: Option<SharedString>,
+    pub items: Vec<PaletteItem>,
 }
 
 /// One selectable row.
@@ -71,24 +62,19 @@ pub(crate) struct PaletteItem {
     pub icon: Option<AtlasIcon>,
     pub file_icon: Option<FileIconRef>,
     pub title: SharedString,
-    /// Second line, muted. Shown for the selected row, or for every row while
-    /// the palette is expanded (Tab).
+    /// Where a file lives, under its name. What a command does, beside its title once the
+    /// row is selected or the palette is expanded (Tab).
     pub description: Option<SharedString>,
-    /// Badges rendered at the right edge of the row.
-    pub shortcuts: Vec<ShortcutHint>,
-    /// Small icon buttons shown on hover/selection (star, plus, …).
+    /// Shown at the right edge of the row.
+    pub shortcut: Option<ShortcutHint>,
+    /// Secondary actions of the selected row.
     pub buttons: Vec<ItemButton>,
     pub action: Action,
-    /// Tab "drills in": the search text is replaced with this (e.g. a folder
-    /// path ending in a separator, so the fuzzy scope becomes that folder).
+    /// Tab goes in: the query becomes this (a folder path ending in a separator).
     pub expand: Option<SharedString>,
-    /// Render the description on the same line as the title, separated by a
-    /// chevron and always visible ("name › path") instead of as a second line.
-    pub inline_description: bool,
-    /// Byte ranges of `title` matched by the query, tinted accent in render.
-    pub highlight: Option<Vec<std::ops::Range<usize>>>,
-    /// Byte ranges of `description` matched by the query (inline path rows).
-    pub description_highlight: Option<Vec<std::ops::Range<usize>>>,
+    /// Byte ranges of `title` and `description` the query matched.
+    pub highlight: Vec<Range<usize>>,
+    pub description_highlight: Vec<Range<usize>>,
 }
 
 impl PaletteItem {
@@ -98,71 +84,40 @@ impl PaletteItem {
             file_icon: None,
             title: title.into(),
             description: None,
-            shortcuts: Vec::new(),
+            shortcut: None,
             buttons: Vec::new(),
             action,
             expand: None,
-            inline_description: false,
-            highlight: None,
-            description_highlight: None,
+            highlight: Vec::new(),
+            description_highlight: Vec::new(),
         }
     }
 }
 
-/// How a shortcut badge resolves its text.
 pub(crate) enum ShortcutHint {
-    /// Look up the live keybinding registered for this gpui action in the
-    /// "Atlas" context — stays correct if `lib.rs` bindings change.
-    ForAction(Box<dyn gpui::Action>),
-    /// A fixed keystroke (`Keystroke::parse`).
-    Keys(Keystroke),
-    /// Free-form badge text ("MouseMiddle", "↑").
+    /// Plain text, such as the value of a setting.
     Label(SharedString),
-    /// Command-palette shortcut badge. Click records a replacement; while
-    /// recording, Delete/Backspace clears the binding and Esc cancels.
-    CommandShortcut {
-        command_id: String,
-        key: Option<Keystroke>,
+    /// The keys of a command. A click records new ones; while recording, Delete removes
+    /// them and Esc cancels.
+    Command {
+        id: String,
+        keys: Option<Keystroke>,
         recording: bool,
     },
 }
 
-impl ShortcutHint {
-    /// Parse a fixed keystroke like `"ctrl-shift-p"`; `None` if unparseable.
-    pub(crate) fn keys(s: &str) -> Option<Self> {
-        Keystroke::parse(s).ok().map(Self::Keys)
-    }
-}
-
-/// An icon button on a row, shown on hover/selection (always while `active`).
+/// A small icon button at the right of the selected row.
 pub(crate) struct ItemButton {
     pub id: &'static str,
     pub icon: AtlasIcon,
-    /// Hover tooltip text.
     pub tooltip: SharedString,
-    /// Highlighted state (e.g. a filled star for a pinned command); an active
-    /// button stays visible without hover.
-    pub active: bool,
+    /// The keystroke that does the same, told by the tooltip.
+    pub keys: Option<&'static str>,
     pub action: Action,
-    /// Whether clicking it also dismisses the palette.
     pub closes_palette: bool,
 }
 
-/// One "keys → label" hint in the bottom bar.
-pub(crate) struct FooterHint {
-    pub keys: Vec<ShortcutHint>,
-    pub label: SharedString,
-}
-
-pub(crate) enum FooterSpec {
-    /// "↑ ↓ navegar · Enter usar · Esc cerrar · Tab detalles".
-    Default,
-    Hints(Vec<FooterHint>),
-    None,
-}
-
-/// Discriminator routing the shared panel to the right `FuzzyOverlayState` and
-/// close `Action`.
+/// Which `FuzzyOverlayState` and which closing `Action` a palette uses.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PaletteKind {
     Goto,

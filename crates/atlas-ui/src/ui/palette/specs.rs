@@ -1,86 +1,150 @@
-//! Per-palette `PaletteSpec` builders.
+//! What each palette lists for its query.
 
 use super::{
-    FooterHint, FooterSpec, ItemButton, PaletteItem, PaletteKind, PaletteSection, PaletteSpec,
-    ShortcutHint,
+    ItemButton, PaletteItem, PaletteKind, PaletteSection, PaletteSpec, ShortcutHint,
+    INITIAL_SELECTION,
 };
 use crate::app::App;
 use crate::input::action::Action;
+use crate::input::shortcuts::CommandShortcutPrefs;
+use crate::ui::humanize::folder_name;
 use crate::ui::icons::AtlasIcon;
-use atlas_core::search::navigation::{filename_match_quality, match_path_tokens, path_noise};
+use atlas_core::search::fuzzy::{FuzzyScorer, Pattern};
+use atlas_core::search::navigation::{
+    filename_match_quality, match_path_tokens, normalized_name, path_noise,
+};
+use atlas_core::search::nucleo_pool::IndexEntry;
+use atlas_core::util::display::display_name;
+use atlas_model::file_entry::FileKind;
+use atlas_model::location::Location;
 use atlas_model::pane::PaneId;
 use atlas_model::settings::ViewMode;
-use gpui::prelude::*;
-use gpui::{div, px, AnyElement, Context, MouseButton};
-use gpui_component::ActiveTheme;
-use std::path::PathBuf;
+use gpui::{Context, Keystroke, SharedString};
+use std::cmp::Reverse;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// How many local matches to include in each query's snapshot.
 const GOTO_LIMIT: usize = 100;
-/// Per-section cap for goto results (Carpetas / Archivos).
+/// Most folders, and most files, listed for one query.
 const GOTO_SECTION_LIMIT: usize = 25;
-/// Per-category cap for the goto's empty-query home sections.
-const GOTO_HOME_LIMIT: usize = 8;
+/// Recent folders offered before anything is typed.
+const GOTO_RECENT_LIMIT: usize = 5;
+/// A search that takes longer than this shows what it has found so far, and again each time
+/// it has passed.
+const GOTO_PATIENCE: Duration = Duration::from_millis(120);
 
-type GotoResults = (Vec<atlas_core::search::nucleo_pool::IndexEntry>, bool);
+/// Ranked entries, and whether the files come before the folders.
+type GotoPage = (Vec<IndexEntry>, bool);
 
-/// Results are published together once matching sources have answered. Keeping
-/// the ranked entries also freezes category order and keyboard row positions.
+/// How well the page of a [`GotoSnapshot`] answers its query.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum Answer {
+    /// Not yet: it is still the page of the previous query.
+    #[default]
+    Awaited,
+    /// With what the search has found so far.
+    Partial,
+    /// For good.
+    Final,
+}
+
+/// What already has the name, or the path, that the query spells out.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum Typed {
+    /// The disk has not said yet.
+    #[default]
+    Unknown,
+    /// Nothing, and nothing can be created there.
+    Nowhere,
+    /// Nothing yet: the name is free in its folder.
+    Free,
+    File,
+    Folder,
+}
+
+impl Typed {
+    /// Asks the disk: never call it while rendering.
+    fn probe(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(found) if found.is_dir() => Self::Folder,
+            Ok(_) => Self::File,
+            Err(_) if path.parent().is_some_and(Path::is_dir) => Self::Free,
+            Err(_) => Self::Nowhere,
+        }
+    }
+}
+
+/// The file search for one query.
 ///
-/// While the next keystroke's results are pending, the previous page stays on
-/// screen (`stale`) instead of blanking the list, so typing never flashes an
-/// empty panel. A scope or hidden-files change drops it: those rows would be
-/// from a different index entirely.
+/// Its sources answer together, and the ranked page is then frozen: neither the order of the
+/// categories nor the rows under the selection move until the next keystroke. That keystroke
+/// leaves the page in place until its own answer is there, so typing never flashes an empty
+/// panel. A scope or hidden-files change drops it: those rows would be from a different index
+/// entirely.
 #[derive(Default)]
 pub(crate) struct GotoSnapshot {
     key: Option<(String, PathBuf, bool, bool)>,
-    results: Option<GotoResults>,
-    stale: Option<GotoResults>,
+    page: Option<GotoPage>,
+    answer: Answer,
+    /// When the query, or its page, last changed.
+    since: Option<Instant>,
+    typed: Typed,
 }
 
 impl GotoSnapshot {
-    fn prepare(&mut self, query: &str, root: &std::path::Path, scoped: bool, show_hidden: bool) {
+    /// Returns whether the query is a new one.
+    fn prepare(&mut self, query: &str, root: &Path, scoped: bool, show_hidden: bool) -> bool {
         let key = (query.to_owned(), root.to_path_buf(), scoped, show_hidden);
-        if self.key.as_ref() != Some(&key) {
-            let same_scope = self
-                .key
-                .as_ref()
-                .is_some_and(|old| old.1 == key.1 && old.2 == key.2 && old.3 == key.3);
-            // Fast typing: keep the last page that was actually published.
-            self.stale = if same_scope {
-                self.results.take().or_else(|| self.stale.take())
-            } else {
-                None
-            };
-            self.results = None;
-            self.key = Some(key);
+        if self.key.as_ref() == Some(&key) {
+            return false;
         }
-    }
-
-    /// Fresh results, or the previous query's page while they are pending.
-    fn shown(&self) -> Option<&GotoResults> {
-        self.results.as_ref().or(self.stale.as_ref())
+        let same_index = self
+            .key
+            .as_ref()
+            .is_some_and(|old| old.1 == key.1 && old.2 == key.2 && old.3 == key.3);
+        *self = Self {
+            // Fast typing: keep the last page that was actually published.
+            page: self.page.take().filter(|_| same_index),
+            key: Some(key),
+            since: Some(Instant::now()),
+            ..Self::default()
+        };
+        true
     }
 
     pub(crate) fn is_pending(&self) -> bool {
-        self.results.is_none()
+        self.answer != Answer::Final
     }
 
-    fn publish(
-        &mut self,
-        entries: Vec<atlas_core::search::nucleo_pool::IndexEntry>,
-        files_first: bool,
-    ) {
-        if self.is_pending() {
-            self.results = Some((entries, files_first));
-            self.stale = None;
+    /// Whether the search has gone on long enough to show what it has found so far.
+    pub(crate) fn is_overdue(&self) -> bool {
+        self.is_pending()
+            && self
+                .since
+                .is_some_and(|since| since.elapsed() >= GOTO_PATIENCE)
+    }
+
+    /// `choosing`: the selection has left the first row, so the rows must not move under it.
+    fn publish(&mut self, page: GotoPage, complete: bool, choosing: bool) {
+        if !self.is_pending() {
+            return;
         }
+        if self.answer == Answer::Awaited || !choosing {
+            self.page = Some(page);
+        }
+        self.answer = if complete {
+            Answer::Final
+        } else {
+            Answer::Partial
+        };
+        self.since = Some(Instant::now());
     }
 }
 
 /// One command-palette entry: a stable id (for pinning), display strings, and
 /// both the runtime `Action` to run and the gpui action whose live keybinding
-/// is shown as the shortcut badge.
+/// is shown at the end of the row.
 struct CommandDef {
     id: String,
     title: String,
@@ -88,6 +152,46 @@ struct CommandDef {
     icon: AtlasIcon,
     action: Action,
     aliases: Vec<String>,
+}
+
+/// Commands under a stable section id and its title.
+type CommandGroup = (&'static str, SharedString, Vec<CommandDef>);
+
+/// A query as loose letters, for names, and as words, for sentences: the letters of almost
+/// any query are scattered somewhere in a sentence.
+struct CommandQuery {
+    letters: Pattern,
+    words: Pattern,
+}
+
+impl CommandQuery {
+    fn parse(query: &str) -> Option<Self> {
+        let words: Vec<_> = query.split_whitespace().map(|w| format!("'{w}")).collect();
+        Some(Self {
+            letters: FuzzyScorer::parse_pattern(query)?,
+            words: FuzzyScorer::parse_pattern(&words.join(" "))?,
+        })
+    }
+
+    /// A name counts for more than another name, an id or the sentence that explains it.
+    fn score(&self, def: &CommandDef, scorer: &mut FuzzyScorer) -> Option<u32> {
+        let mut score = |pattern, text: &str, handicap| {
+            let score = scorer.score_pattern(pattern, text)?;
+            Some(score.saturating_sub(handicap).max(1))
+        };
+        score(&self.letters, &elided(&def.title), 0)
+            .or_else(|| {
+                let mut aliases = def.aliases.iter();
+                aliases.find_map(|alias| score(&self.letters, alias, 5))
+            })
+            .or_else(|| score(&self.letters, &def.id, 10))
+            .or_else(|| score(&self.words, &def.description, 15))
+    }
+}
+
+/// "l’onglet" begins with "onglet" just as "onglet" does.
+fn elided(title: &str) -> String {
+    title.replace(['\'', '’'], " ")
 }
 
 impl CommandDef {
@@ -121,23 +225,18 @@ impl CommandDef {
         self
     }
 
-    /// Convert into a palette row: star button pins/unpins, badge shows the
+    /// Convert into a palette row: the star pins/unpins, the shortcut is the
     /// live keybinding for the associated gpui action.
-    fn item(
-        &self,
-        pinned: bool,
-        shortcut: Option<gpui::Keystroke>,
-        recording: bool,
-    ) -> PaletteItem {
+    fn item(&self, pinned: bool, keys: Option<Keystroke>, recording: bool) -> PaletteItem {
         let mut item = PaletteItem::new(self.title.clone(), self.action.clone());
         item.icon = Some(self.icon);
         if !self.description.is_empty() {
             item.description = Some(self.description.clone().into());
         }
         if crate::input::commands::command_remappable(&self.id) {
-            item.shortcuts.push(ShortcutHint::CommandShortcut {
-                command_id: self.id.clone(),
-                key: shortcut,
+            item.shortcut = Some(ShortcutHint::Command {
+                id: self.id.clone(),
+                keys,
                 recording,
             });
         }
@@ -153,7 +252,7 @@ impl CommandDef {
             } else {
                 rust_i18n::t!("palette_pin_quick").into()
             },
-            active: pinned,
+            keys: None,
             action: Action::ToggleCommandPin(self.id.clone()),
             closes_palette: false,
         });
@@ -169,7 +268,14 @@ impl App {
         if self.state.profiles.active().pinned_commands.is_empty() {
             return Vec::new();
         }
-        let groups = self.command_groups(cx);
+        // Asked at each frame. Two selected items are enough to name and sort the commands.
+        let tab = self
+            .state
+            .active_tab_state()
+            .zip(self.state.active_tab_data());
+        let selected = tab.map(|(state, tab)| state.selected_entries(&tab.view_mode));
+        let selected = selected.unwrap_or_default().into_iter().take(2);
+        let groups = self.command_groups(selected.map(|entry| entry.path()).collect(), cx);
         self.state
             .profiles
             .active()
@@ -178,7 +284,7 @@ impl App {
             .filter_map(|id| {
                 groups
                     .iter()
-                    .flat_map(|(_, _, _, defs)| defs)
+                    .flat_map(|(_, _, defs)| defs)
                     .find(|def| &def.id == id)
                     .map(|def| (def.id.clone(), def.title.clone(), def.icon))
             })
@@ -195,9 +301,9 @@ impl App {
         // Resolve after focus changes so pane IDs, selections and paths belong
         // to the clicked panel, including context-sensitive shell operations.
         let action = self
-            .command_groups(cx)
+            .command_groups(self.state.selected_paths(), cx)
             .into_iter()
-            .flat_map(|(_, _, _, defs)| defs)
+            .flat_map(|(_, _, defs)| defs)
             .find(|def| def.id == id)
             .map(|def| def.action);
         if let Some(action) = action {
@@ -207,8 +313,32 @@ impl App {
 }
 
 #[cfg(test)]
-mod inline_keyword_tests {
+mod command_tests {
     use super::*;
+
+    #[test]
+    fn letters_find_names_but_only_words_find_sentences() {
+        let def = |title: &str, sentence: &'static str| {
+            CommandDef::new(
+                "x.y",
+                title,
+                sentence,
+                AtlasIcon::Plus,
+                Action::NewTabFocused,
+            )
+        };
+        let mut scorer = FuzzyScorer::new();
+        let mut score = |query: &str, def: &CommandDef| {
+            CommandQuery::parse(query).and_then(|query| query.score(def, &mut scorer))
+        };
+        let extensions = def("Extensions", "Parcourez, installez, activez ou désactivez.");
+        assert_eq!(score("zzz", &extensions), None);
+        assert!(score("etn", &extensions).is_some());
+        assert!(score("installez", &extensions).is_some());
+        // An elided article does not hide the word behind it.
+        let close = score("onglet", &def("Fermer l’onglet", ""));
+        assert_eq!(close, score("onglet", &def("Fermer un onglet", "")));
+    }
 
     #[test]
     fn inline_keywords_are_searchable_but_never_displayed() {
@@ -229,153 +359,47 @@ mod inline_keyword_tests {
     }
 }
 
-/// A goto row for `path`: navigate on Enter, bookmark/new-tab side buttons,
-/// description = parent location. Directories (`expandable`) drill in with Tab: the
-/// query becomes "<path><sep>" and the fuzzy scope moves into that folder.
-fn goto_entry(
-    title: String,
-    path: PathBuf,
-    icon: AtlasIcon,
-    expandable: bool,
-    tab: atlas_model::pane::TabId,
-    pane: PaneId,
-) -> PaletteItem {
-    let action = if expandable {
-        Action::Navigate {
-            tab,
-            path: path.clone(),
+/// Entries listed under one title, or on their own without it.
+fn section(
+    id: &'static str,
+    title: Option<std::borrow::Cow<'static, str>>,
+    items: Vec<PaletteItem>,
+) -> PaletteSection {
+    PaletteSection {
+        id,
+        title: title.map(Into::into),
+        items,
+    }
+}
+
+/// Folders, files, and what only its path matches: its name would not say why it is there.
+/// Once a name answers the query, letters scattered over a path are no answer at all.
+fn by_kind(items: Vec<(bool, PaletteItem)>) -> [Vec<PaletteItem>; 3] {
+    let named = items.iter().any(|(_, item)| !item.highlight.is_empty());
+    let mut kinds = [Vec::new(), Vec::new(), Vec::new()];
+    for (is_dir, item) in items {
+        let kind = match (
+            item.highlight.is_empty(),
+            item.description_highlight.is_empty(),
+        ) {
+            (true, true) if named => continue,
+            (true, false) if named => 2,
+            _ => usize::from(!is_dir),
+        };
+        if kinds[kind].len() < GOTO_SECTION_LIMIT {
+            kinds[kind].push(item);
         }
-    } else {
-        Action::Open(vec![path.clone()])
-    };
-    let mut item = PaletteItem::new(title.clone(), action);
-    item.icon = Some(icon);
-    item.description = Some(goto_location_label(&path, dirs::home_dir().as_deref()).into());
-    item.inline_description = true;
-    if expandable {
-        item.expand = Some(format!("{}{}", path.display(), std::path::MAIN_SEPARATOR).into());
     }
-    item.file_icon = Some(App::file_icon_ref_for_path(path.clone(), expandable));
-    item.buttons.push(ItemButton {
-        id: "bookmark",
-        icon: AtlasIcon::Star,
-        tooltip: rust_i18n::t!("palette_add_bookmark").into(),
-        active: false,
-        action: Action::AddBookmark {
-            name: title,
-            path: path.clone(),
-        },
-        closes_palette: false,
-    });
-    if expandable {
-        item.buttons.push(ItemButton {
-            id: "new-tab",
-            icon: AtlasIcon::Plus,
-            tooltip: rust_i18n::t!("palette_open_new_tab").into(),
-            active: false,
-            action: Action::NewTabWithPath {
-                pane,
-                path: path.clone(),
-            },
-            closes_palette: true,
-        });
-        item.buttons.push(ItemButton {
-            id: "split-right",
-            icon: AtlasIcon::SplitHorizontal,
-            tooltip: rust_i18n::t!("palette_open_right_split").into(),
-            active: false,
-            action: Action::OpenDirInRightSplit {
-                pane,
-                path: path.clone(),
-            },
-            closes_palette: true,
-        });
-        item.buttons.push(ItemButton {
-            id: "split-bottom",
-            icon: AtlasIcon::SplitVertical,
-            tooltip: rust_i18n::t!("palette_open_bottom_split").into(),
-            active: false,
-            action: Action::OpenDirInBottomSplit {
-                pane,
-                path: path.clone(),
-            },
-            closes_palette: true,
-        });
-    }
-    item.buttons.push(ItemButton {
-        id: "new-window",
-        icon: AtlasIcon::Folder,
-        tooltip: rust_i18n::t!("palette_open_new_window").into(),
-        active: false,
-        action: Action::OpenPathInNewWindow(path),
-        closes_palette: true,
-    });
-    item
+    kinds
 }
 
-/// `goto_entry` with the file name as the title and a heuristic icon (an
-/// extension usually means a file; no fs metadata on the render path).
-fn goto_item(path: PathBuf, tab: atlas_model::pane::TabId, pane: PaneId) -> PaletteItem {
-    let name = path.file_name().map_or_else(
-        || path.to_string_lossy().into_owned(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    let is_dir_guess = path.extension().is_none();
-    let icon = if is_dir_guess {
-        AtlasIcon::Folder
-    } else {
-        AtlasIcon::File
-    };
-    goto_entry(name, path, icon, is_dir_guess, tab, pane)
-}
-
-/// `goto_entry` for an indexed result, where `is_dir` is known from the walk.
-fn goto_index_item(
-    entry: atlas_core::search::nucleo_pool::IndexEntry,
-    tab: atlas_model::pane::TabId,
-    pane: PaneId,
-) -> PaletteItem {
-    let name = entry.path.file_name().map_or_else(
-        || entry.path.to_string_lossy().into_owned(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    let icon = if entry.is_dir {
-        AtlasIcon::Folder
-    } else {
-        AtlasIcon::File
-    };
-    goto_entry(name, entry.path, icon, entry.is_dir, tab, pane)
-}
-
-/// The folder pill shown left of the input while the search is scoped to a
-/// drilled-into folder.
-fn goto_scope_pill(base: &std::path::Path, cx: &Context<App>) -> gpui::AnyElement {
-    let name = base.file_name().map_or_else(
-        || base.to_string_lossy().into_owned(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    let (muted, border) = {
-        let t = cx.theme();
-        (t.muted_foreground, t.border)
-    };
-    gpui::prelude::IntoElement::into_any_element(
-        gpui_component::h_flex()
-            .flex_shrink_0()
-            .gap_1()
-            .px_2()
-            .py(px(2.))
-            .rounded_md()
-            .border_1()
-            .border_color(border)
-            .text_xs()
-            .text_color(muted)
-            .child(crate::ui::icons::icon(AtlasIcon::Folder, 12.0, muted))
-            .child(name),
-    )
+/// The same place, whatever the case it was typed in.
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 /// If the query starts with an absolute path, split it at the last separator
-/// into (base dir, needle): "C:\dev\atl" → ("C:\dev\", "atl"). The fuzzy
+/// into (base dir, needle): "C:\dev\atl" → ("C:\dev", "atl"). The fuzzy
 /// index is then scoped to the base dir.
 fn split_query_base(query: &str) -> Option<(PathBuf, String)> {
     let q = query.trim_start();
@@ -393,19 +417,14 @@ fn split_query_base(query: &str) -> Option<(PathBuf, String)> {
     }
     let pos = q.rfind(['/', '\\'])?;
     let (base, rest) = q.split_at(pos + 1);
-    let base_trimmed = if base.len() > 1
-        && (base.ends_with('/') || base.ends_with('\\'))
-        && !base.ends_with("://")
-        && base != "/"
-    {
-        base.trim_end_matches(['/', '\\'])
-    } else {
-        base
-    };
-    Some((PathBuf::from(base_trimmed), rest.to_string()))
+    let folder = base.trim_end_matches(['/', '\\']);
+    // A root is nothing without its separator: "/", "C:\".
+    let rooted = folder.is_empty() || folder.ends_with(':');
+    let base = if rooted { base } else { folder };
+    Some((PathBuf::from(base), rest.to_string()))
 }
 
-pub(crate) fn expand_home_query(query: &str, home: &std::path::Path) -> Option<String> {
+fn expand_home_query(query: &str, home: &Path) -> Option<String> {
     let rest = if query == "~" {
         ""
     } else {
@@ -426,51 +445,47 @@ pub(crate) fn expand_home_query(query: &str, home: &std::path::Path) -> Option<S
     ))
 }
 
-fn merge_goto_entries(
-    mut local: Vec<atlas_core::search::nucleo_pool::IndexEntry>,
-    service: Vec<atlas_core::search::nucleo_pool::IndexEntry>,
-) -> Vec<atlas_core::search::nucleo_pool::IndexEntry> {
+/// What a query means as a path: a name inside `root`, or `root` itself.
+fn spelled_path(root: &Path, needle: &str) -> PathBuf {
+    match needle.trim() {
+        "" => root.to_path_buf(),
+        name => root.join(name),
+    }
+}
+
+fn merge_goto_entries(mut local: Vec<IndexEntry>, service: Vec<IndexEntry>) -> Vec<IndexEntry> {
     let mut paths = std::collections::HashSet::new();
     local.extend(service);
     local.retain(|entry| paths.insert(entry.path.clone()));
     local
 }
 
-fn goto_location_label(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
-    let path_str = path.to_string_lossy();
-    if !cfg!(windows) && path_str.contains('\\') && !path_str.contains('/') {
-        if let Some(pos) = path_str.rfind('\\') {
-            let parent_str = &path_str[..pos];
-            if let Some(home_str) = home.map(|h| h.to_string_lossy()) {
-                if parent_str.starts_with(home_str.as_ref()) {
-                    let rel = &parent_str[home_str.len()..].trim_start_matches('\\');
-                    if rel.is_empty() {
-                        return "~".to_owned();
-                    }
-                    return format!("~\\{rel}");
-                }
-            }
-            return parent_str.to_string();
-        }
-    }
-    let parent = path
+/// The folder an entry lies in, from the name of the home folder on when it is inside.
+fn goto_location_label(path: &Path, home: Option<&Path>) -> String {
+    let folder = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(path);
-    if let Some(relative) = home.and_then(|home| parent.strip_prefix(home).ok()) {
-        if relative.as_os_str().is_empty() {
-            return "~".to_owned();
-        }
-        return format!("~{}{}", std::path::MAIN_SEPARATOR, relative.display());
-    }
-    parent.to_string_lossy().into_owned()
+    let home = home.filter(|home| folder.starts_with(home));
+    home.and_then(Path::parent)
+        .and_then(|users| folder.strip_prefix(users).ok())
+        .unwrap_or(folder)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// How well a name answers, the best first: it holds what was typed, it is not buried among
+/// the files of an app, then it is or starts with it.
+fn name_rank(name: &str, needle: &str, noise: u8) -> (Reverse<u8>, u8, Reverse<u8>) {
+    let quality = filename_match_quality(name, needle);
+    (Reverse(quality.min(2)), noise, Reverse(quality))
 }
 
 /// Familiar locations break ties between equally relevant user folders. Exact
 /// names still win over a recently visited but only approximate match.
 fn goto_familiarity(
-    path: &std::path::Path,
-    current: &std::path::Path,
+    path: &Path,
+    current: &Path,
     bookmarks: &[PathBuf],
     recent: &[PathBuf],
 ) -> usize {
@@ -489,24 +504,52 @@ fn goto_familiarity(
 
 #[cfg(test)]
 mod goto_query_tests {
-    use super::{
-        expand_home_query, filename_match_quality, goto_familiarity, goto_location_label,
-        merge_goto_entries, split_query_base, GotoSnapshot,
-    };
-    use std::path::Path;
+    use super::*;
 
     #[test]
-    fn location_labels_keep_real_separators_and_omit_the_repeated_filename() {
-        let home = Path::new("C:\\Users\\finder-test");
-        let path = home.join("developer").join("git").join("OS Vida");
+    fn a_location_starts_at_the_home_folder_and_omits_the_name() {
+        let users = Path::new("disk").join("Users");
+        let home = users.join("finder-test");
+        let label = |path: PathBuf| goto_location_label(&path, Some(&home));
+        let git = Path::new("finder-test").join("developer").join("git");
+        assert_eq!(Path::new(&label(users.join(&git).join("OS Vida"))), git);
+        assert_eq!(label(home.join("pexer")), "finder-test");
+        let elsewhere = Path::new("other").join("Projects");
+        assert_eq!(Path::new(&label(elsewhere.join("egui-app"))), elsewhere);
+        assert_eq!(Path::new(&label(home.clone())), users);
+    }
+
+    #[test]
+    fn what_only_its_path_matches_comes_last_unless_it_is_all_there_is() {
+        let item = |name: &str, named: bool| {
+            let mut item = PaletteItem::new(name.to_owned(), Action::ClosePalette);
+            item.highlight.extend(named.then_some(0..1));
+            item.description_highlight.extend((!named).then_some(0..1));
+            item
+        };
+        let scattered = || PaletteItem::new("Application Shortcuts", Action::ClosePalette);
+        let names = |kinds: [Vec<PaletteItem>; 3]| {
+            kinds.map(|items| {
+                items
+                    .iter()
+                    .map(|item| item.title.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let found = vec![
+            (true, item("Projects", true)),
+            (true, item("Photos", false)),
+            (true, scattered()),
+            (false, item("prototype.py", true)),
+        ];
         assert_eq!(
-            goto_location_label(&path, Some(home)),
-            format!("~{0}developer{0}git", std::path::MAIN_SEPARATOR)
+            names(by_kind(found)),
+            [vec!["Projects"], vec!["prototype.py"], vec!["Photos"]]
         );
-        assert_eq!(goto_location_label(&home.join("pexer"), Some(home)), "~");
+        let found = vec![(true, scattered()), (false, item("notes.md", false))];
         assert_eq!(
-            goto_location_label(Path::new("D:\\Projects\\egui-app"), Some(home)),
-            "D:\\Projects"
+            names(by_kind(found)),
+            [vec!["Application Shortcuts"], vec!["notes.md"], vec![]]
         );
     }
 
@@ -533,6 +576,22 @@ mod goto_query_tests {
     }
 
     #[test]
+    fn a_typed_path_keeps_the_separator_of_its_root() {
+        for (query, base, needle) in [
+            ("C:\\Users", "C:\\", "Users"),
+            ("C:\\dev\\atl", "C:\\dev", "atl"),
+            ("/", "/", ""),
+            ("/usr/lo", "/usr", "lo"),
+        ] {
+            assert_eq!(
+                split_query_base(query),
+                Some((base.into(), needle.into())),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
     fn filename_queries_and_named_users_are_not_home_paths() {
         let home = Path::new("C:\\Users\\finder-test");
         for query in ["egui", "~someone/developer", "file~name"] {
@@ -541,100 +600,116 @@ mod goto_query_tests {
         }
     }
 
-    #[test]
-    fn published_results_and_category_order_stay_frozen_until_the_query_changes() {
-        use atlas_core::search::nucleo_pool::IndexEntry;
-        let entry = |path: &str| IndexEntry {
+    fn folder(path: &str) -> IndexEntry {
+        IndexEntry {
             path: path.into(),
             is_dir: true,
-        };
+        }
+    }
+
+    /// First path of the page, and how many it lists.
+    fn page(snapshot: &GotoSnapshot) -> Option<(&Path, usize)> {
+        let (entries, _) = snapshot.page.as_ref()?;
+        Some((&entries.first()?.path, entries.len()))
+    }
+
+    #[test]
+    fn published_results_and_category_order_stay_frozen_until_the_query_changes() {
         let root = Path::new("home");
         let mut snapshot = GotoSnapshot::default();
-        snapshot.prepare("downloads", root, false, false);
-        snapshot.publish(
-            vec![entry("home/Downloads"), entry("other/Downloads")],
-            false,
-        );
+        assert!(snapshot.prepare("downloads", root, false, false));
+        let entries = vec![folder("home/Downloads"), folder("other/Downloads")];
+        snapshot.publish((entries, false), true, false);
         for _ in 0..10 {
-            snapshot.prepare("downloads", root, false, false);
+            assert!(!snapshot.prepare("downloads", root, false, false));
             // Simulate a late source with different counts and a better score.
-            snapshot.publish(vec![entry("new/Downloads")], true);
-            let (entries, files_first) = snapshot.results.as_ref().unwrap();
-            assert_eq!(entries.len(), 2);
-            assert_eq!(entries[0].path, Path::new("home/Downloads"));
-            assert_eq!(entries[1].path, Path::new("other/Downloads"));
-            assert!(!files_first);
+            snapshot.publish((vec![folder("new/Downloads")], true), true, false);
+            assert_eq!(page(&snapshot), Some((Path::new("home/Downloads"), 2)));
+            assert!(snapshot.page.as_ref().is_some_and(|page| !page.1));
             assert!(!snapshot.is_pending());
         }
-        snapshot.prepare("download", root, false, false);
+        assert!(snapshot.prepare("download", root, false, false));
         assert!(snapshot.is_pending());
-        snapshot.publish(vec![entry("new/Downloads")], true);
-        assert_eq!(
-            snapshot.results.as_ref().unwrap().0[0].path,
-            Path::new("new/Downloads")
-        );
-        assert!(snapshot.results.as_ref().unwrap().1);
+        snapshot.publish((vec![folder("new/Downloads")], true), true, false);
+        assert_eq!(page(&snapshot), Some((Path::new("new/Downloads"), 1)));
+        assert!(snapshot.page.as_ref().is_some_and(|page| page.1));
     }
 
     #[test]
     fn previous_page_stays_visible_while_the_next_query_is_pending() {
-        use atlas_core::search::nucleo_pool::IndexEntry;
-        let entry = |path: &str| IndexEntry {
-            path: path.into(),
-            is_dir: true,
-        };
         let root = Path::new("home");
         let mut snapshot = GotoSnapshot::default();
         snapshot.prepare("dow", root, false, false);
-        assert!(snapshot.shown().is_none());
-        snapshot.publish(vec![entry("home/Downloads")], false);
+        assert!(snapshot.page.is_none());
+        snapshot.publish((vec![folder("home/Downloads")], false), true, false);
         snapshot.prepare("down", root, false, false);
         assert!(snapshot.is_pending());
-        assert_eq!(
-            snapshot.shown().unwrap().0[0].path,
-            Path::new("home/Downloads")
-        );
+        assert_eq!(page(&snapshot), Some((Path::new("home/Downloads"), 1)));
         // Typing again before an answer keeps the last published page.
         snapshot.prepare("downl", root, false, false);
-        assert_eq!(snapshot.shown().unwrap().0.len(), 1);
-        snapshot.publish(vec![entry("home/Downloads/new")], false);
-        assert_eq!(
-            snapshot.shown().unwrap().0[0].path,
-            Path::new("home/Downloads/new")
-        );
+        assert_eq!(page(&snapshot), Some((Path::new("home/Downloads"), 1)));
+        snapshot.publish((vec![folder("home/Downloads/new")], false), true, false);
+        assert_eq!(page(&snapshot), Some((Path::new("home/Downloads/new"), 1)));
         // A different scope never shows rows from another index.
         snapshot.prepare("downl", Path::new("other"), false, false);
-        assert!(snapshot.shown().is_none());
+        assert!(snapshot.page.is_none());
+    }
+
+    #[test]
+    fn a_long_search_fills_in_but_never_under_the_selection() {
+        let root = Path::new("home");
+        let mut snapshot = GotoSnapshot::default();
+        snapshot.prepare("pro", root, false, false);
+        snapshot.publish((vec![folder("home/a")], false), false, false);
+        snapshot.publish((vec![folder("home/b")], false), false, false);
+        assert!(snapshot.is_pending());
+        assert_eq!(page(&snapshot), Some((Path::new("home/b"), 1)));
+        // The user is among the rows: neither a longer nor the last page replaces them.
+        snapshot.publish((vec![folder("home/c")], false), false, true);
+        snapshot.publish((vec![folder("home/d")], false), true, true);
+        assert!(!snapshot.is_pending());
+        assert_eq!(page(&snapshot), Some((Path::new("home/b"), 1)));
     }
 
     #[test]
     fn empty_results_are_final_and_scope_or_filter_changes_start_a_new_snapshot() {
         let root = Path::new("home");
+        let other = Path::new("other");
         let mut snapshot = GotoSnapshot::default();
         snapshot.prepare("missing", root, false, false);
-        snapshot.publish(Vec::new(), false);
+        snapshot.publish(Default::default(), true, false);
         snapshot.prepare("missing", root, false, false);
         assert!(!snapshot.is_pending());
-        snapshot.prepare("missing", Path::new("other"), false, false);
-        assert!(snapshot.is_pending());
-        snapshot.publish(Vec::new(), false);
-        snapshot.prepare("missing", Path::new("other"), true, false);
-        assert!(snapshot.is_pending());
-        snapshot.publish(Vec::new(), false);
-        snapshot.prepare("missing", Path::new("other"), true, true);
-        assert!(snapshot.is_pending());
+        for (scoped, show_hidden) in [(false, false), (true, false), (true, true)] {
+            snapshot.prepare("missing", other, scoped, show_hidden);
+            assert!(snapshot.is_pending());
+            snapshot.publish(Default::default(), true, false);
+        }
+    }
+
+    #[test]
+    fn a_name_is_free_only_where_nothing_has_it_and_its_folder_exists() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (name, typed) in [
+            ("src", Typed::Folder),
+            ("Cargo.toml", Typed::File),
+            ("not there", Typed::Free),
+            ("not there/either", Typed::Nowhere),
+        ] {
+            assert_eq!(Typed::probe(&spelled_path(here, name)), typed, "{name}");
+        }
+        assert_eq!(spelled_path(here, " "), here);
+        assert!(same_path(Path::new("home/Été"), Path::new("home/été")));
     }
 
     #[test]
     fn service_matches_never_hide_a_fresh_local_folder() {
-        use atlas_core::search::nucleo_pool::IndexEntry;
-        let entry = |path: &str| IndexEntry {
-            path: path.into(),
-            is_dir: true,
-        };
         let entries = merge_goto_entries(
-            vec![entry("developer/git/pexer"), entry("developer/git/pexer")],
-            vec![entry("node_modules/duplexer"), entry("developer/git/pexer")],
+            vec![folder("developer/git/pexer"), folder("developer/git/pexer")],
+            vec![
+                folder("node_modules/duplexer"),
+                folder("developer/git/pexer"),
+            ],
         );
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].path, Path::new("developer/git/pexer"));
@@ -654,6 +729,12 @@ mod goto_query_tests {
                 > filename_match_quality("registry_utils", "egui")
         );
         assert_eq!(filename_match_quality("Egui", "egui"), 4);
+        // The report of the open folder, not a folder of some installer.
+        let report = name_rank("Rapport annuel.pdf", "rapp", 0);
+        assert!(report < name_rank("vs_bootstrapper_d15", "rapp", 1));
+        assert!(report < name_rank("Mes rapports", "rapp", 0));
+        assert_eq!(report, name_rank("Rapports", "rapp", 0));
+        assert_eq!(filename_match_quality("Présentation.pptx", "present"), 3);
         assert_eq!(filename_match_quality("egui", "Egui"), 1);
     }
 
@@ -683,33 +764,11 @@ mod goto_query_tests {
     }
 }
 
-/// Wrap `items` in one titled section, or no sections when empty (so the panel
-/// shows its empty placeholder instead of a lone header).
-fn section_or_empty(
-    id: &'static str,
-    icon: AtlasIcon,
-    title: impl Into<gpui::SharedString>,
-    items: Vec<PaletteItem>,
-) -> Vec<PaletteSection> {
-    if items.is_empty() {
-        Vec::new()
-    } else {
-        vec![PaletteSection {
-            id,
-            icon: Some(icon),
-            title: Some(title.into()),
-            collapsible: true,
-            items,
-        }]
-    }
-}
-
 /// One remappable command as listed by the settings shortcut editor.
 pub(crate) struct ShortcutCommand {
     pub id: &'static str,
-    pub title: gpui::SharedString,
-    pub group: gpui::SharedString,
-    pub icon: AtlasIcon,
+    pub title: SharedString,
+    pub group: SharedString,
     pub keywords: String,
 }
 
@@ -717,17 +776,13 @@ impl App {
     /// Every remappable command, titled like the palette shows it. Commands
     /// the palette doesn't list (cursor movement…) get a title from their id.
     pub(crate) fn shortcut_commands(&self, cx: &gpui::App) -> Vec<ShortcutCommand> {
-        let mut titled: std::collections::HashMap<
-            String,
-            (gpui::SharedString, gpui::SharedString, AtlasIcon, String),
-        > = std::collections::HashMap::new();
-        for (_, group, _, commands) in self.command_groups(cx) {
+        let mut titled = std::collections::HashMap::new();
+        for (_, group, commands) in self.command_groups(self.state.selected_paths(), cx) {
             for command in commands {
                 titled.entry(command.id.clone()).or_insert_with(|| {
                     (
-                        command.title.clone().into(),
+                        SharedString::from(command.title.clone()),
                         group.clone(),
-                        command.icon,
                         command.aliases.join(" "),
                     )
                 });
@@ -737,11 +792,10 @@ impl App {
             .iter()
             .filter(|meta| meta.remappable)
             .map(|meta| match titled.remove(meta.id) {
-                Some((title, group, icon, keywords)) => ShortcutCommand {
+                Some((title, group, keywords)) => ShortcutCommand {
                     id: meta.id,
                     title,
                     group,
-                    icon,
                     keywords,
                 },
                 None => {
@@ -758,7 +812,6 @@ impl App {
                         id: meta.id,
                         title: name.into(),
                         group: group.into(),
-                        icon: AtlasIcon::Command,
                         keywords: meta.id.to_string(),
                     }
                 }
@@ -769,550 +822,648 @@ impl App {
     pub(crate) fn shortcut_conflict_message(&self, cx: &gpui::App) -> Option<String> {
         let id = self.command_shortcut_conflict.as_ref()?;
         let title = self
-            .command_groups(cx)
+            .command_groups(self.state.selected_paths(), cx)
             .into_iter()
-            .flat_map(|(_, _, _, commands)| commands)
+            .flat_map(|(_, _, commands)| commands)
             .find(|command| command.id == *id)
             .map_or_else(|| id.clone(), |command| command.title);
         Some(rust_i18n::t!("shortcut_conflict", command = title).to_string())
     }
 
-    /// Goto bar: fuzzy folder/file navigation. Empty query → sidebar-like home
-    /// sections (Recientes/Almacenamiento/Marcadores/Lugares); content mode →
-    /// files whose contents matched the background grep; otherwise the
-    /// streaming nucleo index, optionally scoped to a folder when the query
-    /// starts with an absolute path ("C:\dev\" + needle).
-    pub(crate) fn goto_spec(&mut self, cx: &mut Context<Self>) -> PaletteSpec {
-        let focused_tile = self.state.focused_tile;
-        let pane = self
-            .state
-            .find_tabs_container(focused_tile)
+    /// The tabs a palette opens things among.
+    pub(super) fn focused_tabs(&self) -> PaneId {
+        let focused = self.state.focused_tile;
+        self.state
+            .find_tabs_container(focused)
             .or_else(|| self.state.find_any_tabs_container())
-            .unwrap_or(focused_tile);
-        let content_mode = self.state.profiles.active().search_in_content;
-        let query = self.state.overlay.goto_state.query.clone();
-        let trimmed = query.trim();
+            .unwrap_or(focused)
+    }
+
+    /// File search. Before anything is typed: the folders visited last. Then the files and
+    /// folders with a matching name or, in contents mode, the files that contain the query.
+    pub(crate) fn goto_spec(&mut self, cx: &mut Context<Self>) -> PaletteSpec {
+        let contents = self.state.profiles.active().search_in_content;
+        let query = self.state.overlay.goto_state.query.trim().to_owned();
         if self
             .goto_service_inflight
             .as_deref()
-            .is_some_and(|inflight| inflight != trimmed || content_mode)
+            .is_some_and(|inflight| inflight != query || contents)
         {
             self.goto_service_generation
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.goto_service_inflight = None;
         }
 
-        let mut search_prefix: Option<gpui::AnyElement> = None;
-        let mut sections = if trimmed.is_empty() {
+        let mut spec = PaletteSpec::new("goto-bar", PaletteKind::Goto, Vec::new());
+        spec.contents = Some(contents);
+        if contents || query.is_empty() {
             self.goto_snapshot = Default::default();
-            self.goto_home_sections(focused_tile, pane)
-        } else if content_mode {
-            self.goto_snapshot = Default::default();
-            // Files whose *contents* matched the latest grep.
-            let items: Vec<PaletteItem> = self
+        }
+        if query.is_empty() {
+            let current = self.goto_default_root();
+            let items = self
+                .recent_folders()
+                .into_iter()
+                .rev()
+                .filter(|folder| *folder != current)
+                .take(GOTO_RECENT_LIMIT)
+                .map(|folder| self.goto_item(folder_name(&folder), folder, true, ""))
+                .collect();
+            let title = rust_i18n::t!("palette_sec_recent");
+            spec.sections.push(section("recent", Some(title), items));
+            spec.empty_text = None;
+        } else if contents {
+            let found: Vec<_> = self
                 .content_results
                 .iter()
                 .take(GOTO_LIMIT)
-                .map(|p| {
-                    let name = p.file_name().map_or_else(
-                        || p.to_string_lossy().into_owned(),
-                        |n| n.to_string_lossy().into_owned(),
-                    );
-                    goto_entry(
-                        name,
-                        p.clone(),
-                        AtlasIcon::TextFile,
-                        false,
-                        focused_tile,
-                        pane,
-                    )
-                })
+                .cloned()
                 .collect();
-            section_or_empty(
-                "content",
-                AtlasIcon::TextFile,
-                rust_i18n::t!("palette_sec_content"),
-                items,
-            )
+            let items = found
+                .into_iter()
+                .map(|path| self.goto_item(display_name(&path), path, false, ""))
+                .collect();
+            spec.sections.push(section("contents", None, items));
+            if self.content_results_gen != self.content_gen {
+                spec.empty_text = Some(rust_i18n::t!("palette_searching").into());
+            }
         } else {
-            // Scoped fuzzy: an absolute-path prefix moves the index root into
-            // that folder (relative-path haystacks, files included) and
-            // matches the remainder inside it.
-            let scoped = split_query_base(trimmed);
-            let (root, needle) = scoped
-                .clone()
-                .unwrap_or_else(|| (self.goto_default_root(), trimmed.to_string()));
-            self.goto_snapshot.prepare(
-                trimmed,
-                &root,
-                scoped.is_some(),
-                self.state.settings.show_hidden,
-            );
-            let current_root = self.goto_default_root();
-            let recent = self.recent_folders();
-            let bookmarks: Vec<_> = self
-                .state
-                .profiles
-                .active()
-                .bookmarks
-                .iter()
-                .map(|bookmark| bookmark.path.clone())
-                .collect();
-            if let Some((base, _)) = &scoped {
-                search_prefix = Some(goto_scope_pill(base, cx));
-            }
+            self.goto_names(&query, &mut spec, cx);
+        }
+        spec.sections.retain(|section| !section.items.is_empty());
+        spec
+    }
 
-            let service_entries = if scoped.is_none() {
-                if let Some((cached_query, items, complete)) = &self.goto_service_cache {
-                    if cached_query == trimmed {
-                        Some((items.as_ref().clone(), *complete))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            if self.state.overlay.show_goto_bar
-                && scoped.is_none()
-                && self.goto_snapshot.is_pending()
-                && service_entries.is_none()
-                && self.goto_service_inflight.as_deref() != Some(trimmed)
-                && self.goto_service_failed.as_deref() != Some(trimmed)
-            {
-                let gen = self
-                    .goto_service_generation
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                    + 1;
-                self.goto_service_inflight = Some(trimmed.to_string());
-                let query_str = trimmed.to_string();
-                let tx = self.tx.clone();
-                let gen_arc = self.goto_service_generation.clone();
-                self.rt.spawn(async move {
-                    let mut req = atlas_core::search::SearchQuery::text(&query_str);
-                    req.generation = gen;
-                    req.limit = GOTO_SECTION_LIMIT;
-                    req.interactive = true;
-                    let request_generation = gen_arc.clone();
-                    let response = tokio::task::spawn_blocking(move || {
-                        // Check again when the blocking worker starts so
-                        // superseded keystrokes never queue service I/O.
-                        if request_generation.load(std::sync::atomic::Ordering::SeqCst) != gen {
-                            return Err(std::io::Error::other("superseded goto query"));
-                        }
-                        let backend = atlas_core::search::WindowsServiceBackend::new();
-                        let mut request = req;
-                        request.filters.categories =
-                            vec![atlas_core::search::SearchCategory::Folder];
-                        let folders = backend.request(
-                            &atlas_core::search::ServiceRequest::Search(request.clone()),
-                        )?;
-                        if request_generation.load(std::sync::atomic::Ordering::SeqCst) != gen {
-                            return Err(std::io::Error::other("superseded goto query"));
-                        }
-                        request.filters.categories = vec![atlas_core::search::SearchCategory::File];
-                        let files = backend
-                            .request(&atlas_core::search::ServiceRequest::Search(request))?;
-                        let response = match (folders, files) {
-                            (
-                                atlas_core::search::ServiceResponse::Search(mut folders),
-                                atlas_core::search::ServiceResponse::Search(files),
-                            ) => {
-                                folders.complete &= files.complete;
-                                folders.results.extend(files.results);
-                                atlas_core::search::ServiceResponse::Search(folders)
-                            }
-                            (atlas_core::search::ServiceResponse::Error(error), _)
-                            | (_, atlas_core::search::ServiceResponse::Error(error)) => {
-                                atlas_core::search::ServiceResponse::Error(error)
-                            }
-                            _ => return Err(std::io::Error::other("unexpected search response")),
-                        };
-                        match response {
-                            atlas_core::search::ServiceResponse::Search(batch) => {
-                                // Validate the small persisted page on the
-                                // blocking worker, alongside the pipe I/O.
-                                let results = batch
-                                    .results
-                                    .into_iter()
-                                    .filter_map(|r| {
-                                        let metadata = std::fs::metadata(&r.path).ok()?;
-                                        Some((r.path, metadata.is_dir()))
-                                    })
-                                    .collect();
-                                Ok((results, batch.complete))
-                            }
-                            _ => Err(std::io::Error::other("goto search failed")),
-                        }
-                    })
-                    .await;
-                    if gen_arc.load(std::sync::atomic::Ordering::SeqCst) != gen {
-                        return;
-                    }
-                    match response {
-                        Ok(Ok((results, complete))) => {
-                            let _ = tx.send(atlas_model::app_state::BgResult::GotoServiceResults {
-                                gen,
-                                query: query_str.clone(),
-                                results,
-                                complete,
-                            });
-                        }
-                        _ => {
-                            let _ = tx.send(atlas_model::app_state::BgResult::GotoServiceFailed {
-                                gen,
-                                query: query_str,
-                            });
-                        }
-                    }
-                });
-            }
-
-            // A persisted service index can miss newer folders that the live
-            // local walk already found. Keep both sources, with one row per path.
-            self.ensure_goto_index(root.clone(), scoped.is_some());
-            if self.goto_snapshot.is_pending() {
-                self.nucleo
-                    .set_pattern(&atlas_core::search::navigation::normalized_name(
-                        &needle, true,
-                    ));
-                self.nucleo.tick();
-                // Publish both sources together. Showing a provisional local page
-                // first would still reorder the rows when the service page arrives.
-                // A new scoped index, a failed service query, or an empty service
-                // reply cannot answer the query on its own: wait for the local walk
-                // and matcher to finish so newly created or unindexed folders still
-                // appear, including the empty-directory case.
-                let service_has_matches = service_entries
-                    .as_ref()
-                    .is_some_and(|(items, _)| !items.is_empty());
-                let local_ready = if scoped.is_some() || !service_has_matches {
-                    self.nucleo.is_complete()
-                } else {
-                    !self.nucleo.is_pending()
-                };
-                if local_ready && self.goto_service_inflight.is_none() {
-                    let mut entries = merge_goto_entries(
-                        self.nucleo.results(GOTO_LIMIT),
-                        service_entries.map_or_else(Vec::new, |(items, _)| items),
-                    );
-                    let preference_root = scoped.as_ref().map(|(base, _)| base.as_path());
-                    let relative_path = |path: &PathBuf| {
-                        preference_root
-                            .and_then(|base| path.strip_prefix(base).ok())
-                            .unwrap_or(path.as_path())
-                            .to_path_buf()
-                    };
-                    entries.retain(|entry| {
-                        let noise = path_noise(&relative_path(&entry.path), &needle);
-                        (scoped.is_some() || noise < 3)
-                            && (self.state.settings.show_hidden || noise < 2)
-                    });
-                    let noise: Vec<_> = entries
-                        .iter()
-                        .map(|entry| path_noise(&relative_path(&entry.path), &needle))
-                        .collect();
-                    let familiarity: Vec<_> = entries
-                        .iter()
-                        .map(|entry| {
-                            goto_familiarity(&entry.path, &current_root, &bookmarks, &recent)
-                        })
-                        .collect();
-
-                    // Name-first re-rank: nucleo scored the whole (relative) path, so
-                    // a strong match buried in a parent segment can outrank a weak one
-                    // in the file name. Entries whose *name* matches the needle come
-                    // first (best name score wins); pure path matches keep their
-                    // nucleo order after them.
-                    let names: Vec<String> = entries
-                        .iter()
-                        .map(|e| {
-                            e.path.file_name().map_or_else(
-                                || e.path.to_string_lossy().into_owned(),
-                                |n| n.to_string_lossy().into_owned(),
-                            )
-                        })
-                        .collect();
-                    let name_scores = self
-                        .fuzzy_scorer
-                        .scores(&needle, names.iter().map(String::as_str));
-                    // Multi-word queries ("emi pers") match successive path
-                    // segments; a complete in-order match outranks scattered ones.
-                    let segment_scores: Vec<Option<u32>> =
-                        if needle.split_whitespace().nth(1).is_some() {
-                            entries
-                                .iter()
-                                .map(|e| {
-                                    let m = match_path_tokens(
-                                        &needle,
-                                        &relative_path(&e.path).to_string_lossy(),
-                                    );
-                                    m.complete.then_some(m.score)
-                                })
-                                .collect()
-                        } else {
-                            vec![None; entries.len()]
-                        };
-                    let mut order: Vec<usize> = (0..entries.len()).collect();
-                    order.sort_by(|&a, &b| {
-                        segment_scores[b]
-                            .cmp(&segment_scores[a])
-                            .then_with(|| {
-                                filename_match_quality(&names[b], &needle)
-                                    .min(2)
-                                    .cmp(&filename_match_quality(&names[a], &needle).min(2))
-                            })
-                            .then_with(|| noise[a].cmp(&noise[b]))
-                            .then_with(|| {
-                                filename_match_quality(&names[b], &needle)
-                                    .cmp(&filename_match_quality(&names[a], &needle))
-                            })
-                            .then_with(|| familiarity[a].cmp(&familiarity[b]))
-                            .then_with(|| match (name_scores[a], name_scores[b]) {
-                                (Some(x), Some(y)) => y.cmp(&x),
-                                (Some(_), None) => std::cmp::Ordering::Less,
-                                (None, Some(_)) => std::cmp::Ordering::Greater,
-                                (None, None) => std::cmp::Ordering::Equal,
-                            })
-                            .then_with(|| {
-                                entries[a]
-                                    .path
-                                    .components()
-                                    .count()
-                                    .cmp(&entries[b].path.components().count())
-                            })
-                            .then_with(|| entries[a].path.cmp(&entries[b].path))
-                    });
-
-                    // Only a literal exact file match earns priority over the
-                    // folders section. This order is frozen with the entries.
-                    let files_first = order.first().is_some_and(|&i| {
-                        !entries[i].is_dir && filename_match_quality(&names[i], &needle) == 4
-                    });
-                    let ranked = order.into_iter().map(|idx| entries[idx].clone()).collect();
-                    self.goto_snapshot.publish(ranked, files_first);
-                }
-            }
-            let (entries, files_first) = self.goto_snapshot.shown().cloned().unwrap_or_default();
-
-            // Each category capped — and the matched characters of the name
-            // tinted for scanability.
-            let mut folders: Vec<PaletteItem> = Vec::new();
-            let mut files: Vec<PaletteItem> = Vec::new();
-            for entry in &entries {
-                let bucket = if entry.is_dir {
-                    &mut folders
-                } else {
-                    &mut files
-                };
-                if bucket.len() >= GOTO_SECTION_LIMIT {
-                    if folders.len() >= GOTO_SECTION_LIMIT && files.len() >= GOTO_SECTION_LIMIT {
-                        break;
-                    }
-                    continue;
-                }
-                let mut item = goto_index_item(entry.clone(), focused_tile, pane);
-                item.highlight = self.fuzzy_scorer.match_ranges(&needle, &item.title);
-                if item.highlight.is_none() {
-                    item.highlight = Some(match_path_tokens(&needle, &item.title).ranges);
-                }
-                if let Some(desc) = &item.description {
-                    item.description_highlight = Some(match_path_tokens(&needle, desc).ranges);
-                }
-                bucket.push(item);
-            }
-            let direct_path = dirs::home_dir()
-                .and_then(|h| expand_home_query(trimmed, &h))
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(trimmed));
-            let direct_exists = direct_path.exists();
-            if direct_exists && !entries.iter().any(|e| e.path == direct_path) {
-                let is_dir = direct_path.is_dir();
-                let direct_item = goto_item(direct_path.clone(), focused_tile, pane);
-                if is_dir {
-                    folders.insert(0, direct_item);
-                } else {
-                    files.insert(0, direct_item);
-                }
-            }
-
-            let dirs_sec = section_or_empty(
-                "dirs",
-                AtlasIcon::Folder,
-                rust_i18n::t!("palette_sec_folders"),
-                folders,
-            );
-            let files_sec = section_or_empty(
-                "files",
-                AtlasIcon::File,
-                rust_i18n::t!("palette_sec_files"),
-                files,
-            );
-            let mut sections = Vec::new();
-            if files_first {
-                sections.extend(files_sec);
-                sections.extend(dirs_sec);
-            } else {
-                sections.extend(dirs_sec);
-                sections.extend(files_sec);
-            }
-
-            let clean_name = needle.trim();
-            // Offered only once results settle; before that it would sit alone
-            // at the top and get pushed down when the matches arrive.
-            if !direct_exists && !clean_name.is_empty() && !self.goto_snapshot.is_pending() {
-                let mut create_folder_item = PaletteItem::new(
-                    rust_i18n::t!("palette_create_folder", name = clean_name),
-                    Action::CreateFolder {
-                        parent: root.clone(),
-                        name: clean_name.to_string(),
-                    },
-                );
-                create_folder_item.icon = Some(AtlasIcon::Folder);
-                create_folder_item.description =
-                    Some(goto_location_label(&root, dirs::home_dir().as_deref()).into());
-
-                let mut create_file_item = PaletteItem::new(
-                    rust_i18n::t!("palette_create_file", name = clean_name),
-                    Action::CreateFile {
-                        parent: root.clone(),
-                        name: clean_name.to_string(),
-                    },
-                );
-                create_file_item.icon = Some(AtlasIcon::File);
-                create_file_item.description =
-                    Some(goto_location_label(&root, dirs::home_dir().as_deref()).into());
-
-                sections.extend(section_or_empty(
-                    "create",
-                    AtlasIcon::Plus,
-                    rust_i18n::t!("palette_sec_create"),
-                    vec![create_folder_item, create_file_item],
-                ));
-            }
-
-            sections
-        };
-
-        if !content_mode && !trimmed.is_empty() && split_query_base(trimmed).is_none() {
-            let mut semantic = Vec::new();
-            for (icon, label, path, keywords) in [
-                (
-                    AtlasIcon::TextFile,
-                    rust_i18n::t!("palette_places_documents"),
-                    dirs::document_dir(),
-                    "pdf paper docs informe text",
-                ),
-                (
-                    AtlasIcon::Image,
-                    rust_i18n::t!("palette_places_pictures"),
-                    dirs::picture_dir(),
-                    "photos pics capturas wallpaper img",
-                ),
-                (
-                    AtlasIcon::Music,
-                    rust_i18n::t!("palette_places_music"),
-                    dirs::audio_dir(),
-                    "sound audio mp3 flac wav",
-                ),
-                (
-                    AtlasIcon::Download,
-                    rust_i18n::t!("palette_places_downloads"),
-                    dirs::download_dir(),
-                    "installer setup torrent pkg",
-                ),
-            ] {
-                if let Some(path) = path.filter(|_| {
-                    self.fuzzy_scorer
-                        .scores(trimmed, keywords.split_whitespace())
-                        .iter()
-                        .any(Option::is_some)
-                }) {
-                    semantic.push(goto_entry(
-                        label.to_string(),
-                        path,
-                        icon,
-                        true,
-                        focused_tile,
-                        pane,
-                    ));
-                }
-            }
-            if self
-                .fuzzy_scorer
-                .scores(
-                    trimmed,
-                    ["root", "pc", "disks", "discos", "volumes", "equipo"],
-                )
-                .iter()
-                .any(Option::is_some)
-            {
-                semantic.extend(
-                    atlas_core::fs::mounts::list_drives()
-                        .into_iter()
-                        .map(|drive| {
-                            let icon = crate::ui::sidebar::drive_icon(&drive);
-                            goto_entry(
-                                drive.label,
-                                drive.mount_point,
-                                icon,
-                                true,
-                                focused_tile,
-                                pane,
-                            )
-                        }),
-                );
-            }
-            let mut places = section_or_empty(
-                "semantic-places",
-                AtlasIcon::House,
-                rust_i18n::t!("palette_sec_places"),
-                semantic,
-            );
-            places.append(&mut sections);
-            sections = places;
+    /// Files and folders by name: around the folder in front, or inside the one an absolute
+    /// path leads to ("C:\dev\" + needle).
+    fn goto_names(&mut self, query: &str, spec: &mut PaletteSpec, cx: &mut Context<Self>) {
+        let (root, needle, scoped) = self.goto_scope(query);
+        let spelled = spelled_path(&root, &needle);
+        if self
+            .goto_snapshot
+            .prepare(query, &root, scoped, self.state.settings.show_hidden)
+        {
+            self.probe_spelled_path(spelled.clone(), cx);
+            // Only this view has seen the keystroke; the matcher is driven by the app's loop.
+            crate::ui_wake::wake();
         }
 
-        PaletteSpec {
-            id: "goto-bar",
-            kind: PaletteKind::Goto,
-            sections,
-            search_prefix,
-            search_buttons: vec![self.content_toggle_pill(content_mode, cx)],
-            footer: FooterSpec::Hints(vec![
-                FooterHint {
-                    keys: vec![ShortcutHint::Label("Enter".into())],
-                    label: rust_i18n::t!("palette_footer_use").into(),
-                },
-                FooterHint {
-                    keys: vec![ShortcutHint::Label(if cfg!(target_os = "macos") {
-                        "⌘↵".into()
-                    } else {
-                        "Ctrl+↵".into()
-                    })],
-                    label: rust_i18n::t!("palette_footer_split").into(),
-                },
-                FooterHint {
-                    keys: vec![ShortcutHint::Label("Shift+↵".into())],
-                    label: rust_i18n::t!("palette_footer_window").into(),
-                },
-                FooterHint {
-                    keys: vec![ShortcutHint::Label("Tab".into())],
-                    label: rust_i18n::t!("palette_footer_expand").into(),
-                },
-                FooterHint {
-                    keys: vec![ShortcutHint::Label("Esc".into())],
-                    label: rust_i18n::t!("palette_footer_close").into(),
-                },
-            ]),
-            empty_text: if !content_mode && !trimmed.is_empty() && self.goto_snapshot.is_pending() {
-                rust_i18n::t!("palette_searching").into()
+        let service = self
+            .goto_service_cache
+            .as_ref()
+            .filter(|(cached, ..)| !scoped && cached == query)
+            .map(|(_, entries, _)| entries.clone());
+        if self.state.overlay.show_goto_bar
+            && !scoped
+            && self.goto_snapshot.is_pending()
+            && service.is_none()
+            && self.goto_service_inflight.as_deref() != Some(query)
+            && self.goto_service_failed.as_deref() != Some(query)
+        {
+            self.request_goto_service(query);
+        }
+
+        // A persisted service index can miss newer folders that the live
+        // local walk already found. Keep both sources, with one row per path.
+        self.ensure_goto_index(root.clone(), scoped);
+        if self.goto_snapshot.is_pending() {
+            self.nucleo.set_pattern(&normalized_name(&needle, true));
+            self.nucleo.tick();
+            // A new scoped index, a failed service query, or an empty service
+            // reply cannot answer the query on its own: wait for the local walk
+            // and matcher to finish so newly created or unindexed folders still
+            // appear, including the empty-directory case.
+            let local_ready = if service.as_ref().is_some_and(|entries| !entries.is_empty()) {
+                !self.nucleo.is_pending()
             } else {
-                rust_i18n::t!("palette_no_results").into()
-            },
+                self.nucleo.is_complete()
+            };
+            let complete = local_ready && self.goto_service_inflight.is_none();
+            if complete || (self.goto_snapshot.is_overdue() && !self.nucleo.is_pending()) {
+                let entries = merge_goto_entries(
+                    self.nucleo.results(GOTO_LIMIT),
+                    service.map_or_else(Vec::new, |entries| entries.to_vec()),
+                );
+                let page = self.rank_goto(entries, &needle, scoped.then_some(root.as_path()));
+                let choosing = !matches!(
+                    self.state.overlay.goto_state.selected_idx,
+                    0 | INITIAL_SELECTION
+                );
+                self.goto_snapshot.publish(page, complete, choosing);
+            }
+        }
+
+        let page = self.goto_snapshot.page.clone();
+        if self.goto_snapshot.answer == Answer::Awaited {
+            spec.waiting = true;
+            spec.live = page.is_some_and(|(entries, _)| !entries.is_empty());
+            return;
+        }
+        let (mut entries, mut files_first) = page.unwrap_or_default();
+
+        // What the query spells out comes first, and once.
+        let typed = self.goto_snapshot.typed;
+        let exists = matches!(typed, Typed::File | Typed::Folder);
+        if exists {
+            let listed = entries
+                .iter()
+                .position(|entry| same_path(&entry.path, &spelled));
+            let entry = listed.map_or_else(
+                || IndexEntry {
+                    path: spelled.clone(),
+                    is_dir: typed == Typed::Folder,
+                },
+                |at| entries.remove(at),
+            );
+            files_first = !entry.is_dir;
+            entries.insert(0, entry);
+        }
+        let (places, named) = if scoped {
+            (Vec::new(), false)
+        } else {
+            self.goto_places(&needle)
+        };
+        entries.retain(|entry| !places.iter().any(|(path, _)| same_path(path, &entry.path)));
+
+        let items = entries.into_iter().map(|entry| {
+            let name = display_name(&entry.path);
+            let item = self.goto_item(name, entry.path, entry.is_dir, &needle);
+            (entry.is_dir, item)
+        });
+        let [folders, files, others] = by_kind(items.collect());
+        let title = rust_i18n::t!("palette_sec_folders");
+        spec.sections.push(section("dirs", Some(title), folders));
+        let title = rust_i18n::t!("palette_sec_files");
+        let at = usize::from(!files_first);
+        spec.sections
+            .insert(at, section("files", Some(title), files));
+        let title = rust_i18n::t!("palette_sec_others");
+        spec.sections.push(section("others", Some(title), others));
+        let at = match (named, exists) {
+            (true, false) => 0,
+            (true, true) => 1,
+            // Only a related word leads there.
+            (false, _) => spec.sections.len(),
+        };
+        let title = rust_i18n::t!("palette_sec_places");
+        let places = places.into_iter().map(|(_, item)| item).collect();
+        spec.sections
+            .insert(at, section("places", Some(title), places));
+
+        // Offered only once results settle; before that it would sit alone
+        // at the top and get pushed down when the matches arrive.
+        let name = needle.trim();
+        if typed == Typed::Free && !self.goto_snapshot.is_pending() && !name.is_empty() {
+            let place = goto_location_label(&spelled, dirs::home_dir().as_deref());
+            let create = |title: std::borrow::Cow<'static, str>, action, is_dir| {
+                let mut item = PaletteItem::new(title, action);
+                item.file_icon = Some(Self::file_icon_ref_for_path(spelled.clone(), is_dir));
+                item.description = Some(place.clone().into());
+                item
+            };
+            let (parent, name) = (root, name.to_owned());
+            let items = vec![
+                create(
+                    rust_i18n::t!("palette_create_folder", name = name),
+                    Action::CreateFolder {
+                        parent: parent.clone(),
+                        name: name.clone(),
+                    },
+                    true,
+                ),
+                create(
+                    rust_i18n::t!("palette_create_file", name = name),
+                    Action::CreateFile { parent, name },
+                    false,
+                ),
+            ];
+            let title = rust_i18n::t!("palette_sec_create");
+            spec.sections.push(section("create", Some(title), items));
+        }
+
+        if self.goto_snapshot.is_pending() {
+            spec.empty_text = Some(rust_i18n::t!("palette_searching").into());
+        }
+        // Whether the name is free decides what there is to list.
+        spec.waiting =
+            typed == Typed::Unknown && spec.sections.iter().all(|section| section.items.is_empty());
+        spec.live = !spec.waiting;
+    }
+
+    /// Asks the Windows search service for its best folders and files, on a worker.
+    fn request_goto_service(&mut self, query: &str) {
+        let gen = self
+            .goto_service_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.goto_service_inflight = Some(query.to_string());
+        let query_str = query.to_string();
+        let tx = self.tx.clone();
+        let gen_arc = self.goto_service_generation.clone();
+        self.rt.spawn(async move {
+            let mut req = atlas_core::search::SearchQuery::text(&query_str);
+            req.generation = gen;
+            req.limit = GOTO_SECTION_LIMIT;
+            req.interactive = true;
+            let request_generation = gen_arc.clone();
+            let response = tokio::task::spawn_blocking(move || {
+                // Check again when the blocking worker starts so
+                // superseded keystrokes never queue service I/O.
+                if request_generation.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                    return Err(std::io::Error::other("superseded goto query"));
+                }
+                let backend = atlas_core::search::WindowsServiceBackend::new();
+                let mut request = req;
+                request.filters.categories = vec![atlas_core::search::SearchCategory::Folder];
+                let folders = backend
+                    .request(&atlas_core::search::ServiceRequest::Search(request.clone()))?;
+                if request_generation.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                    return Err(std::io::Error::other("superseded goto query"));
+                }
+                request.filters.categories = vec![atlas_core::search::SearchCategory::File];
+                let files =
+                    backend.request(&atlas_core::search::ServiceRequest::Search(request))?;
+                let response = match (folders, files) {
+                    (
+                        atlas_core::search::ServiceResponse::Search(mut folders),
+                        atlas_core::search::ServiceResponse::Search(files),
+                    ) => {
+                        folders.complete &= files.complete;
+                        folders.results.extend(files.results);
+                        atlas_core::search::ServiceResponse::Search(folders)
+                    }
+                    (atlas_core::search::ServiceResponse::Error(error), _)
+                    | (_, atlas_core::search::ServiceResponse::Error(error)) => {
+                        atlas_core::search::ServiceResponse::Error(error)
+                    }
+                    _ => return Err(std::io::Error::other("unexpected search response")),
+                };
+                match response {
+                    atlas_core::search::ServiceResponse::Search(batch) => {
+                        // Validate the small persisted page on the
+                        // blocking worker, alongside the pipe I/O.
+                        let results = batch
+                            .results
+                            .into_iter()
+                            .filter_map(|r| {
+                                let metadata = std::fs::metadata(&r.path).ok()?;
+                                Some((r.path, metadata.is_dir()))
+                            })
+                            .collect();
+                        Ok((results, batch.complete))
+                    }
+                    _ => Err(std::io::Error::other("goto search failed")),
+                }
+            })
+            .await;
+            if gen_arc.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                return;
+            }
+            match response {
+                Ok(Ok((results, complete))) => {
+                    let _ = tx.send(atlas_model::app_state::BgResult::GotoServiceResults {
+                        gen,
+                        query: query_str.clone(),
+                        results,
+                        complete,
+                    });
+                }
+                _ => {
+                    let _ = tx.send(atlas_model::app_state::BgResult::GotoServiceFailed {
+                        gen,
+                        query: query_str,
+                    });
+                }
+            }
+        });
+    }
+
+    /// Best entry first, and whether that puts the files before the folders. `base` is the
+    /// folder an absolute query looks in.
+    fn rank_goto(
+        &mut self,
+        mut entries: Vec<IndexEntry>,
+        needle: &str,
+        base: Option<&Path>,
+    ) -> GotoPage {
+        let current_root = self.goto_default_root();
+        let recent = self.recent_folders();
+        let bookmarks: Vec<_> = self
+            .state
+            .profiles
+            .active()
+            .bookmarks
+            .iter()
+            .map(|bookmark| bookmark.path.clone())
+            .collect();
+        let relative_path = |path: &PathBuf| {
+            base.and_then(|base| path.strip_prefix(base).ok())
+                .unwrap_or(path.as_path())
+                .to_path_buf()
+        };
+        entries.retain(|entry| {
+            let noise = path_noise(&relative_path(&entry.path), needle);
+            (base.is_some() || noise < 3) && (self.state.settings.show_hidden || noise < 2)
+        });
+        let noise: Vec<_> = entries
+            .iter()
+            .map(|entry| path_noise(&relative_path(&entry.path), needle))
+            .collect();
+        let familiarity: Vec<_> = entries
+            .iter()
+            .map(|entry| goto_familiarity(&entry.path, &current_root, &bookmarks, &recent))
+            .collect();
+
+        // Name-first re-rank: nucleo scored the whole (relative) path, so
+        // a strong match buried in a parent segment can outrank a weak one
+        // in the file name. Entries whose *name* matches the needle come
+        // first (best name score wins); pure path matches keep their
+        // nucleo order after them.
+        let names: Vec<String> = entries
+            .iter()
+            .map(|entry| display_name(&entry.path))
+            .collect();
+        let name_scores = self
+            .fuzzy_scorer
+            .scores(needle, names.iter().map(String::as_str));
+        // Multi-word queries ("emi pers") match successive path
+        // segments; a complete in-order match outranks scattered ones.
+        let segment_scores: Vec<Option<u32>> = if needle.split_whitespace().nth(1).is_some() {
+            entries
+                .iter()
+                .map(|e| {
+                    let m = match_path_tokens(needle, &relative_path(&e.path).to_string_lossy());
+                    m.complete.then_some(m.score)
+                })
+                .collect()
+        } else {
+            vec![None; entries.len()]
+        };
+        let answers: Vec<_> = (0..entries.len())
+            .map(|i| {
+                (
+                    Reverse(segment_scores[i]),
+                    name_rank(&names[i], needle, noise[i]),
+                )
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        order.sort_by(|&a, &b| {
+            answers[a]
+                .cmp(&answers[b])
+                .then_with(|| familiarity[a].cmp(&familiarity[b]))
+                .then_with(|| match (name_scores[a], name_scores[b]) {
+                    (Some(x), Some(y)) => y.cmp(&x),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                })
+                .then_with(|| {
+                    entries[a]
+                        .path
+                        .components()
+                        .count()
+                        .cmp(&entries[b].path.components().count())
+                })
+                .then_with(|| entries[a].path.cmp(&entries[b].path))
+        });
+
+        // Files go above the folders only when one of them answers better than any folder.
+        // This order is frozen with the entries.
+        let best = |is_dir| order.iter().find(|&&i| entries[i].is_dir == is_dir);
+        let files_first = match (best(false), best(true)) {
+            (Some(&file), Some(&folder)) => answers[file] < answers[folder],
+            (file, _) => file.is_some(),
+        };
+        let ranked = order.into_iter().map(|idx| entries[idx].clone()).collect();
+        (ranked, files_first)
+    }
+
+    /// A file or a folder: Enter opens it, Tab looks inside a folder.
+    fn goto_item(
+        &mut self,
+        name: String,
+        path: PathBuf,
+        is_dir: bool,
+        needle: &str,
+    ) -> PaletteItem {
+        let (tab, pane) = (self.state.focused_tile, self.focused_tabs());
+        let action = if is_dir {
+            Action::Navigate {
+                tab,
+                path: path.clone(),
+            }
+        } else {
+            Action::Open(vec![path.clone()])
+        };
+        let mut item = PaletteItem::new(name.clone(), action);
+        item.file_icon = Some(Self::file_icon_ref_for_path(path.clone(), is_dir));
+        let place = goto_location_label(&path, dirs::home_dir().as_deref());
+        match self.fuzzy_scorer.match_ranges(needle, &name) {
+            Some(ranges) => item.highlight = ranges,
+            // The words of the query are spread over the path.
+            None => {
+                item.highlight = match_path_tokens(needle, &name).ranges;
+                item.description_highlight = match_path_tokens(needle, &place).ranges;
+            }
+        }
+        item.description = Some(place.into());
+
+        let mut button = |id, icon, tooltip: std::borrow::Cow<'static, str>, keys, action| {
+            item.buttons.push(ItemButton {
+                id,
+                icon,
+                tooltip: tooltip.into(),
+                keys,
+                action,
+                closes_palette: id != "bookmark",
+            });
+        };
+        let mut bookmarks = self.state.profiles.active().bookmarks.iter();
+        match bookmarks.position(|bookmark| bookmark.path == path) {
+            Some(index) => button(
+                "bookmark",
+                AtlasIcon::StarFill,
+                rust_i18n::t!("sidebar_remove_bookmark"),
+                None,
+                Action::RemoveBookmark(index),
+            ),
+            None => button(
+                "bookmark",
+                AtlasIcon::Star,
+                rust_i18n::t!("palette_add_bookmark"),
+                None,
+                Action::AddBookmark {
+                    name,
+                    path: path.clone(),
+                },
+            ),
+        }
+        if is_dir {
+            button(
+                "new-tab",
+                AtlasIcon::Plus,
+                rust_i18n::t!("palette_open_new_tab"),
+                None,
+                Action::NewTabWithPath {
+                    pane,
+                    path: path.clone(),
+                },
+            );
+            button(
+                "split-right",
+                AtlasIcon::SplitHorizontal,
+                rust_i18n::t!("palette_open_right_split"),
+                Some("secondary-enter"),
+                Action::OpenDirInRightSplit {
+                    pane,
+                    path: path.clone(),
+                },
+            );
+            button(
+                "split-bottom",
+                AtlasIcon::SplitVertical,
+                rust_i18n::t!("palette_open_bottom_split"),
+                Some("alt-enter"),
+                Action::OpenDirInBottomSplit {
+                    pane,
+                    path: path.clone(),
+                },
+            );
+        }
+        button(
+            "new-window",
+            AtlasIcon::AppWindow,
+            rust_i18n::t!("palette_open_new_window"),
+            Some("shift-enter"),
+            Action::OpenPathInNewWindow(path.clone()),
+        );
+        if is_dir {
+            item.expand = Some(format!("{}{}", path.display(), std::path::MAIN_SEPARATOR).into());
+        }
+        item
+    }
+
+    /// The usual folders, the bookmarks, the drives and the Recycle Bin that `needle` leads
+    /// to. True when one of them goes by that name; the others are only related to it.
+    fn goto_places(&mut self, needle: &str) -> (Vec<(PathBuf, PaletteItem)>, bool) {
+        const DRIVES: &str = "root pc disks discos disques volumes equipo ordinateur";
+        let mut places: Vec<(String, PathBuf, &str, Option<AtlasIcon>)> = Vec::new();
+        for (key, _, name, path) in crate::ui::sidebar_rows::place_folders() {
+            let related = match key {
+                "documents" => "pdf paper docs informe text",
+                "pictures" => "photos pics capturas wallpaper img",
+                "music" => "sound audio mp3 flac wav",
+                "downloads" => "installer setup torrent pkg",
+                _ => "",
+            };
+            places.extend(path.map(|path| (name, path, related, None)));
+        }
+        let bookmarks = &self.state.profiles.active().bookmarks;
+        places.extend(
+            bookmarks
+                .iter()
+                .map(|bookmark| (bookmark.name.clone(), bookmark.path.clone(), "", None)),
+        );
+        // From memory: the list is refreshed in the background.
+        for drive in atlas_core::fs::mounts::list_drives() {
+            let glyph = crate::ui::sidebar_rows::drive_icon(&drive);
+            let name = crate::ui::humanize::drive_name(&drive);
+            places.push((name, drive.mount_point, DRIVES, Some(glyph)));
+        }
+
+        let pattern = format!("^{}", needle.replace(' ', "\\ "));
+        let begins = |scorer: &mut FuzzyScorer, words: &str| {
+            let words = std::iter::once(words).chain(words.split_whitespace());
+            scorer.scores(&pattern, words).iter().any(Option::is_some)
+        };
+        let mut found: Vec<(bool, PathBuf, PaletteItem)> = Vec::new();
+        for (name, path, related, glyph) in places {
+            // A drive also answers to its letter.
+            let named = begins(&mut self.fuzzy_scorer, &name)
+                || glyph.is_some()
+                    && path
+                        .to_string_lossy()
+                        .trim_end_matches(['/', '\\'])
+                        .eq_ignore_ascii_case(needle);
+            // One letter is related to everything.
+            if !named && (needle.chars().count() < 2 || !begins(&mut self.fuzzy_scorer, related))
+                || found.iter().any(|(_, known, _)| *known == path)
+            {
+                continue;
+            }
+            let mut item = self.goto_item(name, path.clone(), true, needle);
+            if let Some(glyph) = glyph {
+                item.icon = Some(glyph);
+                item.file_icon = None;
+            }
+            found.push((named, path, item));
+        }
+        if cfg!(any(target_os = "windows", target_os = "linux")) {
+            let name = rust_i18n::t!("sidebar_recycle_bin");
+            if begins(&mut self.fuzzy_scorer, &name) {
+                let mut item = PaletteItem::new(
+                    name.clone(),
+                    Action::NavigateLocation {
+                        tab: self.state.focused_tile,
+                        location: Location::RecycleBin,
+                    },
+                );
+                item.icon = Some(AtlasIcon::Trash);
+                item.highlight = self
+                    .fuzzy_scorer
+                    .match_ranges(needle, &name)
+                    .unwrap_or_default();
+                found.push((true, PathBuf::new(), item));
+            }
+        }
+        found.sort_by_key(|(named, ..)| !named);
+        let named = found.first().is_some_and(|(named, ..)| *named);
+        let places = found.into_iter().map(|(_, path, item)| (path, item));
+        (places.collect(), named)
+    }
+
+    /// The folder a query looks in, what it looks for, and whether it says where itself.
+    fn goto_scope(&self, query: &str) -> (PathBuf, String, bool) {
+        match split_query_base(query) {
+            Some((base, needle)) => (base, needle, true),
+            None => (self.goto_default_root(), query.to_owned(), false),
+        }
+    }
+
+    /// Finds out away from the window what already has the name in the query.
+    fn probe_spelled_path(&self, path: PathBuf, cx: &mut Context<Self>) {
+        let key = self.goto_snapshot.key.clone();
+        let answer = cx
+            .background_executor()
+            .spawn(async move { Typed::probe(&path) });
+        cx.spawn(async move |this, cx| {
+            let typed = answer.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.goto_snapshot.key == key {
+                    app.goto_snapshot.typed = typed;
+                    app.notify_palette(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// What Enter opens when no row answers the query: the path it spells out, if there is
+    /// one. Asks the disk, so only on a key press.
+    pub(super) fn open_typed_path(&self, query: &str) -> Option<Action> {
+        if query.is_empty() {
+            return None;
+        }
+        let (root, needle, _) = self.goto_scope(query);
+        let path = spelled_path(&root, &needle);
+        match Typed::probe(&path) {
+            Typed::Folder => Some(Action::Navigate {
+                tab: self.state.focused_tile,
+                path,
+            }),
+            Typed::File => Some(Action::Open(vec![path])),
+            _ => None,
         }
     }
 
@@ -1380,142 +1531,6 @@ impl App {
         self.goto_index_root = Some((root, scoped));
     }
 
-    /// Empty-query home view, mirroring the sidebar: Recientes, Almacenamiento
-    /// (drives), Marcadores (profile bookmarks) and Lugares (user dirs).
-    fn goto_home_sections(
-        &self,
-        tab: atlas_model::pane::TabId,
-        pane: PaneId,
-    ) -> Vec<PaletteSection> {
-        let mut sections: Vec<PaletteSection> = Vec::new();
-
-        // Recientes (most-recent first, excluding the current dir).
-        let cur = self
-            .state
-            .active_tab_data()
-            .and_then(|td| td.location.fs_dir().map(std::path::Path::to_path_buf));
-        let recent: Vec<PaletteItem> = self
-            .recent_folders()
-            .iter()
-            .rev()
-            .filter(|p| cur.as_deref() != Some(p.as_path()))
-            .take(GOTO_HOME_LIMIT)
-            .map(|p| goto_item(p.clone(), tab, pane))
-            .collect();
-        sections.extend(section_or_empty(
-            "recent",
-            AtlasIcon::ClockCounterClockwise,
-            rust_i18n::t!("palette_sec_recent"),
-            recent,
-        ));
-
-        // Almacenamiento: mounted drives (cached; same source as the sidebar).
-        let drives: Vec<PaletteItem> = atlas_core::fs::mounts::list_drives()
-            .into_iter()
-            .take(GOTO_HOME_LIMIT)
-            .map(|d| {
-                let icon = crate::ui::sidebar::drive_icon(&d);
-                goto_entry(d.label.clone(), d.mount_point, icon, true, tab, pane)
-            })
-            .collect();
-        sections.extend(section_or_empty(
-            "storage",
-            AtlasIcon::HardDrive,
-            rust_i18n::t!("palette_sec_storage"),
-            drives,
-        ));
-
-        // Marcadores del perfil activo.
-        let bookmarks: Vec<PaletteItem> = self
-            .state
-            .profiles
-            .active()
-            .bookmarks
-            .iter()
-            .take(GOTO_HOME_LIMIT)
-            .map(|b| {
-                goto_entry(
-                    b.name.clone(),
-                    b.path.clone(),
-                    AtlasIcon::BookmarkSimple,
-                    true,
-                    tab,
-                    pane,
-                )
-            })
-            .collect();
-        sections.extend(section_or_empty(
-            "bookmarks",
-            AtlasIcon::BookmarkSimple,
-            rust_i18n::t!("palette_sec_bookmarks"),
-            bookmarks,
-        ));
-
-        // Lugares: user dirs (same set/icons as the sidebar).
-        let mut places: Vec<PaletteItem> = [
-            (
-                AtlasIcon::House,
-                rust_i18n::t!("palette_places_home"),
-                dirs::home_dir(),
-            ),
-            (
-                AtlasIcon::Monitor,
-                rust_i18n::t!("palette_places_desktop"),
-                dirs::desktop_dir(),
-            ),
-            (
-                AtlasIcon::TextFile,
-                rust_i18n::t!("palette_places_documents"),
-                dirs::document_dir(),
-            ),
-            (
-                AtlasIcon::Download,
-                rust_i18n::t!("palette_places_downloads"),
-                dirs::download_dir(),
-            ),
-            (
-                AtlasIcon::Image,
-                rust_i18n::t!("palette_places_pictures"),
-                dirs::picture_dir(),
-            ),
-            (
-                AtlasIcon::Music,
-                rust_i18n::t!("palette_places_music"),
-                dirs::audio_dir(),
-            ),
-            (
-                AtlasIcon::Video,
-                rust_i18n::t!("palette_places_videos"),
-                dirs::video_dir(),
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(ic, label, p)| {
-            p.map(|p| goto_entry(label.to_string(), p, ic, true, tab, pane))
-        })
-        .collect();
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
-        {
-            let mut recycle_bin = PaletteItem::new(
-                rust_i18n::t!("cmd_nav_recycle_bin_title").to_string(),
-                Action::NavigateLocation {
-                    tab,
-                    location: atlas_model::location::Location::RecycleBin,
-                },
-            );
-            recycle_bin.icon = Some(AtlasIcon::Trash);
-            places.push(recycle_bin);
-        }
-        sections.extend(section_or_empty(
-            "places",
-            AtlasIcon::House,
-            rust_i18n::t!("palette_sec_places"),
-            places,
-        ));
-
-        sections
-    }
-
     /// Opt-in (per profile): index every drive and WSL distro for goto.
     pub(crate) fn goto_extended_index(&self) -> bool {
         self.state
@@ -1538,45 +1553,13 @@ impl App {
         self.goto_snapshot = Default::default();
     }
 
-    /// The "search in content" pill at the right of the goto search row.
-    /// Toggles the active profile's `search_in_content`, persists it, and
-    /// restarts the search so the results switch modes immediately.
-    fn content_toggle_pill(&mut self, active: bool, cx: &mut Context<Self>) -> AnyElement {
-        let (accent, accent_fg, border, muted) = {
-            let t = cx.theme();
-            (t.accent, t.accent_foreground, t.border, t.muted_foreground)
-        };
-        let view = cx.entity();
-        div()
-            .id("goto-content-toggle")
-            .px_2()
-            .py(px(2.))
-            .rounded_md()
-            .border_1()
-            .border_color(if active { accent } else { border })
-            .when(active, |s| s.bg(accent).text_color(accent_fg))
-            .when(!active, |s| s.text_color(muted))
-            .cursor_pointer()
-            .text_xs()
-            .child(rust_i18n::t!("palette_btn_content"))
-            .tooltip(|window, cx| {
-                gpui_component::tooltip::Tooltip::new(
-                    rust_i18n::t!("palette_btn_content_tooltip").to_string(),
-                )
-                .build(window, cx)
-            })
-            .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
-                view.update(cx, |this, cx| {
-                    let now = !this.state.profiles.active().search_in_content;
-                    this.state.profiles.active_mut().search_in_content = now;
-                    atlas_core::util::config::save_profiles(&this.state.profiles);
-                    // Reset results and relaunch in the new mode.
-                    this.relaunch_content_search(cx);
-                    this.state.overlay.goto_state.selected_idx = 0;
-                    cx.notify();
-                });
-            })
-            .into_any_element()
+    /// Looks inside the files instead of at their names, or back. The profile remembers it.
+    pub(super) fn set_search_in_content(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.state.profiles.active_mut().search_in_content = on;
+        atlas_core::util::config::save_profiles(&self.state.profiles);
+        self.relaunch_content_search(cx);
+        self.state.overlay.goto_state.selected_idx = INITIAL_SELECTION;
+        cx.notify();
     }
 
     /// Extension palette: a flat pick-list of strings provided by a WASM
@@ -1584,121 +1567,70 @@ impl App {
     pub(crate) fn ext_palette_spec(&mut self) -> PaletteSpec {
         let query = self.state.overlay.ext_palette_state.query.clone();
         let labels = self.state.overlay.ext_palette_items.clone();
-        let mut items: Vec<PaletteItem> = self
+        let items = self
             .fuzzy_scorer
             .rank(&query, labels.iter().map(String::as_str))
             .into_iter()
             .map(|i| {
-                let mut item = PaletteItem::new(
-                    labels[i].clone(),
-                    Action::SubmitExtPalette(labels[i].clone()),
-                );
-                item.icon = Some(AtlasIcon::Palette);
+                let label = labels[i].clone();
+                let mut item =
+                    PaletteItem::new(label.clone(), Action::SubmitExtPalette(label.clone()));
+                item.highlight = self
+                    .fuzzy_scorer
+                    .match_ranges(&query, &label)
+                    .unwrap_or_default();
                 item
             })
             .collect();
-        for item in &mut items {
-            item.highlight = self.fuzzy_scorer.match_ranges(&query, &item.title);
-        }
-        PaletteSpec {
-            id: "ext-palette",
-            kind: PaletteKind::Ext,
-            sections: vec![PaletteSection::flat(items)],
-            search_prefix: None,
-            search_buttons: Vec::new(),
-            footer: FooterSpec::Default,
-            empty_text: rust_i18n::t!("palette_no_results").into(),
-        }
+        let sections = vec![section("ext-options", None, items)];
+        PaletteSpec::new("ext-palette", PaletteKind::Ext, sections)
     }
 
     /// Command palette: every app command grouped into sections, with icons,
-    /// descriptions, live shortcut badges, and a pinned "Quick" section on top.
+    /// descriptions, live shortcuts, and a pinned "Quick" section on top.
     /// A non-empty query fuzzy-ranks within each section, drops empty ones and
     /// re-orders the sections themselves by their best-matching item, so the
     /// most relevant category surfaces first.
     pub(crate) fn command_palette_spec(&mut self, cx: &gpui::App) -> PaletteSpec {
-        let groups = self.command_groups(cx);
+        let groups = self.command_groups(self.state.selected_paths(), cx);
         let pinned = self.state.profiles.active().pinned_commands.clone();
-        let query = self.state.overlay.palette_state.query.clone();
-        let searching = !query.trim().is_empty();
-        let pattern = if searching {
-            atlas_core::search::fuzzy::FuzzyScorer::parse_pattern(&query)
-        } else {
-            None
-        };
-
-        // (best item score, declaration order, section) — declaration order is
-        // the tie-breaker and the whole order when not searching.
-        let mut scored: Vec<(u32, usize, PaletteSection)> = Vec::new();
+        let shortcuts = self.command_shortcut_prefs();
+        let typed = self.state.overlay.palette_state.query.clone();
+        let query = CommandQuery::parse(&typed);
 
         // "Quick": the pinned commands, in the order they were pinned.
-        let quick_defs: Vec<&CommandDef> = pinned
+        let quick: Vec<&CommandDef> = pinned
             .iter()
             .filter_map(|id| {
                 groups
                     .iter()
-                    .flat_map(|(_, _, _, defs)| defs.iter())
+                    .flat_map(|(_, _, defs)| defs)
                     .find(|def| def.id == *id)
             })
             .collect();
-        if let Some((best, items)) =
-            self.scored_command_items(&quick_defs, true, &pinned, pattern.as_ref())
-        {
-            scored.push((
-                best,
-                0,
-                PaletteSection {
-                    id: "quick",
-                    icon: Some(AtlasIcon::Lightning),
-                    title: Some(rust_i18n::t!("palette_sec_quick").into()),
-                    collapsible: true,
-                    items,
-                },
-            ));
-        }
+        let quick = ("quick", rust_i18n::t!("palette_sec_quick").into(), quick);
+        let groups = groups
+            .iter()
+            .map(|(id, title, defs)| (*id, title.clone(), defs.iter().collect()));
 
-        for (decl, (id, title, icon, defs)) in groups.into_iter().enumerate() {
-            let refs: Vec<&CommandDef> = defs.iter().collect();
-            let icon = icon.clone();
-            let title = title.clone();
-            let id = id;
+        // (best item score, declaration order, section) — declaration order is
+        // the tie-breaker and the whole order when not searching.
+        let mut scored: Vec<(u32, usize, PaletteSection)> = Vec::new();
+        for (order, (id, title, defs)) in std::iter::once(quick).chain(groups).enumerate() {
             if let Some((best, items)) =
-                self.scored_command_items(&refs, false, &pinned, pattern.as_ref())
+                self.scored_command_items(&defs, &pinned, &shortcuts, query.as_ref())
             {
-                scored.push((
-                    best,
-                    decl + 1,
-                    PaletteSection {
-                        id,
-                        icon: Some(icon),
-                        title: Some(title.into()),
-                        collapsible: true,
-                        items,
-                    },
-                ));
+                let title = Some(title);
+                scored.push((best, order, PaletteSection { id, title, items }));
             }
         }
-
-        if let Some(pattern) = pattern.as_ref() {
-            if let Some(section) = self.settings_command_section(&query, pattern, cx) {
-                scored.push(section);
-            }
-        }
-
-        if searching {
+        if let Some(query) = query.as_ref() {
+            scored.extend(self.settings_command_section(&typed, &query.letters, cx));
             scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         }
-        let sections: Vec<PaletteSection> = scored.into_iter().map(|(_, _, s)| s).collect();
 
-        PaletteSpec {
-            id: "command-palette",
-            kind: PaletteKind::Commands,
-            sections,
-            search_prefix: None,
-            search_buttons: Vec::new(),
-            footer: FooterSpec::Default,
-            empty_text: rust_i18n::t!("palette_no_results").into(),
-        }
+        let sections = scored.into_iter().map(|(_, _, section)| section).collect();
+        PaletteSpec::new("command-palette", PaletteKind::Commands, sections)
     }
 
     /// Settings matching the query, shown with their live value. Switches
@@ -1706,7 +1638,7 @@ impl App {
     fn settings_command_section(
         &mut self,
         query: &str,
-        pattern: &atlas_core::search::fuzzy::Pattern,
+        pattern: &Pattern,
         cx: &gpui::App,
     ) -> Option<(u32, usize, PaletteSection)> {
         use crate::ui::settings_palette::{value_label, Control, SETTINGS};
@@ -1716,7 +1648,7 @@ impl App {
                 let title = def.title();
                 let score = self
                     .fuzzy_scorer
-                    .score_pattern(pattern, &title)
+                    .score_pattern(pattern, &elided(&title))
                     .or_else(|| def.words_match(query).then_some(1))?
                     // Commands named after the same words stay ahead of settings.
                     .saturating_sub(8)
@@ -1728,33 +1660,23 @@ impl App {
                 };
                 let mut item = PaletteItem::new(title.clone(), action);
                 item.icon = Some(def.icon);
-                item.highlight = self.fuzzy_scorer.match_ranges_pattern(pattern, &title);
-                let category = def.category.title();
-                item.description = Some(match value_label(def, self, cx) {
-                    Some(value) => format!("{category} · {value}").into(),
-                    None => category,
-                });
-                if let Some(value) = value_label(def, self, cx)
-                    .filter(|_| matches!(def.control, Control::Toggle { .. }))
-                {
-                    item.shortcuts.push(ShortcutHint::Label(value));
-                }
+                item.highlight = self
+                    .fuzzy_scorer
+                    .match_ranges_pattern(pattern, &title)
+                    .unwrap_or_default();
+                item.description = Some(def.category.title());
+                item.shortcut = value_label(def, self, cx).map(ShortcutHint::Label);
                 Some((score, item))
             })
             .collect();
-        if scored.is_empty() {
-            return None;
-        }
         scored.sort_by(|a, b| b.0.cmp(&a.0));
-        let best = scored[0].0;
+        let best = scored.first()?.0;
         Some((
             best,
             usize::MAX,
             PaletteSection {
                 id: "settings",
-                icon: Some(AtlasIcon::Gear),
                 title: Some(rust_i18n::t!("settings_title").into()),
-                collapsible: true,
                 items: scored.into_iter().map(|(_, item)| item).take(8).collect(),
             },
         ))
@@ -1767,38 +1689,15 @@ impl App {
     fn scored_command_items(
         &mut self,
         defs: &[&CommandDef],
-        force_pinned: bool,
         pinned: &[String],
-        pattern: Option<&atlas_core::search::fuzzy::Pattern>,
+        shortcuts: &CommandShortcutPrefs,
+        query: Option<&CommandQuery>,
     ) -> Option<(u32, Vec<PaletteItem>)> {
-        let scores: Vec<Option<u32>> = if let Some(pat) = pattern {
-            defs.iter()
-                .map(|d| {
-                    if let Some(s) = self.fuzzy_scorer.score_pattern(pat, &d.title) {
-                        return Some(s);
-                    }
-                    if let Some(s) = d
-                        .aliases
-                        .iter()
-                        .find_map(|alias| self.fuzzy_scorer.score_pattern(pat, alias))
-                    {
-                        return Some(s.saturating_sub(5).max(1));
-                    }
-                    if let Some(s) = self.fuzzy_scorer.score_pattern(pat, &d.id) {
-                        return Some(s.saturating_sub(10).max(1));
-                    }
-                    if !d.description.is_empty() {
-                        if let Some(s) = self.fuzzy_scorer.score_pattern(pat, &d.description) {
-                            return Some(s.saturating_sub(15).max(1));
-                        }
-                    }
-                    None
-                })
-                .collect()
-        } else {
-            vec![None; defs.len()]
-        };
-        let order: Vec<usize> = if pattern.is_some() {
+        let scores: Vec<Option<u32>> = defs
+            .iter()
+            .map(|def| query?.score(def, &mut self.fuzzy_scorer))
+            .collect();
+        let order: Vec<usize> = if query.is_some() {
             let mut v: Vec<usize> = (0..defs.len()).filter(|&i| scores[i].is_some()).collect();
             v.sort_by(|&a, &b| scores[b].cmp(&scores[a]).then(a.cmp(&b)));
             v
@@ -1813,18 +1712,16 @@ impl App {
             .into_iter()
             .map(|i| {
                 let def = defs[i];
-                let shortcut = self.command_shortcut_keystroke(&def.id);
-                let recording = self
-                    .command_shortcut_capture
-                    .as_ref()
-                    .is_some_and(|id| id == &def.id);
-                let mut item = def.item(
-                    force_pinned || pinned.contains(&def.id),
-                    shortcut,
-                    recording,
-                );
-                if let Some(pat) = pattern {
-                    item.highlight = self.fuzzy_scorer.match_ranges_pattern(pat, &item.title);
+                let keys = shortcuts
+                    .shortcut_string(&def.id)
+                    .and_then(|keys| Keystroke::parse(&keys).ok());
+                let recording = self.command_shortcut_capture.as_ref() == Some(&def.id);
+                let mut item = def.item(pinned.contains(&def.id), keys, recording);
+                if let Some(query) = query {
+                    item.highlight = self
+                        .fuzzy_scorer
+                        .match_ranges_pattern(&query.letters, &item.title)
+                        .unwrap_or_default();
                 }
                 item
             })
@@ -1832,12 +1729,8 @@ impl App {
         Some((best, items))
     }
 
-    /// The command table: `(section id, section title, section icon, commands)`.
-    #[allow(clippy::type_complexity)] // local table shape, read once below
-    fn command_groups(
-        &self,
-        cx: &gpui::App,
-    ) -> Vec<(&'static str, gpui::SharedString, AtlasIcon, Vec<CommandDef>)> {
+    /// The command table, for these selected items.
+    fn command_groups(&self, selected_paths: Vec<PathBuf>, cx: &gpui::App) -> Vec<CommandGroup> {
         let focused = self.state.focused_tile;
 
         let tabs = vec![
@@ -1856,116 +1749,108 @@ impl App {
                 Action::CloseFocusedTab,
             ),
             CommandDef::new(
-                "tab.next",
-                rust_i18n::t!("cmd_tab_next_title"),
-                rust_i18n::t!("cmd_tab_next_desc"),
-                AtlasIcon::ArrowRight,
-                Action::FocusNextTab,
-            ),
-            CommandDef::new(
                 "tab.reopen",
-                if rust_i18n::locale().starts_with("es") {
-                    "Reabrir pestaña cerrada^restaurar,deshacer,cerrada"
-                } else {
-                    "Reopen closed tab^restore,undo,closed"
-                },
-                "Ctrl+Shift+T",
-                AtlasIcon::ArrowLeft,
-                Action::ReopenClosedTab,
-            ),
-            CommandDef::new(
-                "tab.detach",
-                if rust_i18n::locale().starts_with("es") {
-                    "Mover pestaña a nueva ventana^desacoplar,separar"
-                } else {
-                    "Move tab to new window^detach,separate"
-                },
+                rust_i18n::t!("cmd_tab_reopen_title"),
                 "",
-                AtlasIcon::ArrowRight,
-                Action::DetachFocusedTab,
+                AtlasIcon::ClockCounterClockwise,
+                Action::ReopenClosedTab,
             ),
             CommandDef::new(
                 "tab.previous",
                 rust_i18n::t!("cmd_tab_previous_title"),
-                rust_i18n::t!("cmd_tab_previous_desc"),
+                "",
                 AtlasIcon::ArrowLeft,
                 Action::FocusPreviousTab,
             ),
             CommandDef::new(
+                "tab.next",
+                rust_i18n::t!("cmd_tab_next_title"),
+                "",
+                AtlasIcon::ArrowRight,
+                Action::FocusNextTab,
+            ),
+            CommandDef::new(
                 "tab.move-left",
                 rust_i18n::t!("cmd_tab_move_left_title"),
-                rust_i18n::t!("cmd_tab_move_left_desc"),
+                "",
                 AtlasIcon::ArrowLeft,
                 Action::MoveFocusedTabLeft,
             ),
             CommandDef::new(
                 "tab.move-right",
                 rust_i18n::t!("cmd_tab_move_right_title"),
-                rust_i18n::t!("cmd_tab_move_right_desc"),
+                "",
                 AtlasIcon::ArrowRight,
                 Action::MoveFocusedTabRight,
             ),
             CommandDef::new(
+                "tab.detach",
+                rust_i18n::t!("cmd_tab_detach_title"),
+                "",
+                AtlasIcon::ArrowUpRight,
+                Action::DetachFocusedTab,
+            ),
+            CommandDef::new(
                 "tab.1",
                 rust_i18n::t!("cmd_tab_1_title"),
-                rust_i18n::t!("cmd_tab_index_desc"),
-                AtlasIcon::List,
+                "",
+                AtlasIcon::AppWindow,
                 Action::FocusTabIndex(0),
             ),
             CommandDef::new(
                 "tab.2",
                 rust_i18n::t!("cmd_tab_2_title"),
-                rust_i18n::t!("cmd_tab_index_desc"),
-                AtlasIcon::List,
+                "",
+                AtlasIcon::AppWindow,
                 Action::FocusTabIndex(1),
             ),
             CommandDef::new(
                 "tab.3",
                 rust_i18n::t!("cmd_tab_3_title"),
-                rust_i18n::t!("cmd_tab_index_desc"),
-                AtlasIcon::List,
+                "",
+                AtlasIcon::AppWindow,
                 Action::FocusTabIndex(2),
             ),
             CommandDef::new(
                 "tab.4",
                 rust_i18n::t!("cmd_tab_4_title"),
-                rust_i18n::t!("cmd_tab_index_desc"),
-                AtlasIcon::List,
+                "",
+                AtlasIcon::AppWindow,
                 Action::FocusTabIndex(3),
             ),
             CommandDef::new(
                 "tab.5",
                 rust_i18n::t!("cmd_tab_5_title"),
-                rust_i18n::t!("cmd_tab_index_desc"),
-                AtlasIcon::List,
+                "",
+                AtlasIcon::AppWindow,
                 Action::FocusTabIndex(4),
             ),
             CommandDef::new(
                 "tab.6",
                 rust_i18n::t!("cmd_tab_6_title"),
-                rust_i18n::t!("cmd_tab_index_desc"),
-                AtlasIcon::List,
+                "",
+                AtlasIcon::AppWindow,
                 Action::FocusTabIndex(5),
             ),
             CommandDef::new(
                 "tab.7",
                 rust_i18n::t!("cmd_tab_7_title"),
-                rust_i18n::t!("cmd_tab_index_desc"),
-                AtlasIcon::List,
+                "",
+                AtlasIcon::AppWindow,
                 Action::FocusTabIndex(6),
             ),
             CommandDef::new(
                 "tab.8",
                 rust_i18n::t!("cmd_tab_8_title"),
-                rust_i18n::t!("cmd_tab_index_desc"),
-                AtlasIcon::List,
+                "",
+                AtlasIcon::AppWindow,
                 Action::FocusTabIndex(7),
             ),
             CommandDef::new(
                 "tab.9",
                 rust_i18n::t!("cmd_tab_9_title"),
-                rust_i18n::t!("cmd_tab_index_desc"),
-                AtlasIcon::List,
+                "",
+                AtlasIcon::AppWindow,
                 Action::FocusTabIndex(8),
             ),
             CommandDef::new(
@@ -1985,43 +1870,43 @@ impl App {
             CommandDef::new(
                 "pane.close",
                 rust_i18n::t!("cmd_pane_close_title"),
-                rust_i18n::t!("cmd_pane_close_desc"),
+                "",
                 AtlasIcon::X,
                 Action::CloseFocusedPane,
             ),
             CommandDef::new(
                 "pane.focus-next",
                 rust_i18n::t!("cmd_pane_focus_next_title"),
-                rust_i18n::t!("cmd_pane_focus_next_desc"),
-                AtlasIcon::SplitVertical,
+                "",
+                AtlasIcon::ArrowRight,
                 Action::FocusNextPane,
             ),
             CommandDef::new(
                 "pane.focus-left",
                 rust_i18n::t!("cmd_pane_left_title"),
                 rust_i18n::t!("cmd_pane_spatial_desc"),
-                AtlasIcon::SplitHorizontal,
+                AtlasIcon::ArrowLeft,
                 Action::SelectLeftPanel,
             ),
             CommandDef::new(
                 "pane.focus-right",
                 rust_i18n::t!("cmd_pane_right_title"),
                 rust_i18n::t!("cmd_pane_spatial_desc"),
-                AtlasIcon::SplitHorizontal,
+                AtlasIcon::ArrowRight,
                 Action::SelectRightPanel,
             ),
             CommandDef::new(
                 "pane.focus-above",
                 rust_i18n::t!("cmd_pane_above_title"),
                 rust_i18n::t!("cmd_pane_spatial_desc"),
-                AtlasIcon::SplitVertical,
+                AtlasIcon::ArrowUp,
                 Action::SelectPanelAbove,
             ),
             CommandDef::new(
                 "pane.focus-below",
                 rust_i18n::t!("cmd_pane_below_title"),
                 rust_i18n::t!("cmd_pane_spatial_desc"),
-                AtlasIcon::SplitVertical,
+                AtlasIcon::ArrowDown,
                 Action::SelectPanelBelow,
             ),
             CommandDef::new(
@@ -2056,22 +1941,15 @@ impl App {
                 "pane.move-above",
                 rust_i18n::t!("cmd_pane_move_above_title"),
                 rust_i18n::t!("cmd_pane_move_desc"),
-                AtlasIcon::SplitVertical,
+                AtlasIcon::ArrowUp,
                 Action::MoveTabToPanel(crate::ui::tab_reorder::PanelDirection::Above),
             ),
             CommandDef::new(
                 "pane.move-below",
                 rust_i18n::t!("cmd_pane_move_below_title"),
                 rust_i18n::t!("cmd_pane_move_desc"),
-                AtlasIcon::SplitVertical,
+                AtlasIcon::ArrowDown,
                 Action::MoveTabToPanel(crate::ui::tab_reorder::PanelDirection::Below),
-            ),
-            CommandDef::new(
-                "folder.inherit-view",
-                rust_i18n::t!("cmd_folder_inherit_title"),
-                rust_i18n::t!("cmd_folder_inherit_desc"),
-                AtlasIcon::Folder,
-                Action::ToggleFolderViewRecursive,
             ),
         ];
 
@@ -2093,8 +1971,8 @@ impl App {
             CommandDef::new(
                 "nav.parent",
                 rust_i18n::t!("cmd_nav_parent_title"),
-                rust_i18n::t!("cmd_nav_parent_desc"),
-                AtlasIcon::ArrowCounterClockwise,
+                "",
+                AtlasIcon::ArrowUp,
                 Action::NavigateUp(focused),
             ),
             CommandDef::new(
@@ -2128,8 +2006,8 @@ impl App {
             CommandDef::new(
                 "selection.previous",
                 rust_i18n::t!("cmd_selection_previous_title"),
-                rust_i18n::t!("cmd_selection_previous_desc"),
-                AtlasIcon::ArrowLeft,
+                "",
+                AtlasIcon::ArrowUp,
                 Action::MoveSelection {
                     target: crate::input::action::SelectionMove::Previous,
                     extend: false,
@@ -2138,8 +2016,8 @@ impl App {
             CommandDef::new(
                 "selection.next",
                 rust_i18n::t!("cmd_selection_next_title"),
-                rust_i18n::t!("cmd_selection_next_desc"),
-                AtlasIcon::ArrowRight,
+                "",
+                AtlasIcon::ArrowDown,
                 Action::MoveSelection {
                     target: crate::input::action::SelectionMove::Next,
                     extend: false,
@@ -2168,8 +2046,8 @@ impl App {
             CommandDef::new(
                 "selection.first",
                 rust_i18n::t!("cmd_selection_first_title"),
-                rust_i18n::t!("cmd_selection_first_desc"),
-                AtlasIcon::ArrowLeft,
+                "",
+                AtlasIcon::ArrowUp,
                 Action::MoveSelection {
                     target: crate::input::action::SelectionMove::First,
                     extend: false,
@@ -2178,8 +2056,8 @@ impl App {
             CommandDef::new(
                 "selection.last",
                 rust_i18n::t!("cmd_selection_last_title"),
-                rust_i18n::t!("cmd_selection_last_desc"),
-                AtlasIcon::ArrowRight,
+                "",
+                AtlasIcon::ArrowDown,
                 Action::MoveSelection {
                     target: crate::input::action::SelectionMove::Last,
                     extend: false,
@@ -2189,7 +2067,7 @@ impl App {
                 "selection.page-up",
                 rust_i18n::t!("cmd_selection_page_up_title"),
                 rust_i18n::t!("cmd_selection_page_up_desc"),
-                AtlasIcon::ArrowLeft,
+                AtlasIcon::ArrowUp,
                 Action::MoveSelection {
                     target: crate::input::action::SelectionMove::PageUp,
                     extend: false,
@@ -2199,7 +2077,7 @@ impl App {
                 "selection.page-down",
                 rust_i18n::t!("cmd_selection_page_down_title"),
                 rust_i18n::t!("cmd_selection_page_down_desc"),
-                AtlasIcon::ArrowRight,
+                AtlasIcon::ArrowDown,
                 Action::MoveSelection {
                     target: crate::input::action::SelectionMove::PageDown,
                     extend: false,
@@ -2208,7 +2086,7 @@ impl App {
             CommandDef::new(
                 "selection.extend-previous",
                 rust_i18n::t!("cmd_selection_extend_previous_title"),
-                rust_i18n::t!("cmd_selection_extend_previous_desc"),
+                "",
                 AtlasIcon::SelectionAll,
                 Action::MoveSelection {
                     target: crate::input::action::SelectionMove::Previous,
@@ -2218,7 +2096,7 @@ impl App {
             CommandDef::new(
                 "selection.extend-next",
                 rust_i18n::t!("cmd_selection_extend_next_title"),
-                rust_i18n::t!("cmd_selection_extend_next_desc"),
+                "",
                 AtlasIcon::SelectionAll,
                 Action::MoveSelection {
                     target: crate::input::action::SelectionMove::Next,
@@ -2228,7 +2106,7 @@ impl App {
             CommandDef::new(
                 "selection.extend-left",
                 rust_i18n::t!("cmd_selection_extend_left_title"),
-                rust_i18n::t!("cmd_selection_extend_left_desc"),
+                "",
                 AtlasIcon::SelectionAll,
                 Action::MoveSelection {
                     target: crate::input::action::SelectionMove::Left,
@@ -2238,7 +2116,7 @@ impl App {
             CommandDef::new(
                 "selection.extend-right",
                 rust_i18n::t!("cmd_selection_extend_right_title"),
-                rust_i18n::t!("cmd_selection_extend_right_desc"),
+                "",
                 AtlasIcon::SelectionAll,
                 Action::MoveSelection {
                     target: crate::input::action::SelectionMove::Right,
@@ -2248,7 +2126,7 @@ impl App {
             CommandDef::new(
                 "selection.extend-first",
                 rust_i18n::t!("cmd_selection_extend_first_title"),
-                rust_i18n::t!("cmd_selection_extend_first_desc"),
+                "",
                 AtlasIcon::SelectionAll,
                 Action::MoveSelection {
                     target: crate::input::action::SelectionMove::First,
@@ -2258,7 +2136,7 @@ impl App {
             CommandDef::new(
                 "selection.extend-last",
                 rust_i18n::t!("cmd_selection_extend_last_title"),
-                rust_i18n::t!("cmd_selection_extend_last_desc"),
+                "",
                 AtlasIcon::SelectionAll,
                 Action::MoveSelection {
                     target: crate::input::action::SelectionMove::Last,
@@ -2268,7 +2146,7 @@ impl App {
             CommandDef::new(
                 "selection.extend-page-up",
                 rust_i18n::t!("cmd_selection_extend_page_up_title"),
-                rust_i18n::t!("cmd_selection_extend_page_up_desc"),
+                "",
                 AtlasIcon::SelectionAll,
                 Action::MoveSelection {
                     target: crate::input::action::SelectionMove::PageUp,
@@ -2278,7 +2156,7 @@ impl App {
             CommandDef::new(
                 "selection.extend-page-down",
                 rust_i18n::t!("cmd_selection_extend_page_down_title"),
-                rust_i18n::t!("cmd_selection_extend_page_down_desc"),
+                "",
                 AtlasIcon::SelectionAll,
                 Action::MoveSelection {
                     target: crate::input::action::SelectionMove::PageDown,
@@ -2289,14 +2167,14 @@ impl App {
                 "selection.cursor-previous",
                 rust_i18n::t!("cmd_selection_cursor_previous_title"),
                 rust_i18n::t!("cmd_selection_cursor_previous_desc"),
-                AtlasIcon::ArrowLeft,
+                AtlasIcon::ArrowUp,
                 Action::MoveCursor(crate::input::action::SelectionMove::Previous),
             ),
             CommandDef::new(
                 "selection.cursor-next",
                 rust_i18n::t!("cmd_selection_cursor_next_title"),
                 rust_i18n::t!("cmd_selection_cursor_next_desc"),
-                AtlasIcon::ArrowRight,
+                AtlasIcon::ArrowDown,
                 Action::MoveCursor(crate::input::action::SelectionMove::Next),
             ),
             CommandDef::new(
@@ -2323,7 +2201,7 @@ impl App {
             CommandDef::new(
                 "selection.open",
                 rust_i18n::t!("cmd_selection_open_title"),
-                rust_i18n::t!("cmd_selection_open_desc"),
+                "",
                 AtlasIcon::Folder,
                 Action::OpenCursor,
             ),
@@ -2341,22 +2219,22 @@ impl App {
                 "view.vim-mode",
                 rust_i18n::t!("cmd_view_vim_mode_title"),
                 rust_i18n::t!("cmd_view_vim_mode_desc"),
-                AtlasIcon::Lightning,
+                AtlasIcon::Keyboard,
                 Action::ToggleVimMode,
             ),
             CommandDef::new(
                 "view.inspector",
                 rust_i18n::t!("cmd_view_inspector_title"),
                 rust_i18n::t!("cmd_view_inspector_desc"),
-                AtlasIcon::Columns,
+                AtlasIcon::SidebarSimpleRight,
                 Action::ToggleInspector,
             ),
             CommandDef::new(
                 "view.quick-look",
                 rust_i18n::t!("cmd_quick_look_title"),
-                rust_i18n::t!("cmd_view_inspector_desc"),
+                rust_i18n::t!("cmd_quick_look_desc"),
                 AtlasIcon::Eye,
-                Action::ToggleInspector,
+                Action::ToggleQuickLook,
             ),
             CommandDef::new(
                 "view.branch-view",
@@ -2369,19 +2247,8 @@ impl App {
                 "view.sidebar",
                 rust_i18n::t!("cmd_view_sidebar_title"),
                 rust_i18n::t!("cmd_view_sidebar_desc"),
-                AtlasIcon::List,
-                Action::ToggleSidebar,
-            ),
-            CommandDef::new(
-                "view.sidebar-collapse",
-                if self.state.settings.sidebar_collapsed {
-                    rust_i18n::t!("sidebar_expand")
-                } else {
-                    rust_i18n::t!("sidebar_collapse")
-                },
-                "",
                 AtlasIcon::SidebarSimple,
-                Action::ToggleSidebarCollapsed,
+                Action::ToggleSidebar,
             ),
             CommandDef::new(
                 "view.details",
@@ -2534,21 +2401,21 @@ impl App {
                 "view.zoom-in",
                 rust_i18n::t!("cmd_zoom_in_title"),
                 rust_i18n::t!("cmd_zoom_in_desc"),
-                AtlasIcon::Plus,
+                AtlasIcon::MagnifyingGlassPlus,
                 Action::ZoomIn,
             ),
             CommandDef::new(
                 "view.zoom-out",
                 rust_i18n::t!("cmd_zoom_out_title"),
                 rust_i18n::t!("cmd_zoom_out_desc"),
-                AtlasIcon::ArrowCounterClockwise,
+                AtlasIcon::Minus,
                 Action::ZoomOut,
             ),
             CommandDef::new(
                 "view.zoom-reset",
                 rust_i18n::t!("cmd_zoom_reset_title"),
                 rust_i18n::t!("cmd_zoom_reset_desc"),
-                AtlasIcon::ArrowClockwise,
+                AtlasIcon::ArrowCounterClockwise,
                 Action::ZoomReset,
             ),
             CommandDef::new(
@@ -2562,8 +2429,15 @@ impl App {
                 "view.content-zoom-out",
                 rust_i18n::t!("cmd_content_zoom_out_title"),
                 rust_i18n::t!("cmd_content_zoom_out_desc"),
-                AtlasIcon::ArrowCounterClockwise,
+                AtlasIcon::Minus,
                 Action::PaneContentZoomOut,
+            ),
+            CommandDef::new(
+                "folder.inherit-view",
+                rust_i18n::t!("cmd_folder_inherit_title"),
+                rust_i18n::t!("cmd_folder_inherit_desc"),
+                AtlasIcon::Folder,
+                Action::ToggleFolderViewRecursive,
             ),
             CommandDef::new(
                 "folder.toggle-folders-first",
@@ -2613,7 +2487,7 @@ impl App {
             CommandDef::new(
                 "edit.invert",
                 rust_i18n::t!("cmd_edit_invert_title"),
-                rust_i18n::t!("cmd_edit_invert_desc"),
+                "",
                 AtlasIcon::SelectionInverse,
                 Action::InvertSelection,
             ),
@@ -2640,7 +2514,16 @@ impl App {
             ),
         ];
 
-        let selected_paths = self.state.selected_paths();
+        let selection_is_archives = self
+            .state
+            .active_tab_state()
+            .zip(self.state.active_tab_data())
+            .is_some_and(|(state, tab)| {
+                state.selected_entries(&tab.view_mode).iter().all(|entry| {
+                    entry.kind() != FileKind::Dir
+                        && atlas_core::fs::archive::is_archive_path(&entry.path())
+                })
+            });
         let focused_dir = self
             .tab_data_for(focused)
             .and_then(|t| t.location.fs_dir().map(std::path::Path::to_path_buf));
@@ -2686,7 +2569,7 @@ impl App {
                 "files.open-terminal",
                 rust_i18n::t!("cmd_files_open_terminal_title"),
                 rust_i18n::t!("cmd_files_open_terminal_desc"),
-                AtlasIcon::Lightning,
+                AtlasIcon::TerminalWindow,
                 Action::OpenTerminal { dir: dir.clone() },
             ));
         }
@@ -2736,7 +2619,7 @@ impl App {
                 "files.open-in-window",
                 rust_i18n::t!("cmd_files_open_window_title"),
                 rust_i18n::t!("cmd_files_open_window_desc"),
-                AtlasIcon::Folder,
+                AtlasIcon::AppWindow,
                 Action::OpenSelectedInNewWindow,
             )
             .with_aliases(&[
@@ -2804,7 +2687,7 @@ impl App {
             files.push(CommandDef::new(
                 "files.rename",
                 rust_i18n::t!("cmd_files_rename_title"),
-                rust_i18n::t!("cmd_files_rename_desc"),
+                "",
                 AtlasIcon::PencilSimple,
                 Action::RenameFocused,
             ));
@@ -2835,10 +2718,7 @@ impl App {
                 AtlasIcon::FileZip,
                 Action::CompressToZip(selected_paths.clone()),
             ));
-            if selected_paths
-                .iter()
-                .all(|p| !p.is_dir() && atlas_core::fs::archive::is_archive_path(p))
-            {
+            if selection_is_archives {
                 files.push(CommandDef::new(
                     "files.extract-here",
                     rust_i18n::t!("ctx_extract_here"),
@@ -2873,7 +2753,7 @@ impl App {
                 "files.open-dirs-in-tabs",
                 rust_i18n::t!("cmd_files_open_dirs_tabs_title"),
                 rust_i18n::t!("cmd_files_open_dirs_tabs_desc"),
-                AtlasIcon::Folder,
+                AtlasIcon::Plus,
                 Action::OpenSelectedDirsInNewTabs,
             ));
             files.push(CommandDef::new(
@@ -2887,7 +2767,7 @@ impl App {
                 "files.properties",
                 rust_i18n::t!("cmd_files_properties_title"),
                 rust_i18n::t!("cmd_files_properties_desc"),
-                AtlasIcon::Gear,
+                AtlasIcon::Info,
                 Action::OpenPropertiesFocused,
             ));
         }
@@ -2994,9 +2874,11 @@ impl App {
             .filter(|cfg| crate::app::theme::theme_is_available(cfg.name.as_ref()))
             .map(|cfg| {
                 let name = cfg.name.to_string();
+                let shown = crate::ui::settings_palette::theme_label(&name);
+                let title = rust_i18n::t!("cmd_theme_switch_title", name = shown);
                 CommandDef::new(
                     &format!("theme:{name}"),
-                    rust_i18n::t!("cmd_theme_switch_title", name = name.clone()),
+                    format!("{title}^{name}"),
                     rust_i18n::t!("cmd_theme_switch_desc"),
                     AtlasIcon::Palette,
                     Action::SetTheme(name),
@@ -3047,14 +2929,14 @@ impl App {
                 "sys.palette",
                 rust_i18n::t!("atlas_menu_command_palette"),
                 "",
-                AtlasIcon::Lightning,
+                AtlasIcon::Command,
                 Action::OpenPalette,
             ),
             CommandDef::new(
                 "sys.getting-started",
                 rust_i18n::t!("cmd_sys_getting_started_title"),
                 rust_i18n::t!("cmd_sys_getting_started_desc"),
-                AtlasIcon::Lightning,
+                AtlasIcon::Sparkle,
                 Action::OpenGettingStarted,
             ),
             CommandDef::new(
@@ -3067,7 +2949,7 @@ impl App {
             CommandDef::new(
                 "sys.settings",
                 rust_i18n::t!("cmd_sys_settings_title"),
-                rust_i18n::t!("cmd_sys_settings_desc"),
+                "",
                 AtlasIcon::Gear,
                 Action::OpenSettings,
             ),
@@ -3118,67 +3000,26 @@ impl App {
             ),
         ];
 
+        // As in a menu bar: files, editing, selection, view.
         vec![
-            (
-                "tabs",
-                rust_i18n::t!("palette_cat_tabs").into(),
-                AtlasIcon::SplitHorizontal,
-                tabs,
-            ),
-            (
-                "nav",
-                rust_i18n::t!("palette_cat_nav").into(),
-                AtlasIcon::ArrowsLeftRight,
-                nav,
-            ),
+            ("tabs", rust_i18n::t!("palette_cat_tabs").into(), tabs),
+            ("nav", rust_i18n::t!("palette_cat_nav").into(), nav),
+            ("files", rust_i18n::t!("palette_cat_files").into(), files),
+            ("edit", rust_i18n::t!("palette_cat_edit").into(), edit),
             (
                 "selection",
                 rust_i18n::t!("palette_cat_selection").into(),
-                AtlasIcon::SelectionAll,
                 selection,
             ),
-            (
-                "view",
-                rust_i18n::t!("palette_cat_view").into(),
-                AtlasIcon::Eye,
-                view,
-            ),
-            (
-                "edit",
-                rust_i18n::t!("palette_cat_edit").into(),
-                AtlasIcon::PencilSimple,
-                edit,
-            ),
-            (
-                "files",
-                rust_i18n::t!("palette_cat_files").into(),
-                AtlasIcon::Trash,
-                files,
-            ),
+            ("view", rust_i18n::t!("palette_cat_view").into(), view),
             (
                 "profiles",
                 rust_i18n::t!("palette_cat_profiles").into(),
-                AtlasIcon::UserSwitch,
                 profiles,
             ),
-            (
-                "themes",
-                rust_i18n::t!("palette_cat_themes").into(),
-                AtlasIcon::Palette,
-                themes,
-            ),
-            (
-                "ext",
-                rust_i18n::t!("palette_cat_ext").into(),
-                AtlasIcon::PuzzlePiece,
-                ext,
-            ),
-            (
-                "system",
-                rust_i18n::t!("palette_cat_system").into(),
-                AtlasIcon::Gear,
-                system,
-            ),
+            ("themes", rust_i18n::t!("palette_cat_themes").into(), themes),
+            ("ext", rust_i18n::t!("palette_cat_ext").into(), ext),
+            ("system", rust_i18n::t!("palette_cat_system").into(), system),
         ]
     }
 }

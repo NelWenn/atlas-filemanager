@@ -1,4 +1,4 @@
-use atlas_model::file_entry::FileEntry;
+use atlas_model::file_entry::{plain, FileEntry};
 use ignore::WalkBuilder;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,7 @@ pub async fn search_names_recursive(
     query: String,
     show_hidden: bool,
 ) -> anyhow::Result<Vec<FileEntry>> {
-    let needle = query.to_lowercase();
+    let needle = plain(&query);
     let needle2 = needle.clone();
     let root_for_walk = root.clone();
     let paths = tokio::task::spawn_blocking(move || {
@@ -31,8 +31,8 @@ pub async fn search_names_recursive(
     }
 
     entries.sort_by(|a, b| {
-        let a_score = fuzzy_score(&needle, &a.name_lower()).unwrap_or_default();
-        let b_score = fuzzy_score(&needle, &b.name_lower()).unwrap_or_default();
+        let a_score = fuzzy_score(&needle, &plain(&a.name)).unwrap_or_default();
+        let b_score = fuzzy_score(&needle, &plain(&b.name)).unwrap_or_default();
         b_score.cmp(&a_score).then_with(|| a.path().cmp(&b.path()))
     });
     Ok(entries)
@@ -71,8 +71,7 @@ fn collect_matching_paths(root: &Path, needle: &str, show_hidden: bool) -> Vec<P
         let Some(name) = entry.file_name().to_str() else {
             continue;
         };
-        let lower = name.to_lowercase();
-        let Some(score) = fuzzy_score(needle, &lower) else {
+        let Some(score) = fuzzy_score(needle, &plain(name)) else {
             continue;
         };
         scored.push((entry.path().to_path_buf(), score));

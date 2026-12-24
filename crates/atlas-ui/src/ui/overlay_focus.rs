@@ -25,10 +25,10 @@
 //! 3. Add the focus-handle arm in [`App::overlay_focus_target`] (resolution).
 //! That's it — `modal_overlay_active` and `sync_overlay_focus` update automatically.
 
-use crate::app::{App, BatchRenameField};
-use atlas_model::batch_rename::RenameMode;
+use crate::app::App;
 use gpui::{Context, FocusHandle, Focusable, Window};
-use gpui_component::input::{Position, SelectToStartOfLine};
+use gpui_component::input::Position;
+use gpui_component::menu::in_popup_menu;
 use gpui_component::WindowExt;
 
 /// Which of the app's bespoke overlays currently claims the keyboard.
@@ -44,7 +44,6 @@ pub(crate) enum OverlayClaim {
     TagPicker,
     TypeFilter,
     BreadcrumbMenu,
-    SizeFilter,
     CtxMenu,
     GotoBar,
     Commands,
@@ -60,7 +59,8 @@ pub(crate) enum OverlayClaim {
     CloudAdd,
     #[cfg(feature = "provider-host")]
     CloudRename,
-    /// Covers show_settings, transfer_conflict and properties — all use a neutral focus handle.
+    QuickLook,
+    /// Questions, transfer conflict and properties: no field asks for the keyboard first.
     TextlessModal,
     InlineRename,
     SearchFilter,
@@ -71,6 +71,9 @@ impl App {
     /// window or cx required. Used by both `modal_overlay_active` and
     /// `overlay_focus_target` so they can never desync.
     pub(crate) fn active_claim(&self) -> Option<OverlayClaim> {
+        if self.question.is_some() {
+            return Some(OverlayClaim::TextlessModal);
+        }
         if self.vault.is_some() {
             return Some(OverlayClaim::Vault);
         }
@@ -88,9 +91,6 @@ impl App {
         }
         if self.breadcrumb_menu.is_some() {
             return Some(OverlayClaim::BreadcrumbMenu);
-        }
-        if self.size_filter_menu.is_some() {
-            return Some(OverlayClaim::SizeFilter);
         }
         if self.ctx_menu.is_some() {
             return Some(OverlayClaim::CtxMenu);
@@ -111,10 +111,13 @@ impl App {
         if self.state.ext.show_manager {
             return Some(OverlayClaim::ExtManager);
         }
-        if o.show_settings || o.show_guide {
+        if o.show_settings {
             return Some(OverlayClaim::Settings);
         }
-        if self.state.batch_rename.is_some() && self.rename_edit.is_none() {
+        if o.show_guide {
+            return Some(OverlayClaim::TextlessModal);
+        }
+        if self.state.batch_rename.is_some() {
             return Some(OverlayClaim::BatchRename);
         }
         if o.renaming_profile {
@@ -137,6 +140,9 @@ impl App {
         if o.transfer_conflict.is_some() || o.properties.is_some() {
             return Some(OverlayClaim::TextlessModal);
         }
+        if self.quick_look_open {
+            return Some(OverlayClaim::QuickLook);
+        }
         if self.rename_edit.is_some() {
             return Some(OverlayClaim::InlineRename);
         }
@@ -156,22 +162,50 @@ impl App {
     ///
     /// Used by the window root to swap its key context from `Atlas` to `AtlasModal`.
     /// Derived from `active_claim` so it can never drift out of sync with the focus
-    /// resolver. `palette_closing` is the only extra: it's modal (blocks pane nav)
-    /// but needs no focus (the palette is animating out).
+    /// resolver.
     pub(crate) fn modal_overlay_active(&self) -> bool {
-        self.palette_closing.is_some() || self.active_claim().is_some()
+        self.active_claim().is_some()
+    }
+
+    /// A dialog, a palette or a sheet lies over the whole window.
+    pub(crate) fn window_covered(&self) -> bool {
+        !matches!(
+            self.active_claim(),
+            None | Some(
+                OverlayClaim::TagPicker
+                    | OverlayClaim::TypeFilter
+                    | OverlayClaim::BreadcrumbMenu
+                    | OverlayClaim::CtxMenu
+                    | OverlayClaim::InlineRename
+                    | OverlayClaim::SearchFilter
+            )
+        )
+    }
+
+    /// A dialog of fields and buttons is in front: Tab and clicks choose which of them has
+    /// the keyboard, and nothing typed there may reach the files behind.
+    pub(crate) fn dialog_in_front(&self) -> bool {
+        match self.active_claim() {
+            #[cfg(feature = "provider-host")]
+            Some(OverlayClaim::CloudAdd | OverlayClaim::CloudRename) => true,
+            Some(
+                OverlayClaim::Vault
+                | OverlayClaim::DiskCleanup
+                | OverlayClaim::GettingStarted
+                | OverlayClaim::ExtPrompt
+                | OverlayClaim::RenamingProfile
+                | OverlayClaim::CreatingTag
+                | OverlayClaim::BatchRename
+                | OverlayClaim::ExtManager
+                | OverlayClaim::TextlessModal,
+            ) => true,
+            _ => false,
+        }
     }
 
     /// Decide which focus handle should own the keyboard this frame and move focus
     /// to it (only when not already focused, to avoid fighting the cursor).
     pub(crate) fn sync_overlay_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The color picker is a deferred popover. Reclaiming the settings search
-        // input each render steals its hex input and interrupts slider drags.
-        if matches!(self.active_claim(), Some(OverlayClaim::Settings))
-            && self.theme_color_picker_open(cx)
-        {
-            return;
-        }
         if matches!(self.active_claim(), Some(OverlayClaim::DiskCleanup)) {
             if let Some(panel) = &self.cleanup_panel {
                 if panel.read(cx).focus.contains_focused(window, cx) {
@@ -179,9 +213,10 @@ impl App {
                 }
             }
         }
-        if self.vault.is_some() {
-            let focus = self.overlay_focus(cx);
-            if focus.contains_focused(window, cx) {
+        // In these sheets, Tab and clicks choose which control has the keyboard.
+        if self.dialog_in_front() || matches!(self.active_claim(), Some(OverlayClaim::QuickLook)) {
+            let panel = self.overlay_focus(cx);
+            if !panel.is_focused(window) && panel.contains_focused(window, cx) {
                 return;
             }
         }
@@ -197,7 +232,7 @@ impl App {
             }
         } else {
             let root = self.focus_handle.clone();
-            if !root.is_focused(window) {
+            if !root.is_focused(window) && !in_popup_menu(window) {
                 window.focus(&root, cx);
             }
         }
@@ -230,7 +265,6 @@ impl App {
                 .breadcrumb_menu_input
                 .as_ref()
                 .map(|i| i.read(cx).focus_handle(cx)),
-            OverlayClaim::SizeFilter => Some(self.overlay_focus(cx)),
             OverlayClaim::CtxMenu => self.ctx_menu_focus(cx),
             OverlayClaim::GotoBar => {
                 let input = self.palette_input_for(PaletteKind::Goto, window, cx);
@@ -246,22 +280,14 @@ impl App {
             }
             OverlayClaim::ExtPrompt => {
                 self.ensure_ext_prompt_inputs(window, cx);
-                // Keep the field the user clicked; default to the first one.
-                let handles: Vec<FocusHandle> = self
-                    .ext_prompt_inputs
-                    .iter()
-                    .map(|i| i.read(cx).focus_handle(cx))
-                    .collect();
-                handles
-                    .iter()
-                    .find(|h| h.is_focused(window))
-                    .or_else(|| handles.first())
-                    .cloned()
-                    .or_else(|| Some(self.overlay_focus(cx)))
+                match self.ext_prompt_inputs.first() {
+                    Some(input) => Some(input.read(cx).focus_handle(cx)),
+                    None => Some(self.overlay_focus(cx)),
+                }
             }
             OverlayClaim::ExtManager => Some(self.ext_manager_focus_handle(window, cx)),
             OverlayClaim::Settings => Some(self.settings_focus_handle(window, cx)),
-            OverlayClaim::BatchRename => Some(self.batch_focus_handle(window, cx)),
+            OverlayClaim::BatchRename => Some(self.batch_rename_focus(window, cx)),
             OverlayClaim::RenamingProfile => Some(self.rename_profile_focus(window, cx)),
             OverlayClaim::GettingStarted => {
                 if self.state.overlay.getting_started_step
@@ -277,7 +303,7 @@ impl App {
             OverlayClaim::CloudAdd => Some(self.cloud_add_focus(window, cx)),
             #[cfg(feature = "provider-host")]
             OverlayClaim::CloudRename => Some(self.rename_remote_focus(window, cx)),
-            OverlayClaim::TextlessModal => Some(self.overlay_focus(cx)),
+            OverlayClaim::QuickLook | OverlayClaim::TextlessModal => Some(self.overlay_focus(cx)),
             OverlayClaim::InlineRename => {
                 // Cursor-positioning side-effect fires once (initial_select_chars is taken).
                 let pending = self.rename_edit.as_mut().and_then(|edit| {
@@ -304,46 +330,6 @@ impl App {
         }
     }
 
-    /// Ensure both batch-rename inputs exist (pre-filled from state) and return the
-    /// focus handle of whichever field is currently active for the selected mode.
-    pub(crate) fn batch_focus_handle(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> FocusHandle {
-        let (pat0, rep0) = self
-            .state
-            .batch_rename
-            .as_ref()
-            .map(|b| (b.pattern.clone(), b.replacement.clone()))
-            .unwrap_or_default();
-        if self.batch_pattern_input.is_none() {
-            self.batch_pattern_input =
-                Some(crate::ui::text_input::single_line(window, cx, "", pat0));
-        }
-        if self.batch_replacement_input.is_none() {
-            self.batch_replacement_input =
-                Some(crate::ui::text_input::single_line(window, cx, "", rep0));
-        }
-        let mode = self.state.batch_rename.as_ref().map(|b| b.mode.clone());
-        if matches!(mode, Some(RenameMode::MultiCursor)) {
-            return self.overlay_focus(cx);
-        }
-        let use_replacement = matches!(mode, Some(RenameMode::Number))
-            || (matches!(mode, Some(RenameMode::Find))
-                && self.batch_rename_field == BatchRenameField::Replacement);
-        let input = if use_replacement {
-            self.batch_replacement_input.clone()
-        } else {
-            self.batch_pattern_input.clone()
-        };
-        if let Some(i) = input {
-            i.read(cx).focus_handle(cx)
-        } else {
-            self.overlay_focus(cx)
-        }
-    }
-
     /// A neutral focus handle for text-less modals (so they own the keyboard for
     /// Esc/button handling without an input field stealing it).
     pub(crate) fn overlay_focus(&mut self, cx: &mut Context<Self>) -> FocusHandle {
@@ -366,10 +352,10 @@ impl App {
                 "",
             ));
         }
-        if let Some(input) = &self.ext_manager_input {
-            input.read(cx).focus_handle(cx)
-        } else {
-            self.overlay_focus(cx)
+        // An extension's page has no search field.
+        match &self.ext_manager_input {
+            Some(input) if self.state.ext.details.is_none() => input.read(cx).focus_handle(cx),
+            _ => self.overlay_focus(cx),
         }
     }
 
@@ -383,27 +369,21 @@ impl App {
         if self.command_shortcut_capture.is_some() {
             return self.overlay_focus(cx);
         }
-        // An open choice dropdown owns the keyboard (its own search field).
-        if let Some(input) = self
-            .settings_ui
-            .drill
-            .as_ref()
-            .and_then(|d| d.input.as_ref())
-        {
-            return input.read(cx).focus_handle(cx);
-        }
-        if self.settings_input.is_none() {
-            self.settings_input = Some(crate::ui::text_input::single_line(
-                window,
-                cx,
-                rust_i18n::t!("sp_search_placeholder"),
-                "",
-            ));
-        }
-        if let Some(input) = &self.settings_input {
-            input.read(cx).focus_handle(cx)
-        } else {
-            self.overlay_focus(cx)
-        }
+        let search = self.settings_search_input(window, cx);
+        let ui = &self.settings_ui;
+        // An open list or sub-page with a field of its own is searched first; once the
+        // user is in another field of the sheet, leave them there.
+        let own = ui.drill.as_ref().and_then(|drill| drill.input.as_ref());
+        let hex = ui.color.as_ref().map(|color| &color.input);
+        let handles = [own, Some(&search), hex]
+            .map(|input| input.map(|input| input.read(cx).focus_handle(cx)));
+        let focused = handles
+            .iter()
+            .flatten()
+            .find(|handle| handle.is_focused(window));
+        focused
+            .or_else(|| handles.iter().flatten().next())
+            .cloned()
+            .unwrap_or_else(|| self.overlay_focus(cx))
     }
 }

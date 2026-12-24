@@ -154,8 +154,6 @@ impl App {
         self.apply_profile_icons();
         // Each profile carries its own theme — apply it on next render.
         self.theme_dirty = true;
-        // Re-apply the entering profile's sidebar width to the left dock next render.
-        self.sidebar_width_dirty = true;
         self.state.profile_ui.adding_bookmark = false;
         self.state.profile_ui.adding_tag = false;
         self.state.profile_ui.creating_tag = false;
@@ -196,75 +194,10 @@ impl App {
         }
 
         // Kick off directory loads for every pane in the restored tree
-        let show_hidden = self.state.settings.show_hidden;
         for tile_id in pane_ids {
-            let (loc, sort_col, sort_dir, folder_order) =
-                match self.state.pane_tree.tiles.get(tile_id) {
-                    Some(Tile::Pane(p)) => (
-                        p.location.clone(),
-                        p.sort_col.clone(),
-                        p.sort_dir.clone(),
-                        p.folder_order,
-                    ),
-                    _ => continue,
-                };
-            let path = match loc.fs_dir() {
-                Some(p) => p.to_path_buf(),
-                None => continue,
-            };
-            if let Ok(watcher) = atlas_core::fs::watcher::watch_path(&path, self.tx.clone()) {
-                self.watchers.insert(tile_id, watcher);
+            if let Some(location) = self.tab_data_for(tile_id).map(|tab| tab.location.clone()) {
+                self.spawn_list(tile_id, location);
             }
-            let op_id = self.state.next_op_id();
-            let ts = self.state.tab_states.entry(tile_id).or_default();
-            ts.load_state = atlas_model::tab::LoadState::Loading;
-            ts.last_nav_op_id = op_id;
-
-            let tx_clone = self.tx.clone();
-            self.rt.spawn(async move {
-                let started = std::time::Instant::now();
-                match atlas_core::fs::list::list_dir(
-                    &path,
-                    show_hidden,
-                    sort_col,
-                    sort_dir,
-                    folder_order,
-                )
-                .await
-                {
-                    Ok(entries) => {
-                        let has_excluded_items = super::fs_sync::has_excluded_directory_items(
-                            &path,
-                            show_hidden,
-                            entries.is_empty(),
-                        )
-                        .await;
-                        let _ =
-                            tx_clone.send(atlas_model::app_state::BgResult::DirListExclusions {
-                                tab: tile_id,
-                                op_id,
-                                has_excluded_items,
-                            });
-                        let _ = tx_clone.send(atlas_model::app_state::BgResult::DirListTiming {
-                            tab: tile_id,
-                            op_id,
-                            elapsed: started.elapsed(),
-                        });
-                        let _ = tx_clone.send(atlas_model::app_state::BgResult::DirListed {
-                            tab: tile_id,
-                            op_id,
-                            entries,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = tx_clone.send(atlas_model::app_state::BgResult::DirListError {
-                            tab: tile_id,
-                            op_id,
-                            error: e.to_string(),
-                        });
-                    }
-                }
-            });
         }
 
         // Persist the swap immediately so a crash before window close keeps the
@@ -314,7 +247,6 @@ impl App {
         profile.name = self.unique_profile_copy_name(&profile.name);
         self.state.profiles.profiles.push(profile);
         let new_idx = self.state.profiles.profiles.len() - 1;
-        self.state.profile_ui.confirming_delete_profile = None;
         self.switch_profile(new_idx);
     }
 
@@ -367,16 +299,39 @@ impl App {
         let Some(profile) = self.state.profiles.profiles.get_mut(idx) else {
             return;
         };
-        profile.name = trimmed.to_string();
+        let old = std::mem::replace(&mut profile.name, trimmed.to_string());
         atlas_core::util::config::save_profiles(&self.state.profiles);
+        let profiles = &self.state.profiles.profiles;
+        if profiles.iter().any(|profile| profile.name == old) {
+            return;
+        }
+        // The tags it keeps to itself know it by its name.
+        let new = trimmed.to_string();
+        for tag in &mut self.state.tag_cache.defs {
+            if tag.profile.as_ref() == Some(&old) {
+                tag.profile = Some(new.clone());
+            }
+        }
+        let rename = atlas_core::fs::tag_db::TagDbCmd::RenameProfile { old, new };
+        let _ = self.tag_db_tx.send(rename);
     }
 
-    pub(crate) fn delete_active_profile(&mut self) {
-        let idx = self.state.profiles.active_idx;
-        self.delete_profile(idx);
+    pub(crate) fn ask_to_delete_profile(&mut self, index: usize) {
+        let profiles = &self.state.profiles.profiles;
+        if profiles.len() <= 1 {
+            return;
+        }
+        if let Some(profile) = profiles.get(index) {
+            self.confirm(
+                rust_i18n::t!("confirm_delete_profile", name = profile.name.clone()),
+                rust_i18n::t!("confirm_delete_profile_note"),
+                rust_i18n::t!("cleanup_delete"),
+                move |this| this.delete_profile(index),
+            );
+        }
     }
 
-    pub(crate) fn delete_profile(&mut self, del_idx: usize) {
+    fn delete_profile(&mut self, del_idx: usize) {
         if self.state.profiles.profiles.len() <= 1 {
             return;
         }
@@ -391,7 +346,6 @@ impl App {
             // switch_profile can refuse (e.g. files open in a mounted vault);
             // never remove the profile that is still live.
             if self.state.profiles.active_idx == del_idx {
-                self.state.profile_ui.confirming_delete_profile = None;
                 return;
             }
         }
@@ -411,7 +365,6 @@ impl App {
                 *idx -= 1;
             }
         }
-        self.state.profile_ui.confirming_delete_profile = None;
         atlas_core::util::config::save_profiles(&self.state.profiles);
         if was_active {
             atlas_core::util::config::save_settings(&self.state.settings);

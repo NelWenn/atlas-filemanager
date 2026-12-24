@@ -2,7 +2,6 @@ use crate::app::{App, DockSplitAnimation, PaneAnimation, PaneAnimationKind};
 use atlas_model::layout_tree::{Container, LinearDir, Tile, TileId};
 use atlas_model::location::Location;
 use atlas_model::pane::TabData;
-use atlas_model::settings::ViewMode;
 use atlas_model::tab::{LoadState, TabState};
 use atlas_model::tag_cache::TagId;
 use std::collections::HashSet;
@@ -119,7 +118,7 @@ impl App {
         else {
             return;
         };
-        if !self.state.settings.disable_animations {
+        if !self.still() {
             self.dock_split_animations.insert(
                 linear,
                 DockSplitAnimation::new(vec![1.0, 1.0], if before { 0 } else { 1 }),
@@ -305,43 +304,21 @@ impl App {
             _ => None,
         };
 
-        let (start_path, view_mode, thumbnail_size, preview_enabled) = source_pane_id
-            .and_then(|pane_id| self.state.pane_tree.tiles.get(pane_id))
-            .and_then(|tile| {
-                if let Tile::Pane(td) = tile {
-                    Some(td)
-                } else {
-                    None
-                }
-            })
-            .map(|td| {
-                let path = if let Location::Directory(p) = &td.location {
-                    p.clone()
-                } else {
-                    home.clone()
-                };
-                (
-                    path,
-                    td.view_mode.clone(),
-                    td.thumbnail_size,
-                    td.preview_enabled,
-                )
-            })
+        // The new pane shows what the first one shows, folder or not.
+        let source = source_pane_id.and_then(|pane_id| self.tab_data_for(pane_id));
+        let location = source.map_or(Location::Directory(home.clone()), |td| td.location.clone());
+        let (view_mode, thumbnail_size, preview_enabled) = source
+            .map(|td| (td.view_mode.clone(), td.thumbnail_size, td.preview_enabled))
             .unwrap_or_else(|| {
                 (
-                    home,
                     self.state.settings.view_mode.clone(),
                     self.state.settings.thumbnail_size,
                     self.state.settings.show_inspector,
                 )
             });
 
-        let tab_data = TabData::with_view(
-            start_path.clone(),
-            view_mode,
-            thumbnail_size,
-            preview_enabled,
-        );
+        let mut tab_data = TabData::with_view(home, view_mode, thumbnail_size, preview_enabled);
+        tab_data.location = location.clone();
         let new_pane_id = self.state.pane_tree.tiles.insert_pane(tab_data);
         self.state
             .tab_states
@@ -363,7 +340,7 @@ impl App {
             });
         self.push_focus_history();
         self.state.focused_tile = new_pane_id;
-        if !self.state.settings.disable_animations {
+        if !self.still() {
             self.pane_animations.insert(
                 new_pane_id,
                 PaneAnimation::new(if vertical {
@@ -399,11 +376,13 @@ impl App {
         self.insert_split_tile(split_source, new_pane_id, vertical);
 
         if cloned_loaded_snapshot {
-            if !self.state.settings.disable_animations {
+            // The copied listing stands in for one that would have watched the folder.
+            self.watch_location(new_pane_id, &location);
+            if !self.still() {
                 self.pane_items_appear.insert(new_pane_id, Instant::now());
             }
         } else {
-            self.navigate(new_pane_id, start_path);
+            self.navigate_to(new_pane_id, location, crate::app::nav::NavKind::Push);
         }
     }
 
@@ -532,7 +511,7 @@ impl App {
             format!("new={} pending={}", panes.len(), self.pane_closing.len())
         });
         let pending_before = self.pane_closing.len();
-        if self.state.settings.disable_animations {
+        if self.still() {
             let mut remove: Vec<TileId> = self.pane_closing.keys().copied().collect();
             self.pane_closing.clear();
             remove.extend_from_slice(panes);
@@ -679,7 +658,7 @@ impl App {
             tabs.add_child(new_tile_id);
             tabs.set_active(new_tile_id);
         }
-        if !self.state.settings.disable_animations {
+        if !self.still() {
             self.pane_animations
                 .insert(new_tile_id, PaneAnimation::new(PaneAnimationKind::NewTab));
         }
@@ -720,20 +699,6 @@ impl App {
     /// Show every file carrying `tag` in the requested pane.
     pub(crate) fn open_tag_results(&mut self, pane_id: TileId, tag: TagId) {
         self.navigate_to(pane_id, Location::Tag(tag), crate::app::nav::NavKind::Push);
-    }
-
-    pub(crate) fn open_space_lens(&mut self, pane_id: TileId, path: PathBuf) {
-        let tab_data = TabData::with_view(
-            path.clone(),
-            ViewMode::Details,
-            self.state.settings.thumbnail_size,
-            false,
-        );
-        if let Some(new_tile_id) = self.insert_tab(pane_id, tab_data) {
-            let mut lens = atlas_core::space_lens::SpaceLensState::default();
-            lens.open_for_path(path);
-            self.space_lens.insert(new_tile_id, lens);
-        }
     }
 
     pub(crate) fn wrap_pane_in_tabs(&mut self, pane_id: TileId) -> Option<TileId> {
@@ -845,7 +810,7 @@ impl App {
                         tab_id.0, tabs_id.0, tab_count
                     )
                 });
-                if self.state.settings.disable_animations {
+                if self.still() {
                     self.remove_panes_from_tree(&[tab_id]);
                 } else {
                     self.tab_closing.insert(tab_id, Instant::now());
@@ -1057,7 +1022,6 @@ impl App {
         self.state.pane_tree.tiles.remove(pane_id);
         self.state.tab_states.remove(&pane_id);
         self.file_filter_projections.remove(&pane_id);
-        self.space_lens.remove(&pane_id);
         self.watchers.remove(&pane_id);
         self.state.clear_preview(pane_id);
         self.drop_pane_signal(pane_id);

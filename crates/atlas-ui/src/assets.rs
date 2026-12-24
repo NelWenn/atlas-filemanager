@@ -12,8 +12,6 @@ use std::borrow::Cow;
 /// `gpui-component` asset bundle so its built-in `IconName` set keeps working.
 pub struct AtlasAssets;
 
-pub(crate) const VAULT_FOLDER_ART: &str = "illustrations/vault-folder-lock.png";
-
 pub fn bundled_fonts() -> Vec<Cow<'static, [u8]>> {
     vec![
         Cow::Borrowed(include_bytes!("../assets/fonts/geist/Geist-Variable.ttf")),
@@ -40,15 +38,15 @@ macro_rules! phosphor_icons {
     };
 }
 
-macro_rules! liquid_glass_filetype_icons {
+macro_rules! filetype_icons {
     ($($name:literal),* $(,)?) => {
-        const LIQUID_GLASS_PATHS: &[&str] = &[$(concat!("icons/filetypes/liquid-glass/", $name, ".png")),*];
-        /// Resolve an `icons/filetypes/liquid-glass/<name>.png` path to embedded bytes.
-        pub(crate) fn liquid_glass_filetype(path: &str) -> Option<&'static [u8]> {
+        const FILETYPE_ART_PATHS: &[&str] = &[$(concat!("icons/filetypes/mac/", $name, ".png")),*];
+        /// Resolve an `icons/filetypes/mac/<name>.png` path to embedded bytes.
+        pub(crate) fn filetype_art(path: &str) -> Option<&'static [u8]> {
             match path {
                 $(
-                    concat!("icons/filetypes/liquid-glass/", $name, ".png") => Some(include_bytes!(
-                        concat!("../assets/icons/filetypes/liquid-glass/", $name, ".png")
+                    concat!("icons/filetypes/mac/", $name, ".png") => Some(include_bytes!(
+                        concat!("../assets/icons/filetypes/mac/", $name, ".png")
                     )),
                 )*
                 _ => None,
@@ -57,13 +55,24 @@ macro_rules! liquid_glass_filetype_icons {
     };
 }
 
+/// What [`app_icon`] resolves: art in its own colours.
+const APP_ICON_PATHS: &[&str] = &[
+    "icons/atlas-logo.png",
+    "icons/atlas-app-icon.png",
+    "icons/brands/google-drive.svg",
+    "icons/brands/onedrive.svg",
+    "icons/brands/dropbox.svg",
+];
+
 fn app_icon(path: &str) -> Option<&'static [u8]> {
     match path {
-        VAULT_FOLDER_ART => Some(include_bytes!(
-            "../assets/illustrations/vault-folder-lock.png"
-        )),
         "icons/atlas-logo.png" => Some(include_bytes!("../assets/icons/atlas-logo.png")),
         "icons/atlas-app-icon.png" => Some(include_bytes!("../assets/icons/atlas-app-icon.png")),
+        "icons/brands/google-drive.svg" => {
+            Some(include_bytes!("../assets/icons/brands/google-drive.svg"))
+        }
+        "icons/brands/onedrive.svg" => Some(include_bytes!("../assets/icons/brands/onedrive.svg")),
+        "icons/brands/dropbox.svg" => Some(include_bytes!("../assets/icons/brands/dropbox.svg")),
         _ => None,
     }
 }
@@ -74,7 +83,6 @@ phosphor_icons!(
     "info",
     "keyboard",
     "text-aa",
-    "text-t",
     "gauge",
     "cursor-click",
     "drop",
@@ -97,6 +105,7 @@ phosphor_icons!(
     "film-strip",
     "folder",
     "lock-simple",
+    "lock-simple-open",
     "cloud",
     "tag",
     "clock-counter-clockwise",
@@ -104,9 +113,14 @@ phosphor_icons!(
     "hard-drive",
     "hard-drive-system",
     "usb",
-    "bookmark-simple",
     "caret-down",
+    "caret-left",
     "caret-right",
+    "dots-three",
+    "caption-close",
+    "caption-minimize",
+    "caption-maximize",
+    "caption-restore",
     "magnifying-glass",
     "trash",
     "globe-simple",
@@ -115,7 +129,7 @@ phosphor_icons!(
     "terminal-window",
     "grid-four",
     "list-bullets",
-    "list-dashes",
+    "list-columns",
     "columns",
     "copy-simple",
     "scissors",
@@ -134,6 +148,7 @@ phosphor_icons!(
     "split-horizontal",
     "split-vertical",
     "sidebar-simple",
+    "sidebar-simple-right",
     "eye",
     "pencil-simple",
     "arrow-counter-clockwise",
@@ -152,6 +167,9 @@ phosphor_icons!(
     "arrow-down",
     "tray-arrow-down",
     "file-zip",
+    "pause-fill",
+    "play-fill",
+    "warning-circle",
     // Sidebar duotone variants (Phosphor Duotone: 20% opacity fill + crisp outline).
     "house-duotone",
     "monitor-duotone",
@@ -173,22 +191,35 @@ phosphor_icons!(
     "tray-arrow-down-duotone",
     "clock-counter-clockwise-duotone",
     "tag-duotone",
-    "bookmark-simple-duotone",
     "star-duotone",
 );
 
-liquid_glass_filetype_icons!(
+filetype_icons!(
     "archive",
+    "archive-small",
     "audio",
+    "audio-small",
     "code",
+    "code-small",
     "document",
+    "document-small",
     "file",
+    "file-small",
     "folder",
+    "folder-empty",
+    "folder-small",
     "image",
+    "image-small",
     "pdf",
+    "pdf-small",
     "presentation",
+    "presentation-small",
     "python",
+    "python-small",
+    "spreadsheet",
+    "spreadsheet-small",
     "video",
+    "video-small",
 );
 
 impl AssetSource for AtlasAssets {
@@ -199,7 +230,7 @@ impl AssetSource for AtlasAssets {
         if let Some(bytes) = app_icon(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        if let Some(bytes) = liquid_glass_filetype(path) {
+        if let Some(bytes) = filetype_art(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
         gpui_component_assets::Assets.load(path)
@@ -212,15 +243,8 @@ impl AssetSource for AtlasAssets {
         paths.extend(
             PHOSPHOR_PATHS
                 .iter()
-                .chain(LIQUID_GLASS_PATHS.iter())
-                .chain(
-                    [
-                        "icons/atlas-logo.png",
-                        "icons/atlas-app-icon.png",
-                        VAULT_FOLDER_ART,
-                    ]
-                    .iter(),
-                )
+                .chain(FILETYPE_ART_PATHS.iter())
+                .chain(APP_ICON_PATHS.iter())
                 .filter(|name| name.starts_with(path))
                 .map(|name| SharedString::from(*name)),
         );
@@ -239,15 +263,8 @@ mod tests {
         let registry = gpui::AssetRegistry::from(AtlasAssets);
         for path in PHOSPHOR_PATHS
             .iter()
-            .chain(LIQUID_GLASS_PATHS.iter())
-            .chain(
-                [
-                    "icons/atlas-logo.png",
-                    "icons/atlas-app-icon.png",
-                    VAULT_FOLDER_ART,
-                ]
-                .iter(),
-            )
+            .chain(FILETYPE_ART_PATHS.iter())
+            .chain(APP_ICON_PATHS.iter())
         {
             let bytes = registry
                 .load(path)

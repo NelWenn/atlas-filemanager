@@ -1,37 +1,20 @@
-//! `FilePanel`: a gpui-component `Panel` wrapping one file-view pane.
+//! `FilePanel`: the view of one pane's files. It holds a weak handle back to `App` and
+//! renders the pane by delegating to `App::render_pane`.
 //!
-//! Phase A: the central tabs/splits are now a `gpui_component::dock::DockArea`. The
-//! Dock owns the interactive layout (tab drag/reorder, drag-to-split, close), so
-//! each pane must be its own `Entity` implementing the `Panel` trait. `FilePanel`
-//! holds a weak handle back to `App` and renders the pane by delegating to the
-//! existing `App::render_pane` (which dispatches Details/Grid/List/Miller).
-//!
-//! The Dock caches the active panel's content (`.cached()`), so the surrounding
-//! DockArea drives invalidation. Avoid observing every `App` repaint here: doing so
-//! invalidates every file panel on each app notify and makes window movement stutter.
+//! It is cached: it must not observe every `App` repaint, which would invalidate every
+//! pane on each notify and make window movement stutter.
 
 use crate::app::{App as AtlasApp, PaneSignal};
-use crate::input::action::Action;
-use crate::ui::icons::{icon, AtlasIcon};
-use crate::ui::motion::MotionFeedbackExt as _;
-use crate::ui::tooltips::shortcut_tooltip;
-use atlas_core::util::display::display_name;
 use atlas_model::pane::TabId;
 use gpui::prelude::*;
-use gpui::ColorExt as _;
-use gpui::{
-    div, px, AnyView, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    MouseButton, Render, SharedString, WeakEntity, Window,
-};
-use gpui_component::dock::{Panel, PanelEvent, PanelInfo, PanelState};
-use gpui_component::{h_flex, ActiveTheme as _, ElementExt as _};
+use gpui::{div, AnyView, Context, Entity, IntoElement, Render, WeakEntity, Window};
+use gpui_component::ElementExt as _;
 
 pub struct FilePanel {
     /// Weak handle to the orchestrator that owns `AppState`.
     app: WeakEntity<AtlasApp>,
     /// Stable identity of the pane this panel renders (also its layout-tree tile id).
     pub(crate) pane_id: TabId,
-    focus_handle: FocusHandle,
     content: Entity<PaneContentView>,
 }
 
@@ -85,167 +68,8 @@ impl FilePanel {
         Self {
             app: app.downgrade(),
             pane_id,
-            focus_handle: cx.focus_handle(),
             content,
         }
-    }
-}
-
-impl EventEmitter<PanelEvent> for FilePanel {}
-
-impl Focusable for FilePanel {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl Panel for FilePanel {
-    fn panel_name(&self) -> &'static str {
-        "FilePanel"
-    }
-
-    /// Hide the trailing "..." toolbar menu (and its grey suffix box) on file panes.
-    fn show_toolbar(&self, _cx: &gpui::App) -> bool {
-        false
-    }
-
-    fn title(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (label, tex) = self
-            .app
-            .upgrade()
-            .map(|a| {
-                let app = a.read(cx);
-                let active_theme = app.state.profiles.active().theme.as_str();
-                let windows_theme = crate::ui::icons::is_windows_theme(active_theme);
-
-                let effective_loc = app.effective_pane_location(self.pane_id);
-                let path = effective_loc
-                    .as_ref()
-                    .and_then(|loc| loc.fs_dir().map(|p| p.to_path_buf()));
-                let label = effective_loc
-                    .as_ref()
-                    .map(|loc| display_name(&loc.display_path()))
-                    .unwrap_or_else(|| rust_i18n::t!("fallback_tab_title").to_string());
-
-                let tex = if windows_theme {
-                    path.as_ref().and_then(|p| app.grid_thumbnail(p))
-                } else {
-                    None
-                };
-
-                (label, tex)
-            })
-            .unwrap_or_else(|| (rust_i18n::t!("fallback_tab_title").to_string(), None));
-        let pane_id = self.pane_id;
-        let app = self.app.clone();
-        let muted = cx.theme().muted_foreground;
-        let hover_bg = cx.theme().border.opacity(0.45);
-        let danger = cx.theme().danger;
-        let title = h_flex()
-            .id(SharedString::from(format!("file-tab-label-{}", pane_id.0)))
-            .relative()
-            .min_w(px(0.))
-            .items_center()
-            .gap(px(8.))
-            .when_some(tex, |s, tex| s.child(gpui::img(tex).size(px(16.0))))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(SharedString::from(label)),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("file-tab-close-{}", pane_id.0)))
-                    .flex_none()
-                    .size(px(20.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_color(muted)
-                    .motion_feedback()
-                    .hover(|this| this.bg(hover_bg).text_color(danger))
-                    .child(icon(AtlasIcon::X, 11.0, muted))
-                    .tooltip(|window, cx| {
-                        shortcut_tooltip(
-                            rust_i18n::t!("tooltip_tab_close_title").to_string(),
-                            rust_i18n::t!("tooltip_tab_close_desc").to_string(),
-                            &["ctrl-w"],
-                            window,
-                            cx,
-                        )
-                    })
-                    .on_mouse_down(MouseButton::Left, move |_ev, _window, cx| {
-                        if let Some(app) = app.upgrade() {
-                            app.update(cx, |app, cx| {
-                                app.process_actions(vec![Action::CloseTab(pane_id)]);
-                                cx.notify();
-                            });
-                        }
-                        cx.stop_propagation();
-                    }),
-            );
-
-        title.into_any_element()
-    }
-
-    fn title_suffix(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        let pane_id = self.pane_id;
-        let app = self.app.clone();
-        let muted = cx.theme().muted_foreground;
-        let hover_bg = cx.theme().border.opacity(0.45);
-        let accent = cx.theme().accent;
-
-        Some(
-            div()
-                .id(SharedString::from(format!("file-tab-new-{}", pane_id.0)))
-                .flex_none()
-                .size(px(24.))
-                .rounded(px(7.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_color(muted)
-                .motion_feedback()
-                .hover(|this| this.bg(hover_bg).text_color(accent))
-                .child(icon(AtlasIcon::Plus, 14.0, muted))
-                .tooltip(|window, cx| {
-                    shortcut_tooltip(
-                        rust_i18n::t!("tooltip_tab_new_title").to_string(),
-                        rust_i18n::t!("tooltip_tab_new_desc").to_string(),
-                        &["ctrl-t"],
-                        window,
-                        cx,
-                    )
-                })
-                .on_mouse_down(MouseButton::Left, move |_ev, _window, cx| {
-                    if let Some(app) = app.upgrade() {
-                        app.update(cx, |app, cx| {
-                            app.process_actions(vec![Action::NewTab(pane_id)]);
-                            cx.notify();
-                        });
-                    }
-                    cx.stop_propagation();
-                }),
-        )
-    }
-
-    /// Serialize the pane identity into the dumped layout so the reconcile path can
-    /// map a dumped `FilePanel` node back to its `TileId`.
-    fn dump(&self, _cx: &App) -> PanelState {
-        let mut state = PanelState::new(self);
-        state.info = PanelInfo::Panel(serde_json::json!({ "pane_id": self.pane_id.0 }));
-        state
     }
 }
 

@@ -1,17 +1,12 @@
 use gpui::prelude::*;
 use gpui::ColorExt as _;
-use gpui::{
-    div, px, relative, AnyElement, Context, Entity, Focusable, MouseButton, SharedString, Window,
-};
+use gpui::{div, px, relative, AnyElement, Context, Entity, MouseButton, SharedString, Window};
 use gpui_component::{h_flex, v_flex, ActiveTheme as _, ElementExt as _};
 
 use crate::app::{App, PaneAnimationKind};
 use crate::ui::dock::drag::{tab_drag_entity, TabDrag};
-use crate::ui::glass::{backdrop_tint, GlassExt};
-use crate::ui::icons::{icon, is_windows_theme, AtlasIcon};
 use crate::ui::layout_region::{layout_region, timed_layout_region, LayoutRegionTimings};
 use crate::ui::pane_panel::FilePanel;
-use atlas_core::util::display::display_name;
 use atlas_model::layout_tree::{Container, LinearDir, Tile, TileId};
 use atlas_model::location::Location;
 use std::{collections::HashSet, sync::OnceLock, time::Instant};
@@ -45,24 +40,6 @@ const PANE_TABS_BAR_TIMINGS: LayoutRegionTimings = LayoutRegionTimings {
     request_layout: "pane.tabs_bar.request_layout",
     prepaint: "pane.tabs_bar.prepaint",
     paint: "pane.tabs_bar.paint",
-};
-#[allow(dead_code)]
-const PANE_CONTENT_SHELL_TIMINGS: LayoutRegionTimings = LayoutRegionTimings {
-    request_layout: "pane.content_shell.request_layout",
-    prepaint: "pane.content_shell.prepaint",
-    paint: "pane.content_shell.paint",
-};
-#[allow(dead_code)]
-const PANE_CONTENT_LAYERS_TIMINGS: LayoutRegionTimings = LayoutRegionTimings {
-    request_layout: "pane.content_layers.request_layout",
-    prepaint: "pane.content_layers.prepaint",
-    paint: "pane.content_layers.paint",
-};
-#[allow(dead_code)]
-const PANE_BODY_TIMINGS: LayoutRegionTimings = LayoutRegionTimings {
-    request_layout: "pane.body.request_layout",
-    prepaint: "pane.body.prepaint",
-    paint: "pane.body.paint",
 };
 const PANE_DROP_ZONES_TIMINGS: LayoutRegionTimings = LayoutRegionTimings {
     request_layout: "pane.drop_zones.request_layout",
@@ -319,34 +296,42 @@ impl gpui::Render for PaneTabsView {
     }
 }
 
-fn split_drop_zone(kind: AtlasIcon) -> gpui::Div {
-    div()
-        .absolute()
-        .opacity(0.0)
-        .bg(gpui::transparent_black())
-        .drag_over::<TabDrag>(|s, _, _, _| s.opacity(1.0).bg(gpui::hsla(0.58, 0.70, 0.42, 0.24)))
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .size(crate::ui::rem_px(58.))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(gpui::hsla(0.58, 0.84, 0.58, 0.78))
-                        .bg(gpui::hsla(0.58, 0.78, 0.30, 0.58))
-                        .shadow_lg()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(kind, 26.0, gpui::hsla(0.58, 0.90, 0.84, 1.0))),
-                ),
-        )
-}
+/// Where a dragged tab may land in a pane. `(id, hit, lit, split)`: the area that reacts,
+/// the area it lights up (left, top, width, height, as fractions of the pane) and, unless
+/// the tab joins the pane, the split it makes: (stacked, before).
+type Zone = (&'static str, [f32; 4], [f32; 4], Option<(bool, bool)>);
+const DROP_ZONES: [Zone; 5] = [
+    (
+        "drop-left",
+        [0.0, 0.25, 0.35, 0.5],
+        [0.0, 0.0, 0.5, 1.0],
+        Some((false, true)),
+    ),
+    (
+        "drop-right",
+        [0.65, 0.25, 0.35, 0.5],
+        [0.5, 0.0, 0.5, 1.0],
+        Some((false, false)),
+    ),
+    (
+        "drop-top",
+        [0.0, 0.0, 1.0, 0.25],
+        [0.0, 0.0, 1.0, 0.5],
+        Some((true, true)),
+    ),
+    (
+        "drop-bottom",
+        [0.0, 0.75, 1.0, 0.25],
+        [0.0, 0.5, 1.0, 0.5],
+        Some((true, false)),
+    ),
+    (
+        "drop-join",
+        [0.35, 0.25, 0.3, 0.5],
+        [0.0, 0.0, 1.0, 1.0],
+        None,
+    ),
+];
 
 impl App {
     pub(crate) fn render_custom_dock(
@@ -426,11 +411,10 @@ impl App {
         self.pane_tabs_fp.retain(|id, _| tiles.get(*id).is_some());
         self.pane_tabs_bounds
             .retain(|id, _| tiles.get(*id).is_some());
-        self.details_row_rings
-            .retain(|id, _| tiles.get(*id).is_some());
 
         let view = cx.entity();
-        crate::ui::current_bounds::current_bounds(move |bounds, window, cx| {
+        let shadows = view.clone();
+        let dock = crate::ui::current_bounds::current_bounds(move |bounds, window, cx| {
             view.update(cx, |this, cx| {
                 // Use this layout pass's constraints. Measuring after building
                 // the absolute slots made them trail window resize by a frame.
@@ -446,8 +430,29 @@ impl App {
                     .unwrap_or_else(|| div().size_full().into_any_element());
                 this.with_root_drop_zones(content, window, cx)
             })
-        })
-        .into_any_element()
+        });
+        div()
+            .relative()
+            .size_full()
+            // Under the panes and outside their clips: the layout above runs in prepaint,
+            // so these are this very frame's rectangles.
+            .child(
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, cx| {
+                        let zoom = f32::from(window.rem_size()) / crate::ui::BASE_PX;
+                        let radius = px(crate::ui::kit::CARD_RADIUS * zoom);
+                        let shadow = crate::ui::kit::card_shadow(crate::ui::kit::ink(cx).dark);
+                        for card in &shadows.read(cx).dock_cards.clone() {
+                            window.paint_drop_shadows(*card, gpui::Corners::all(radius), &shadow);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(dock)
+            .into_any_element()
     }
 
     fn with_root_drop_zones(
@@ -479,7 +484,7 @@ impl App {
         }
         let band = 20.0 * f32::from(window.rem_size()) / crate::ui::BASE_PX;
         let accent = cx.theme().accent;
-        let animate = !self.state.settings.disable_animations && !cx.reduce_motion();
+        let animate = !self.still();
         let preview_app = cx.entity();
         // Canvas paints without a hitbox. Its translucent prediction therefore
         // cannot intercept the pointer or turn the whole half-window into a zone.
@@ -596,7 +601,7 @@ impl App {
         let active_animation = self
             .dock_split_animations
             .values()
-            .filter(|animation| !self.state.settings.disable_animations && !animation.done())
+            .filter(|animation| !self.still() && !animation.done())
             .max_by_key(|animation| animation.started)
             .map(|animation| animation.started);
         if !self.collect_flat_layout(
@@ -675,8 +680,13 @@ impl App {
             self.dock_settling = false;
         }
 
+        self.dock_cards.clear();
         for (pane, is_closing, is_opening, previous, rect, paint_offset) in slots {
             let current_rect = pane.rect;
+            self.dock_cards.push(gpui::Bounds {
+                origin: bounds.origin + gpui::point(px(current_rect.x), px(current_rect.y)),
+                size: gpui::size(px(current_rect.w.max(0.0)), px(current_rect.h.max(0.0))),
+            });
             let hold = held.contains(&pane.tile);
             let (rect, paint_offset) = match previous.filter(|_| hold) {
                 // Waiting for its reflow turn: keep last frame's bounds exactly so
@@ -986,14 +996,14 @@ impl App {
                     .dock_split_animations
                     .get(&id)
                     .filter(|animation| {
-                        !self.state.settings.disable_animations
+                        !self.still()
                             && !animation.done()
                             && animation.from.len() == linear.children.len()
                     })
                     .cloned();
                 let sum: f32 = final_shares.iter().copied().filter(|v| *v > 0.0).sum();
                 let shares = if final_shares.len() == linear.children.len() && sum > f32::EPSILON {
-                    self.dock_split_shares(id, final_shares, window, cx)
+                    self.dock_split_shares(id, final_shares, window)
                 } else {
                     vec![1.0; linear.children.len()]
                 };
@@ -1289,7 +1299,7 @@ impl App {
                 }
                 let sum: f32 = final_shares.iter().copied().filter(|v| *v > 0.0).sum();
                 let shares = if final_shares.len() == children.len() && sum > f32::EPSILON {
-                    self.dock_split_shares(id, final_shares, window, cx)
+                    self.dock_split_shares(id, final_shares, window)
                 } else {
                     vec![1.0; children.len()]
                 };
@@ -1420,7 +1430,7 @@ impl App {
     }
 
     fn split_motion_for_tile(&self, id: TileId) -> Option<SplitMotion> {
-        if self.state.settings.disable_animations {
+        if self.still() {
             return None;
         }
         match self.state.pane_tree.tiles.get(id)? {
@@ -1453,23 +1463,12 @@ impl App {
         id: TileId,
         final_shares: Vec<f32>,
         window: &mut Window,
-        cx: &mut Context<Self>,
     ) -> Vec<f32> {
         let Some(anim) = self.dock_split_animations.get(&id) else {
             return final_shares;
         };
-        if anim.to.len() != final_shares.len() {
+        if anim.to.len() != final_shares.len() || anim.done() || self.still() {
             self.dock_split_animations.remove(&id);
-            if !self.is_pane_or_dock_animating() {
-                self.flush_pending_column_reflows(cx);
-            }
-            return final_shares;
-        }
-        if anim.done() || self.state.settings.disable_animations {
-            self.dock_split_animations.remove(&id);
-            if !self.is_pane_or_dock_animating() {
-                self.flush_pending_column_reflows(cx);
-            }
             return final_shares;
         }
         // FLIP: layout jumps to final shares once. Cached paint moves from the
@@ -1556,15 +1555,20 @@ impl App {
             child.0.hash(&mut h);
             if let Some(t) = self.tab_data_for(*child) {
                 t.location.display_path().hash(&mut h);
-                if let Some(p) = t.location.fs_dir() {
-                    self.grid_thumbnail(&p.to_path_buf()).is_some().hash(&mut h);
-                }
+                // The path starts at a volume, whose name is known once it has been looked up.
+                let root = t.location.fs_dir().and_then(|dir| dir.ancestors().last());
+                root.and_then(crate::ui::humanize::volume_name).hash(&mut h);
+                std::mem::discriminant(&t.view_mode).hash(&mut h);
+                (t.history.len(), t.history_forward.len(), t.is_branch_view).hash(&mut h);
             }
+            let tab = self.state.tab_states.get(child);
+            tab.is_some_and(|tab| tab.search.active).hash(&mut h);
+            self.watcher_failed(*child).hash(&mut h);
             if let Some(started) = self.tab_closing.get(child) {
                 hash_instant(&mut h, *started);
             }
             self.pane_closing.contains_key(child).hash(&mut h);
-            if let Some(anim) = (!self.state.settings.disable_animations)
+            if let Some(anim) = (!self.still())
                 .then(|| self.pane_animation_for(*child))
                 .flatten()
             {
@@ -1575,29 +1579,16 @@ impl App {
         // Global state that changes chrome, Alt overlay for Hyprland
         // drag, and active drag state for body drop zones.
         self.state.profiles.active().theme.hash(&mut h);
-        // Tab icons come from the icon pack and arrive asynchronously.
-        std::mem::discriminant(&self.state.settings.icon_style).hash(&mut h);
-        self.state.settings.native_executable_icons.hash(&mut h);
-        self.file_icon(&App::file_icon_ref_for_path(
-            std::path::PathBuf::new(),
-            true,
-        ))
-        .texture()
-        .map(|tex| tex.id)
-        .hash(&mut h);
         self.state.settings.glass_opacity.to_bits().hash(&mut h);
-        let show_client_titlebar = self.show_client_titlebar(window);
-        show_client_titlebar.hash(&mut h);
-        if show_client_titlebar {
-            f32::from(window.viewport_size().width)
-                .to_bits()
-                .hash(&mut h);
-        }
-        self.state.settings.disable_animations.hash(&mut h);
+        // The header of a corner pane carries the window's own buttons.
+        self.show_client_titlebar(window).hash(&mut h);
+        self.sidebar_open().hash(&mut h);
+        self.state.settings.show_inspector.hash(&mut h);
+        self.state.profiles.active().pinned_commands.hash(&mut h);
+        self.state.all_pane_tile_ids().len().hash(&mut h);
+        self.still().hash(&mut h);
         self.state.settings.dim_inactive_panes.hash(&mut h);
-        if self.state.settings.dim_inactive_panes {
-            self.state.focused_tile.0.hash(&mut h);
-        }
+        children.contains(&self.state.focused_tile).hash(&mut h);
         window.modifiers().alt.hash(&mut h);
         window.modifiers().control.hash(&mut h);
         cx.has_active_drag().hash(&mut h);
@@ -1633,72 +1624,52 @@ impl App {
         let active = active
             .filter(|id| children.contains(id))
             .or_else(|| children.first().copied());
-        let active_theme = self.state.profiles.active().theme.as_str();
-        let is_glass = active_theme.ends_with(" Glass");
-        let windows_theme = is_windows_theme(active_theme);
-        // The pane card is the list surface; the window canvas behind it is
-        // `background`. Themes where the two differ read as one canvas + card.
+        // The card is the list surface; the window canvas around it is `background`.
         let panel_bg = cx.theme().colors.list;
         let active_id = active.unwrap_or_else(|| *children.first().unwrap());
-        let content = active
-            .map(|id| {
-                if self.should_render_pane_body(id) {
-                    // Zed pattern (pane_group.rs:554): pane cached as AnyView. If the
-                    // pane was not notified and its bounds did not change, GPUI reuses
-                    // the previous layout, hitboxes, and primitives: one Taffy node
-                    // instead of roughly 250.
-                    gpui::AnyView::from(self.get_or_make_file_panel(id, cx))
-                        .cached(gpui::StyleRefinement::default().size_full())
-                        .into_any_element()
-                } else {
-                    crate::perf::count("render.pane_body_skipped");
-                    div().size_full().into_any_element()
-                }
-            })
-            .unwrap_or_else(|| {
-                div()
-                    .w_full()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .min_w(px(0.))
+        // Zed pattern (pane_group.rs:554): pane cached as AnyView. If the pane was not
+        // notified and its bounds did not change, GPUI reuses the previous layout,
+        // hitboxes, and primitives: one Taffy node instead of roughly 250.
+        let content = active.map_or_else(
+            || div().size_full().into_any_element(),
+            |id| {
+                gpui::AnyView::from(self.get_or_make_file_panel(id, cx))
+                    .cached(gpui::StyleRefinement::default().size_full())
                     .into_any_element()
-            });
-        let content = if let Some(active) = active {
-            let is_focused = self.state.focused_tile == active;
-            let has_filter = self
-                .state
-                .tab_states
-                .get(&active)
-                .is_some_and(|ts| ts.search.active && !ts.search.query.is_empty());
-            let mut pane_box = div().size_full().relative().child(content);
-
-            // Only the active pane renders the full floating menu (view switcher + file/folder toggles).
-            // Inactive splits do not render the floating controls, avoiding lag across multiple splits.
-            if is_focused || has_filter {
-                let (filter_pill, controls_pill) = self.render_pane_pills(active, window, cx);
-                pane_box = pane_box.child(filter_pill).child(controls_pill);
-            }
-            self.with_split_drop_zones(active, pane_box.into_any_element(), cx)
-        } else {
-            content
+            },
+        );
+        let content = match active {
+            Some(active) => self.with_split_drop_zones(active, content, cx),
+            None => content,
         };
 
+        let view = cx.entity();
+        let dimmed = self.state.settings.dim_inactive_panes && self.state.focused_tile != active_id;
         let panel = FastPaneShell::new(
-            active_id,
-            self.render_tab_strip(children, active, window, cx),
+            move |bounds, window, cx| {
+                view.update(cx, |this, cx| {
+                    v_flex()
+                        .w_full()
+                        .child(this.render_pane_header(
+                            active_id,
+                            children.len(),
+                            bounds,
+                            window,
+                            cx,
+                        ))
+                        .children(this.render_tab_strip(children, active, window, cx))
+                        .into_any_element()
+                })
+            },
             content,
         )
         .size_full()
         .min_w(px(0.))
         .min_h(px(0.))
-        .overflow_hidden()
-        .when(
-            self.state.settings.dim_inactive_panes && self.state.focused_tile != active_id,
-            |s| s.opacity(0.65),
-        )
-        .when(is_glass, |s| s.glass_surface(panel_bg))
-        // Islands separate by tone and gutter, never by an outline.
-        .when(!is_glass, |s| s.rounded(cx.theme().radius_lg).bg(panel_bg));
+        .rounded(crate::ui::rem_px(crate::ui::kit::CARD_RADIUS))
+        .rounded_smoothing_ios()
+        .bg(panel_bg)
+        .veil(dimmed.then(|| panel_bg.opacity(0.35)));
 
         let is_mod = window.modifiers().alt;
         let activate_drag_app = cx.entity().clone();
@@ -1773,132 +1744,90 @@ impl App {
         timed_layout_region("pane.shell", PANE_SHELL_TIMINGS, panel).into_any_element()
     }
 
-    fn should_render_pane_body(&self, _pane_id: TileId) -> bool {
-        true
-    }
-
+    /// The strip only exists once there is something to switch between; it unrolls
+    /// under the header when a second tab opens.
     fn render_tab_strip(
         &mut self,
         children: Vec<TileId>,
         active: Option<TileId>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-        let active_theme = self.state.profiles.active().theme.as_str();
-        let is_glass = active_theme.ends_with(" Glass");
-        let tab_bar_bg = if is_glass {
-            cx.theme().tab_bar
-        } else {
-            backdrop_tint(cx.theme().tab_bar, 0.16)
+    ) -> Option<AnyElement> {
+        use crate::ui::views::tabs_bar_element::{
+            TabBarItem, TabDropGeometry, TabsBarElement, STRIP_HEIGHT,
         };
-        let active_bg = if is_glass {
-            cx.theme().tab_active
-        } else {
-            backdrop_tint(cx.theme().tab_active, 0.22)
-        };
-        let active_fg = cx.theme().tab_active_foreground;
-        let tab_fg = cx.theme().tab_foreground;
-        let windows_theme = is_windows_theme(active_theme);
-        let hover_bg = if is_glass {
-            cx.theme().list_hover
-        } else {
-            border.opacity(0.22)
-        };
-
-        let app = cx.entity();
-        let strip_height = crate::ui::rem_px(if windows_theme { 46.0 } else { 40.0 });
-        let font = crate::ui::surface::chrome_ui_font(window);
-        let font_size = crate::ui::surface::chrome_font_size_tabs(window, windows_theme);
-
-        let mut tab_items = Vec::with_capacity(children.len());
-
-        for pane_id in &children {
-            let effective_loc = self.effective_pane_location(*pane_id);
-            let (label, tag_color) = effective_loc
-                .as_ref()
-                .map(|loc| {
-                    let tag_color = match loc {
-                        Location::Tag(id) => self.state.tag_cache.def(*id).map(|def| def.color),
-                        _ => None,
-                    };
-                    let label = match loc {
-                        Location::Tag(id) => self.state.tag_cache.def(*id).map_or_else(
-                            || display_name(&loc.display_path()),
-                            |def| def.name.to_string(),
-                        ),
-                        _ => display_name(&loc.display_path()),
-                    };
-                    (label, tag_color)
-                })
-                .unwrap_or_else(|| (rust_i18n::t!("fallback_tab_title").to_string(), None));
-            // Directories use the active icon pack (Shell / theme / Atlas art),
-            // exactly like the sidebar and file rows.
-            let folder = effective_loc
-                .as_ref()
-                .and_then(|loc| loc.fs_dir().map(|p| p.to_path_buf()));
-            let icon_px = 18.0 * f32::from(window.rem_size()) / crate::ui::BASE_PX;
-            let icon_tex = folder.and_then(|path| {
-                // Shell icons are per path, so Videos/Downloads/... get their
-                // special folder art (same source as the sidebar).
-                #[cfg(target_os = "windows")]
-                if self.native_file_icons() {
-                    if let Some(tex) = self.grid_thumbnail(&path) {
-                        return Some(tex);
-                    }
-                    self.request_shell_thumbnail_or_icon(&path);
-                }
-                let file = App::file_icon_ref_for_path(path, true);
-                self.maybe_request_file_icon(&file);
-                self.file_icon(&file).texture_for_size(icon_px)
+        let staying = children
+            .iter()
+            .filter(|id| !self.tab_closing.contains_key(id))
+            .count();
+        let instant = self.still();
+        let open = crate::ui::kit::glide(
+            "tab-strip",
+            if staying > 1 { 1.0 } else { 0.0 },
+            crate::ui::kit::PANEL,
+            instant,
+            window,
+            cx,
+        );
+        if open < 0.01 {
+            // No strip, no drop rectangle: a stale one would swallow drags over the list.
+            self.pending_drag_hover_targets.retain(|target| {
+                !matches!(target.id, crate::ui::drag_hover::DragHoverId::Tab(id) if children.contains(&id))
             });
-            let icon = effective_loc
-                .as_ref()
-                .map_or(AtlasIcon::Folder, |loc| match loc {
-                    Location::RecycleBin => AtlasIcon::Trash,
-                    Location::Remote { .. } => AtlasIcon::Cloud,
-                    _ => AtlasIcon::Folder,
-                });
-
-            tab_items.push(crate::ui::views::tabs_bar_element::TabBarItem {
-                pane_id: *pane_id,
-                label,
-                is_active: Some(*pane_id) == active,
-                tag_rgb: tag_color,
-                closing: self.tab_closing.get(pane_id).copied(),
-                icon,
-                icon_tex,
-            });
+            return None;
         }
 
-        let geometry = std::rc::Rc::new(std::cell::RefCell::new(
-            crate::ui::views::tabs_bar_element::TabDropGeometry::default(),
-        ));
+        let app = cx.entity();
+        let tab_items = children
+            .iter()
+            .map(|pane_id| {
+                let location = self.effective_pane_location(*pane_id);
+                let tag = match &location {
+                    Some(Location::Tag(id)) => self.state.tag_cache.def(*id),
+                    _ => None,
+                };
+                TabBarItem {
+                    pane_id: *pane_id,
+                    label: match (&location, tag) {
+                        (_, Some(def)) => def.name.to_string().into(),
+                        (Some(Location::RecycleBin), _) => {
+                            rust_i18n::t!("sidebar_recycle_bin").into_owned().into()
+                        }
+                        (Some(location), _) => {
+                            crate::ui::humanize::folder_name(&location.display_path()).into()
+                        }
+                        _ => rust_i18n::t!("fallback_tab_title").into_owned().into(),
+                    },
+                    tag_rgb: tag.map(|def| def.color),
+                    closing: self.tab_closing.contains_key(pane_id),
+                }
+            })
+            .collect();
+
+        let geometry = std::rc::Rc::new(std::cell::RefCell::new(TabDropGeometry::default()));
         let reorder = self
             .tab_reorder_preview
             .as_ref()
             .filter(|preview| preview.children == children && cx.has_active_drag())
             .cloned();
-        let instant = self.state.settings.disable_animations || cx.reduce_motion();
-        let tabs_bar = crate::ui::views::tabs_bar_element::TabsBarElement::new(
+        let tabs_bar = TabsBarElement::new(
             app.downgrade(),
             tab_items,
             active,
-            font,
-            font_size,
-            windows_theme,
-            tab_bar_bg,
-            active_bg,
-            hover_bg,
-            active_fg,
-            tab_fg,
-            muted,
-            border,
-        )
-        .interaction(geometry.clone(), reorder, instant);
+            geometry.clone(),
+            reorder,
+            instant,
+            crate::ui::kit::ink(cx),
+        );
 
-        let mut strip_container = div().relative().w_full().h(strip_height).child(tabs_bar);
+        let mut strip_container = div()
+            .relative()
+            .w_full()
+            .flex_none()
+            .h(crate::ui::rem_px(STRIP_HEIGHT * open))
+            .overflow_hidden()
+            .opacity(open.clamp(0.0, 1.0))
+            .child(tabs_bar);
         let preview_app = app.clone();
         let preview_children = children.clone();
         let drop_app = app.clone();
@@ -1989,23 +1918,10 @@ impl App {
                 });
         }
 
-        let strip = if self.show_client_titlebar(window) {
-            let height = strip_height.to_pixels(window.rem_size());
-            let controls_top = crate::ui::window_chrome::controls_top(
-                height,
-                px(if is_glass { 6.0 } else { 3.0 }),
-                f32::from(window.rem_size()) / crate::ui::BASE_PX,
-            );
-            crate::ui::window_chrome::CornerTabStrip::new(
-                strip_container.into_any_element(),
-                height,
-                controls_top,
-            )
-            .into_any_element()
-        } else {
-            strip_container.into_any_element()
-        };
-        timed_layout_region("pane.tabs_bar", PANE_TABS_BAR_TIMINGS, strip).into_any_element()
+        Some(
+            timed_layout_region("pane.tabs_bar", PANE_TABS_BAR_TIMINGS, strip_container)
+                .into_any_element(),
+        )
     }
 
     fn with_split_drop_zones(
@@ -2014,157 +1930,71 @@ impl App {
         content: AnyElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut el = div()
-            .w_full()
-            .flex_1()
-            .min_h(px(0.))
-            .min_w(px(0.))
-            .relative()
-            .group("tab-split-zone")
-            .child(content);
-
         if !cx.has_active_drag() {
-            return el.into_any_element();
+            return content;
         }
 
-        let app = cx.entity();
-        let overlay_top_app = app.clone();
-        let overlay_left_app = app.clone();
-        let overlay_right_app = app.clone();
-        let overlay_bottom_app = app.clone();
-        let overlay_center_app = app;
-
-        let drop_zones = div()
-            .absolute()
-            .inset_0()
-            .child(
-                split_drop_zone(AtlasIcon::SplitHorizontal)
-                    .left_0()
-                    .top(relative(0.25))
-                    .bottom(relative(0.25))
-                    .w(relative(0.35))
+        let ink = crate::ui::kit::ink(cx);
+        let mut drop_zones = div().absolute().inset_0();
+        for (id, hit, lit, split) in DROP_ZONES {
+            let app = cx.entity();
+            drop_zones = drop_zones.child(
+                div()
+                    .id(id)
+                    .absolute()
+                    .left(relative(hit[0]))
+                    .top(relative(hit[1]))
+                    .w(relative(hit[2]))
+                    .h(relative(hit[3]))
+                    .opacity(0.0)
+                    .transitions(|t| t.opacity(gpui::millis(120)))
+                    .drag_over::<TabDrag>(|zone, _, _, _| zone.opacity(1.0))
                     .on_drop::<TabDrag>(move |drag, window, cx| {
-                        overlay_left_app.update(cx, |this, cx| {
-                            if let Some(id) =
+                        app.update(cx, |this, cx| {
+                            if let Some(tab) =
                                 this.tab_for_drop(drag.pane_id, window.modifiers().control)
                             {
-                                this.split_existing_tab(target, id, false, true);
+                                match split {
+                                    Some((stacked, before)) => {
+                                        this.split_existing_tab(target, tab, stacked, before)
+                                    }
+                                    None => this.move_tab_before(tab, target),
+                                }
                             }
                             cx.notify();
                         });
                     })
                     .child(
                         div()
-                            .size_full()
-                            .bg(cx.theme().background.opacity(0.85))
-                            .opacity(0.0)
-                            .group_hover("tab-split-zone", |s| s.opacity(1.0)),
-                    ),
-            )
-            .child(
-                split_drop_zone(AtlasIcon::SplitHorizontal)
-                    .right_0()
-                    .top(relative(0.25))
-                    .bottom(relative(0.25))
-                    .w(relative(0.35))
-                    .on_drop::<TabDrag>(move |drag, window, cx| {
-                        overlay_right_app.update(cx, |this, cx| {
-                            if let Some(id) =
-                                this.tab_for_drop(drag.pane_id, window.modifiers().control)
-                            {
-                                this.split_existing_tab(target, id, false, false);
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        div()
-                            .size_full()
-                            .bg(cx.theme().background.opacity(0.85))
-                            .opacity(0.0)
-                            .group_hover("tab-split-zone", |s| s.opacity(1.0)),
-                    ),
-            )
-            .child(
-                split_drop_zone(AtlasIcon::SplitVertical)
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(relative(0.25))
-                    .on_drop::<TabDrag>(move |drag, window, cx| {
-                        overlay_top_app.update(cx, |this, cx| {
-                            if let Some(id) =
-                                this.tab_for_drop(drag.pane_id, window.modifiers().control)
-                            {
-                                this.split_existing_tab(target, id, true, true);
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        div()
-                            .size_full()
-                            .bg(cx.theme().background.opacity(0.85))
-                            .opacity(0.0)
-                            .group_hover("tab-split-zone", |s| s.opacity(1.0)),
-                    ),
-            )
-            .child(
-                split_drop_zone(AtlasIcon::SplitVertical)
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .h(relative(0.25))
-                    .on_drop::<TabDrag>(move |drag, window, cx| {
-                        overlay_bottom_app.update(cx, |this, cx| {
-                            if let Some(id) =
-                                this.tab_for_drop(drag.pane_id, window.modifiers().control)
-                            {
-                                this.split_existing_tab(target, id, true, false);
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        div()
-                            .size_full()
-                            .bg(cx.theme().background.opacity(0.85))
-                            .opacity(0.0)
-                            .group_hover("tab-split-zone", |s| s.opacity(1.0)),
-                    ),
-            )
-            .child(
-                split_drop_zone(AtlasIcon::Plus)
-                    .left(relative(0.35))
-                    .right(relative(0.35))
-                    .top(relative(0.25))
-                    .bottom(relative(0.25))
-                    .on_drop::<TabDrag>(move |drag, window, cx| {
-                        overlay_center_app.update(cx, |this, cx| {
-                            if let Some(id) =
-                                this.tab_for_drop(drag.pane_id, window.modifiers().control)
-                            {
-                                this.move_tab_before(id, target);
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        div()
-                            .size_full()
-                            .bg(cx.theme().background.opacity(0.85))
-                            .opacity(0.0)
-                            .group_hover("tab-split-zone", |s| s.opacity(1.0)),
+                            .absolute()
+                            .left(relative((lit[0] - hit[0]) / hit[2]))
+                            .top(relative((lit[1] - hit[1]) / hit[3]))
+                            .w(relative(lit[2] / hit[2]))
+                            .h(relative(lit[3] / hit[3]))
+                            .p(crate::ui::rem_px(6.0))
+                            .child(
+                                div()
+                                    .size_full()
+                                    .rounded(crate::ui::rem_px(crate::ui::kit::CARD_RADIUS - 4.0))
+                                    .rounded_smoothing_ios()
+                                    .border_2()
+                                    .border_color(ink.accent.opacity(0.8))
+                                    .bg(ink.accent.opacity(0.12)),
+                            ),
                     ),
             );
+        }
 
-        el = el.child(timed_layout_region(
-            "pane.drop_zones",
-            PANE_DROP_ZONES_TIMINGS,
-            drop_zones,
-        ));
-
-        el.into_any_element()
+        div()
+            .size_full()
+            .relative()
+            .child(content)
+            .child(timed_layout_region(
+                "pane.drop_zones",
+                PANE_DROP_ZONES_TIMINGS,
+                drop_zones,
+            ))
+            .into_any_element()
     }
 
     pub(crate) fn get_or_make_file_panel(
@@ -2181,15 +2011,6 @@ impl App {
         crate::perf::event(|| format!("new FilePanel pane={}", id.0));
         self.file_panel_cache.insert(id, panel.clone());
         panel
-    }
-
-    pub(crate) fn sync_pane_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal_overlay_active() || self.pane_closing.contains_key(&self.state.focused_tile) {
-            return;
-        }
-        if let Some(panel) = self.file_panel_cache.get(&self.state.focused_tile) {
-            window.focus(&panel.read(cx).focus_handle(cx), cx);
-        }
     }
 }
 
@@ -2470,33 +2291,42 @@ mod tests {
     }
 }
 
+/// A pane's card: a header built once the card's size is known, and the file view
+/// filling what the header leaves. Neither ever lags a frame behind a resize.
 pub(crate) struct FastPaneShell {
-    id: gpui::ElementId,
-    tab_strip: gpui::AnyElement,
+    header: Option<BuildHeader>,
     content: gpui::AnyElement,
     style: gpui::StyleRefinement,
+    veil: Option<gpui::Hsla>,
 }
 
-pub(crate) struct FastPaneShellPrepaint {
-    tab_layout: gpui::LayoutId,
-    content_layout: gpui::LayoutId,
-}
+type BuildHeader = Box<
+    dyn FnOnce(gpui::Bounds<gpui::Pixels>, &mut gpui::Window, &mut gpui::App) -> gpui::AnyElement,
+>;
 
 impl FastPaneShell {
     pub(crate) fn new(
-        pane_id: TileId,
-        tab_strip: gpui::AnyElement,
+        header: impl FnOnce(
+                gpui::Bounds<gpui::Pixels>,
+                &mut gpui::Window,
+                &mut gpui::App,
+            ) -> gpui::AnyElement
+            + 'static,
         content: gpui::AnyElement,
     ) -> Self {
         Self {
-            id: gpui::ElementId::Name(gpui::SharedString::from(format!(
-                "pane-shell-{}",
-                pane_id.0
-            ))),
-            tab_strip,
+            header: Some(Box::new(header)),
             content,
             style: gpui::StyleRefinement::default(),
+            veil: None,
         }
+    }
+
+    /// Dims the card with a coat of its own colour: the file view below is cached and
+    /// would keep the opacity it was last painted with.
+    pub(crate) fn veil(mut self, veil: Option<gpui::Hsla>) -> Self {
+        self.veil = veil;
+        self
     }
 }
 
@@ -2514,11 +2344,11 @@ impl gpui::Styled for FastPaneShell {
 }
 
 impl gpui::Element for FastPaneShell {
-    type RequestLayoutState = FastPaneShellPrepaint;
-    type PrepaintState = ();
+    type RequestLayoutState = ();
+    type PrepaintState = Option<gpui::AnyElement>;
 
     fn id(&self) -> Option<gpui::ElementId> {
-        Some(self.id.clone())
+        None
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -2531,25 +2361,11 @@ impl gpui::Element for FastPaneShell {
         _inspector_id: Option<&gpui::InspectorElementId>,
         window: &mut gpui::Window,
         cx: &mut gpui::App,
-    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+    ) -> (gpui::LayoutId, ()) {
         crate::perf::count("pane.shell.layout");
-        let tab_layout = self.tab_strip.request_layout(window, cx);
-        let content_layout = self.content.request_layout(window, cx);
-
         let mut style = gpui::Style::default();
         style.refine(&self.style);
-        style.display = gpui::Display::Flex;
-        style.flex_direction = gpui::FlexDirection::Column;
-
-        let layout_id = window.request_layout(style, vec![tab_layout, content_layout], cx);
-
-        (
-            layout_id,
-            FastPaneShellPrepaint {
-                tab_layout,
-                content_layout,
-            },
-        )
+        (window.request_layout(style, [], cx), ())
     }
 
     fn prepaint(
@@ -2557,37 +2373,37 @@ impl gpui::Element for FastPaneShell {
         _id: Option<&gpui::GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
         bounds: gpui::Bounds<gpui::Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
+        _request_layout: &mut (),
         window: &mut gpui::Window,
         cx: &mut gpui::App,
     ) -> Self::PrepaintState {
         crate::perf::count("pane.shell.prepaint");
-
-        let tab_bounds = window.layout_bounds(request_layout.tab_layout);
-        let content_bounds = window.layout_bounds(request_layout.content_layout);
-
-        let tab_offset = bounds.origin - tab_bounds.origin;
-        let content_offset = bounds.origin
-            + gpui::Point {
-                x: gpui::px(0.0),
-                y: tab_bounds.size.height,
-            }
-            - content_bounds.origin;
-
-        window.with_content_mask(
-            Some(gpui::ContentMask {
-                bounds,
-                ..Default::default()
-            }),
-            |window| {
-                window.with_element_offset(tab_offset, |window| {
-                    self.tab_strip.prepaint(window, cx);
-                });
-                window.with_element_offset(content_offset, |window| {
-                    self.content.prepaint(window, cx);
-                });
-            },
-        );
+        let build = self.header.take()?;
+        let mask = gpui::ContentMask {
+            bounds,
+            ..Default::default()
+        };
+        window.with_content_mask(Some(mask), |window| {
+            let mut header = build(bounds, window, cx);
+            let width = gpui::AvailableSpace::Definite(bounds.size.width);
+            let used = header.layout_as_root(
+                gpui::size(width, gpui::AvailableSpace::MinContent),
+                window,
+                cx,
+            );
+            header.prepaint_at(bounds.origin, window, cx);
+            let room = gpui::size(
+                bounds.size.width,
+                (bounds.size.height - used.height).max(px(0.0)),
+            );
+            self.content.layout_as_root(room.into(), window, cx);
+            self.content.prepaint_at(
+                bounds.origin + gpui::point(px(0.0), used.height),
+                window,
+                cx,
+            );
+            Some(header)
+        })
     }
 
     fn paint(
@@ -2595,19 +2411,36 @@ impl gpui::Element for FastPaneShell {
         _id: Option<&gpui::GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
         bounds: gpui::Bounds<gpui::Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
+        _request_layout: &mut (),
+        header: &mut Self::PrepaintState,
         window: &mut gpui::Window,
         cx: &mut gpui::App,
     ) {
         crate::perf::count("pane.shell.paint");
         let mut style = gpui::Style::default();
         style.refine(&self.style);
-        // Each child's Drawable retains the bounds set during prepaint.
-        // CE restricts layout queries and element offsets to the layout phases.
+        let radii = style
+            .corner_radii
+            .to_pixels(window.rem_size())
+            .clamp_radii_for_quad_size(bounds.size);
         style.paint(bounds, window, cx, |window, cx| {
-            self.tab_strip.paint(window, cx);
-            self.content.paint(window, cx);
+            let mask = gpui::ContentMask {
+                bounds,
+                ..Default::default()
+            };
+            window.with_content_mask(Some(mask), |window| {
+                // The list first: rows scrolling under the header stay under it.
+                self.content.paint(window, cx);
+                if let Some(header) = header {
+                    header.paint(window, cx);
+                }
+            });
+            if let Some(veil) = self.veil {
+                window.paint_quad_with_corner_smoothing(
+                    gpui::fill(bounds, veil).corner_radii(radii),
+                    0.6,
+                );
+            }
         });
     }
 }

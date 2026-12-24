@@ -49,8 +49,8 @@ fn spawn_drives_refresh(
     });
 }
 
-/// Start enumerating mounted volumes on a background thread so the sidebar does
-/// not stall frame 1 waiting on `sysinfo::Disks`.
+/// Enumerate the mounted volumes now, on a background thread: at startup, so the sidebar does
+/// not stall frame 1 waiting on `sysinfo::Disks`, and when one comes or goes.
 pub fn warm_drives(on_done: impl FnOnce() + Send + 'static) {
     let cache_arc = DRIVE_CACHE
         .get_or_init(|| Arc::new(Mutex::new(None)))
@@ -58,12 +58,16 @@ pub fn warm_drives(on_done: impl FnOnce() + Send + 'static) {
     let mut cache = cache_arc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.is_some() {
-        return;
-    }
-    *cache = Some((Instant::now(), Vec::new(), true));
+    let (known, updating) = cache
+        .take()
+        .map_or((Vec::new(), false), |(_, known, updating)| {
+            (known, updating)
+        });
+    *cache = Some((Instant::now(), known, true));
     drop(cache);
-    spawn_drives_refresh(cache_arc, Some(Box::new(on_done)));
+    if !updating {
+        spawn_drives_refresh(cache_arc, Some(Box::new(on_done)));
+    }
 }
 
 /// Enumerate mounted volumes with capacity, cached for 5s (sysinfo refresh is not free).
@@ -126,6 +130,10 @@ fn list_drives_internal() -> Vec<DriveInfo> {
         .collect();
     drives.sort_by(|a, b| a.0.mount_point.cmp(&b.0.mount_point));
     drives.dedup_by(|a, b| a.0.mount_point == b.0.mount_point);
+    if cfg!(target_os = "macos") {
+        // The startup disk again, by its hidden parts.
+        drives.retain(|(drive, _)| !drive.mount_point.starts_with("/System/Volumes"));
+    }
     if cfg!(target_os = "linux") {
         drives = user_visible_linux_mounts(drives);
         for gvfs in list_gvfs_mounts() {

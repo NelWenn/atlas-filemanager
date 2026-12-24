@@ -1,7 +1,6 @@
 //! gpui UI layer.
 
 pub const RADIUS: f32 = 6.0;
-pub const SIDE_PANEL_VERTICAL_INSET: f32 = 8.0;
 
 /// Base rem size in px — matches the zoom baseline set in `app/theme.rs`
 /// (`Theme.font_size = BASE_PX * global_zoom`).
@@ -22,13 +21,11 @@ pub fn rem_px_abs(n: f32, window: &gpui::Window) -> gpui::Pixels {
 }
 
 pub mod breadcrumb_menu;
-pub mod chrome;
-pub mod chrome_dg;
 pub mod cleanup;
+pub(crate) mod click_navigation;
 pub(crate) mod converter;
 pub(crate) mod current_bounds;
 pub mod dg;
-pub(crate) mod dir_ring;
 pub mod dock;
 pub mod dock_host;
 pub mod drag;
@@ -36,19 +33,12 @@ pub mod drag_hover;
 pub mod edge_autoscroll;
 pub(crate) mod file_filter;
 pub mod file_icons;
-pub mod glass;
+pub(crate) mod group_header;
+pub(crate) mod humanize;
 pub mod icons;
 pub mod inspector;
-pub(crate) mod preview_delay;
-pub(crate) mod preview_image;
-#[cfg(feature = "ui-lab")]
-pub(crate) mod preview_lab;
-// Historical layout fixtures; the application uses the retained preview.
-pub(crate) mod click_navigation;
-pub(crate) mod group_header;
-#[cfg(test)]
-mod inspector_dg;
 pub mod interactions;
+pub(crate) mod kit;
 pub mod layout_region;
 pub(crate) mod loading_spinner;
 pub mod motion;
@@ -57,10 +47,15 @@ pub mod overlay_focus;
 pub mod overlays;
 pub mod palette;
 pub mod palette_host;
+pub(crate) mod pane_header;
 pub mod pane_panel;
+pub(crate) mod preview_content;
+pub(crate) mod preview_delay;
+pub(crate) mod preview_image;
+#[cfg(feature = "ui-lab")]
+pub mod preview_lab;
 pub(crate) mod reveal;
 pub mod root;
-pub mod search_shell;
 pub mod selection_checkbox;
 pub(crate) mod settings_palette;
 pub mod shell_context_menu;
@@ -69,10 +64,10 @@ pub(crate) mod sidebar_bookmarks;
 pub(crate) mod sidebar_collection;
 pub(crate) mod sidebar_feedback;
 pub(crate) mod sidebar_ink;
-// Historical layout fixture; production uses the composed sidebar + RowInk.
-#[cfg(test)]
-mod sidebar_dg;
-pub mod size_filter_menu;
+pub(crate) mod sidebar_menu;
+pub(crate) mod sidebar_pill;
+pub(crate) mod sidebar_rows;
+pub(crate) mod sidebar_shelf;
 pub mod surface;
 pub mod syntax_provider;
 pub(crate) mod tab_reorder;

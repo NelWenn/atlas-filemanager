@@ -1,9 +1,14 @@
 //! Feedback follows real paths, independently of selection and presentation order.
 use crate::app::App;
+use crate::ui::{kit, rem_px};
 use gpui::{px, Bounds, Corners, Hsla, Pixels, WeakEntity, Window};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// Share of the accent in a file being worked on, then in one that just arrived.
+const PENDING: f32 = 0.09;
+const COMPLETED: f32 = 0.2;
 
 #[derive(Default)]
 pub(crate) struct OperationFeedback {
@@ -14,6 +19,10 @@ pub(crate) struct OperationFeedback {
 }
 
 impl OperationFeedback {
+    /// How long a finished file waits to come into view, then stays lit.
+    const KEPT: Duration = Duration::from_secs(8);
+    const SHOWN: Duration = Duration::from_millis(900);
+
     pub fn begin(&mut self, id: u64, paths: impl IntoIterator<Item = PathBuf>) {
         self.pending.insert(id, paths.into_iter().collect());
     }
@@ -49,10 +58,8 @@ impl OperationFeedback {
 
     fn prune(&mut self, now: Instant) {
         self.completed.retain(|_, (received, shown)| {
-            now.saturating_duration_since(*received) < Duration::from_secs(8)
-                && shown.is_none_or(|shown| {
-                    now.saturating_duration_since(shown) < Duration::from_millis(900)
-                })
+            now.saturating_duration_since(*received) < Self::KEPT
+                && shown.is_none_or(|shown| now.saturating_duration_since(shown) < Self::SHOWN)
         });
         self.visibility_checked
             .retain(|(path, _)| self.completed.contains_key(path));
@@ -75,24 +82,23 @@ impl OperationFeedback {
     }
 
     fn sample(&mut self, path: &Path, now: Instant, reduced: bool) -> (f32, bool) {
-        self.prune(now);
-        if let Some((_, shown)) = self.completed.get_mut(path) {
-            let start = *shown.get_or_insert(now);
-            let t = now.saturating_duration_since(start).as_secs_f32() / 0.9;
-            return (
-                if reduced {
-                    0.65
-                } else {
-                    0.75 * (1.0 - t).max(0.0)
-                },
-                true,
-            );
+        // Asked for every row of every frame: what is over is only skipped here.
+        if let Some((received, shown)) = self.completed.get_mut(path) {
+            let waited = now.saturating_duration_since(*received);
+            if shown.is_some() || waited < Self::KEPT {
+                let start = *shown.get_or_insert(now);
+                let shown = now.saturating_duration_since(start);
+                if shown < Self::SHOWN {
+                    let t = shown.as_secs_f32() / Self::SHOWN.as_secs_f32();
+                    return (COMPLETED * if reduced { 0.7 } else { 1.0 - t }, true);
+                }
+            }
         }
         (
             if self.pending.values().any(|paths| paths.contains(path))
                 || self.tags.iter().any(|(_, tagged)| tagged == path)
             {
-                0.24
+                PENDING
             } else {
                 0.0
             },
@@ -100,6 +106,8 @@ impl OperationFeedback {
         )
     }
 }
+
+const NOTICE_HEIGHT: f32 = 36.0;
 
 #[derive(Clone)]
 pub(crate) struct HiddenResultNotice {
@@ -245,10 +253,12 @@ impl App {
 
     pub(crate) fn render_hidden_operation_notices(
         &mut self,
+        window: &Window,
         cx: &mut gpui::Context<Self>,
     ) -> Vec<gpui::AnyElement> {
         use gpui::{div, prelude::*, SharedString};
-        use gpui_component::ActiveTheme;
+        use gpui_component::button::Button;
+        use gpui_component::{h_flex, Sizable as _};
         let live: HashMap<_, _> = self
             .hidden_operation_notices
             .keys()
@@ -260,66 +270,69 @@ impl App {
             .collect();
         self.hidden_operation_notices
             .retain(|pane, notice| live.get(pane) == Some(&notice.dir));
+        // The transfers card covers the same edge: it says that it is done first.
+        let mut ended = self.state.ops.ended.iter();
+        if ended.any(|op| op.leaves_at().is_some()) {
+            return Vec::new();
+        }
+        let rem = window.rem_size();
         let mut elements = Vec::new();
         for (pane, notice) in &self.hidden_operation_notices {
-            let Some(bounds) = self.pane_view_bounds.get(pane) else {
+            // As painted last: the bounds of this frame are not known yet.
+            let Some(bounds) = self.pane_layout_bounds.get(pane) else {
                 continue;
             };
             let pane = *pane;
+            let text = match notice.paths.len() {
+                1 => rust_i18n::t!("op_result_hidden"),
+                count => rust_i18n::t!("op_results_hidden", count = count),
+            };
+            let id = SharedString::from(format!("hidden-operation-{}", pane.0));
+            let pill = kit::floating(h_flex().id(id), NOTICE_HEIGHT / 2.0, cx)
+                .h(rem_px(NOTICE_HEIGHT))
+                .pl(rem_px(16.0))
+                .pr(rem_px(6.0))
+                .gap(rem_px(8.0))
+                .text_size(rem_px(12.0))
+                .occlude()
+                .fade_out(kit::SHEET_EXIT)
+                .child(div().min_w(px(0.0)).truncate().child(text.into_owned()))
+                .child(
+                    Button::new(("show-operation-results", pane.0))
+                        .small()
+                        .label(rust_i18n::t!("op_results_reveal").into_owned())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.reveal_hidden_operation_results(pane);
+                            this.notify_pane(pane, cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    kit::tool_button(
+                        ("dismiss-operation-results", pane.0),
+                        crate::ui::icons::AtlasIcon::X,
+                        false,
+                        true,
+                        cx,
+                    )
+                    .aria_label(rust_i18n::t!("sp_close").into_owned())
+                    .size(rem_px(24.0))
+                    .rounded_full()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.hidden_operation_notices.remove(&pane);
+                        cx.notify();
+                    })),
+                );
             elements.push(
                 div()
-                    .id(SharedString::from(format!("hidden-operation-{}", pane.0)))
                     .absolute()
-                    .left(bounds.left() + px(8.0))
-                    .top(bounds.bottom() - px(42.0))
-                    .w((bounds.size.width - px(16.0)).max(px(0.0)))
-                    .h(px(34.0))
-                    .px_2()
+                    .left(bounds.left())
+                    .w(bounds.size.width)
+                    .top(bounds.bottom() - rem_px(NOTICE_HEIGHT + 12.0).to_pixels(rem))
+                    .px(rem_px(16.0))
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .occlude()
-                    .rounded_md()
-                    .bg(cx.theme().popover)
-                    .text_color(cx.theme().popover_foreground)
-                    .text_sm()
-                    .child(div().min_w_0().flex_1().truncate().child(
-                        rust_i18n::t!("op_results_hidden", count = notice.paths.len()).into_owned(),
-                    ))
-                    .child(
-                        div()
-                            .id(("show-operation-results", pane.0))
-                            .cursor_pointer()
-                            .text_color(cx.theme().accent)
-                            .child(rust_i18n::t!("op_results_reveal").into_owned())
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.reveal_hidden_operation_results(pane);
-                                    this.notify_pane(pane, cx);
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(("dismiss-operation-results", pane.0))
-                            .cursor_pointer()
-                            .child(crate::ui::icons::icon(
-                                crate::ui::icons::AtlasIcon::X,
-                                12.0,
-                                cx.theme().muted_foreground,
-                            ))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.hidden_operation_notices.remove(&pane);
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
-                            ),
-                    )
+                    .justify_center()
+                    .child(pill)
                     .into_any_element(),
             );
         }
@@ -349,9 +362,7 @@ pub(crate) fn paint_file_feedback(
     if alpha > 0.0 {
         let mut color = color;
         color.alpha = alpha;
-        window.paint_quad(
-            gpui::outline(bounds, color, Default::default()).corner_radii(Corners::all(px(radius))),
-        );
+        window.paint_quad(gpui::fill(bounds, color).corner_radii(Corners::all(px(radius))));
     }
     if active {
         window.request_animation_frame();
@@ -374,7 +385,7 @@ mod tests {
         assert_eq!(feedback.sample(&failed, now, false), (0.0, false));
         assert_eq!(
             feedback.sample(&good, now + Duration::from_secs(2), false),
-            (0.75, true)
+            (COMPLETED, true)
         );
         assert_eq!(
             feedback.sample(&good, now + Duration::from_secs(3), false),
@@ -409,7 +420,7 @@ mod tests {
         feedback.begin(1, [path.clone()]);
         feedback.begin(2, [path.clone()]);
         feedback.finish(1);
-        assert_eq!(feedback.sample(&path, now, false), (0.24, false));
+        assert_eq!(feedback.sample(&path, now, false), (PENDING, false));
         feedback.finish(2);
         assert_eq!(feedback.sample(&path, now, false), (0.0, false));
     }

@@ -9,7 +9,6 @@ build = "../../scripts/winfsp-build.rs"
 
 [features]
 free = ["atlas-model/free", "atlas-core/free"]
-conversion-lab = ["gpui/test-support", "gpui_platform/test-support"]
 ui-lab = ["gpui/test-support", "gpui_platform/test-support"]
 # Enables reviewed user-Temp deletion. The Atlas launcher enables this by default;
 # custom UI hosts can retain the analysis/preview-only configuration.
@@ -30,6 +29,7 @@ tracy = ["dep:tracy-client"]
 atlas-core.workspace = true
 atlas-model.workspace = true
 rust-i18n.workspace = true
+sys-locale = "0.3"
 
 # --- gpui (renderer) ----------------------------------------------------------
 # The component fork uses the same vendored CE packages to share entity types.
@@ -56,6 +56,7 @@ rfd = "0.15"
 resvg = "0.45"
 lsp-types = "0.97"
 anyhow = "1"
+chrono = "0.4"
 zeroize = "1"
 tracy-client = { version = "0.18.4", optional = true, default-features = false, features = ["enable", "only-localhost", "ondemand"] }
 
@@ -69,6 +70,7 @@ atlas-win-space = { path = "../atlas-win-space" }
 # Version matches what gpui_windows already pulls in (windows = "0.61") so no
 # duplicate linking.
 windows = { version = "0.61", features = [
+    "UI_ViewManagement",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Graphics_Gdi",
@@ -98,6 +100,10 @@ workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+
+[[example]]
+name = "ui_shots"
+required-features = ["ui-lab"]
 
 [[example]]
 name = "resize_diagnostic"

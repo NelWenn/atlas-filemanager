@@ -2,7 +2,7 @@
 #![allow(clippy::too_many_lines)] // reason: cohesive startup/drain kept whole
 
 use atlas_model::layout_tree::{Tile, TileId};
-use atlas_model::overlay::{Toast, ToastKind};
+use atlas_model::ops::{EndedOp, OpError, OpErrorKind, OpKind, OpOutcome};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -14,14 +14,32 @@ use atlas_model::tab::LoadState;
 
 impl App {
     pub(crate) fn invalidate_folder_sizes_for(&mut self, path: &std::path::Path) {
-        if self.folder_size_cache.is_empty() {
-            return;
+        let shown = self.state.preview.paths.get(&self.state.focused_tile);
+        let weighed = shown.and_then(|shown| self.folder_size_cache.get_key_value(shown));
+        if let Some((shown, weight)) = weighed {
+            self.kept_weight = Some((shown.clone(), *weight));
         }
         for ancestor in path.ancestors() {
             self.folder_size_cache.remove(ancestor);
         }
         self.folder_size_cache
             .retain(|cached, _| !cached.starts_with(path));
+    }
+
+    /// What a folder weighs, or did before something changed around it.
+    pub(crate) fn folder_weight(&self, path: &std::path::Path) -> Option<u64> {
+        let kept = self.kept_weight.as_ref().filter(|(kept, _)| kept == path);
+        let known = self.folder_size_cache.get(path).copied();
+        known.or(kept.map(|(_, weight)| *weight))
+    }
+
+    /// Weighs the previewed folder again when it is what changed.
+    fn reweigh_preview(&mut self, changed: impl FnOnce(&std::path::Path) -> bool) {
+        let tab = self.state.focused_tile;
+        let shown = self.state.preview.paths.get(&tab).cloned();
+        if let Some(shown) = shown.filter(|shown| changed(shown)) {
+            self.weigh_folder(tab, &shown);
+        }
     }
 
     pub(crate) fn request_folder_sizes(&mut self, tab: atlas_model::pane::TabId, op_id: u64) {
@@ -93,7 +111,7 @@ impl App {
         op_id: u64,
         sizes: &[(PathBuf, u64)],
     ) -> bool {
-        if sizes.is_empty() || !self.state.settings.show_folder_sizes {
+        if sizes.is_empty() {
             return false;
         }
         if self.folder_size_cache.len() + sizes.len() > 20_000 {
@@ -103,6 +121,10 @@ impl App {
         for (path, bytes) in sizes {
             self.folder_size_cache.insert(path.clone(), *bytes);
             updates.insert(path.as_path(), *bytes);
+        }
+        // The preview weighs the selected folder even when the list shows no sizes.
+        if !self.state.settings.show_folder_sizes {
+            return false;
         }
         let Some(tab_meta) = self.tab_data_for(tab).map(|p| {
             (
@@ -256,15 +278,13 @@ impl App {
             host.host.clone()
         };
 
-        self.state.cloud.add_form.kind = kind;
-        self.state.cloud.add_form.name = host.name;
-        self.state.cloud.add_form.host = host_value;
-        self.state.cloud.add_form.port.clear();
-        self.state.cloud.add_form.user.clear();
-        self.state.cloud.add_form.password.clear();
-        self.state.cloud.last_error = None;
-        self.state.cloud.share_connecting = false;
-        self.cloud_add_inputs = None;
+        self.close_add_cloud();
+        self.state.cloud.add_form = atlas_model::cloud_state::AddRemoteForm {
+            kind: Some(kind),
+            name: host.name,
+            host: host_value,
+            ..Default::default()
+        };
         self.state.cloud.show_add_dialog = true;
 
         #[cfg(windows)]
@@ -341,24 +361,6 @@ impl App {
             }
         }
     }
-    /// Tear down a dismissed palette once its exit animation has elapsed. Returns
-    /// `true` when it finalized (so the caller repaints to drop the now-hidden view).
-    pub(crate) fn tick_palette_close(&mut self) -> bool {
-        if let Some((kind, started)) = self.palette_closing {
-            if started.elapsed() >= PALETTE_CLOSE_FINALIZE {
-                self.palette_closing = None;
-                match kind {
-                    crate::ui::palette::PaletteKind::Goto => self.goto_input = None,
-                    crate::ui::palette::PaletteKind::Commands => self.palette_input = None,
-                    crate::ui::palette::PaletteKind::Ext => self.ext_palette_input = None,
-                }
-                self.palette_host = None;
-                return true;
-            }
-        }
-        false
-    }
-
     /// Remove panes whose close-out animation has elapsed.
     pub(crate) fn tick_pane_close(&mut self) -> bool {
         if self.pane_closing.is_empty() {
@@ -430,10 +432,75 @@ impl App {
         !done.is_empty()
     }
 
-    pub(crate) fn tick_toasts(&mut self) -> bool {
-        let before = self.state.overlay.op_errors.len();
-        self.state.overlay.op_errors.retain(toast_alive);
-        before != self.state.overlay.op_errors.len()
+    /// Messages and ended operations leave on their own.
+    pub(crate) fn tick_activity(&mut self) -> bool {
+        let now = Instant::now();
+        let toasts = &mut self.state.overlay.op_errors;
+        let ended = &mut self.state.ops.ended;
+        let before = (toasts.len(), ended.len());
+        toasts.retain(|toast| toast.alive(now));
+        ended.retain(|op| op.leaves_at().is_none_or(|at| now < at));
+        let changed = before != (toasts.len(), ended.len());
+        #[cfg(feature = "provider-host")]
+        let changed = self.state.cloud.forget_ended(now) | changed;
+        changed
+    }
+
+    /// The operation `id` is over. Its row stays a moment if it had been on screen, or if
+    /// it `made` something out of sight; until dismissed if it failed.
+    pub(crate) fn end_op(
+        &mut self,
+        id: u64,
+        cancelled: bool,
+        made: bool,
+        errors: &[OpError],
+    ) -> Option<OpKind> {
+        self.operation_feedback.borrow_mut().finish(id);
+        let reasons: Vec<String> = errors
+            .iter()
+            .inspect(|error| tracing::error!("operation failed: {error}"))
+            .filter(|error| error.kind != OpErrorKind::Cancelled)
+            .map(crate::app::ops::op_error_text)
+            .collect();
+        let Some(op) = self.state.ops.active_ops.remove(&id) else {
+            // Renaming, creating a folder: too quick to have a row.
+            if !reasons.is_empty() {
+                self.toast_error(crate::app::ops::op_failure_text(&reasons));
+            }
+            return None;
+        };
+        let outcome = if cancelled || op.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            OpOutcome::Cancelled(op.done)
+        } else if reasons.is_empty() {
+            OpOutcome::Done
+        } else {
+            OpOutcome::Failed(reasons)
+        };
+        let out_of_sight = op.dest.as_deref().is_some_and(|dest| {
+            !self
+                .state
+                .pane_tree
+                .visible_panes()
+                .into_iter()
+                .any(|pane| {
+                    self.tab_data_for(pane)
+                        .and_then(|tab| tab.location.fs_dir())
+                        .is_some_and(|dir| crate::app::ops::same_path(dir, dest))
+                })
+        });
+        if matches!(outcome, OpOutcome::Failed(_))
+            || op.started_at.elapsed() >= crate::ui::overlays::transfers_bar::ROW_DELAY
+            || (made && out_of_sight)
+        {
+            self.state.ops.ended.push(EndedOp {
+                id,
+                kind: op.kind,
+                label: op.label,
+                outcome,
+                at: Instant::now(),
+            });
+        }
+        Some(op.kind)
     }
 
     /// No deadline means the maintenance task can sleep until input or a worker
@@ -446,23 +513,33 @@ impl App {
         {
             return Some(Duration::ZERO);
         }
-        if self.palette_closing.is_some()
-            || !self.pane_closing.is_empty()
+        if !self.pane_closing.is_empty()
             || !self.tab_closing.is_empty()
             || (self.state.overlay.show_goto_bar
                 && !self.state.profiles.active().search_in_content
                 && !self.state.overlay.goto_state.query.trim().is_empty()
                 && self.goto_snapshot.is_pending())
-            || !self.pending_column_reflow.is_empty()
         {
             return Some(Duration::from_millis(16));
         }
-        let mut deadline = self
-            .state
+        let now = Instant::now();
+        let ended = self.state.ops.ended.iter().filter_map(EndedOp::leaves_at);
+        #[cfg(feature = "provider-host")]
+        let ended = ended.chain(
+            self.state
+                .cloud
+                .transfers
+                .iter()
+                .filter_map(|transfer| self.state.cloud.leaves_at(transfer)),
+        );
+        self.state
             .overlay
             .op_errors
             .iter()
-            .map(|toast| toast_ttl(toast.kind).saturating_sub(toast.created_at.elapsed()))
+            .filter(|toast| !toast.held)
+            .map(|toast| toast.expires_at)
+            .chain(ended)
+            .map(|at| at.saturating_duration_since(now))
             .chain(self.vault.iter().map(|d| {
                 if d.busy {
                     Duration::from_millis(100)
@@ -470,44 +547,7 @@ impl App {
                     Duration::from_secs(300).saturating_sub(d.last_activity.elapsed())
                 }
             }))
-            .min();
-        if let Some(menu) = self
-            .ctx_menu
-            .as_ref()
-            .filter(|_| self.command_shortcut_capture.is_none())
-        {
-            let until_blink = Duration::from_millis(
-                530 - (menu.input.blink_epoch.elapsed().as_millis() % 530) as u64,
-            );
-            deadline = Some(deadline.map_or(until_blink, |d| d.min(until_blink)));
-        }
-        if self.state.batch_rename.is_some() {
-            let until_blink = Duration::from_millis(
-                530 - (self.batch_blink_origin.elapsed().as_millis() % 530) as u64,
-            );
-            deadline = Some(deadline.map_or(until_blink, |d| d.min(until_blink)));
-        }
-        deadline
-    }
-
-    /// Mirror carets of a batch rename blink like the real input's: one edge per
-    /// 530 ms, restarting solid on every edit.
-    pub(crate) fn tick_batch_blink(&mut self, cx: &mut gpui::Context<Self>) -> bool {
-        let Some(pane) = self
-            .rename_edit
-            .as_ref()
-            .filter(|_| self.state.batch_rename.is_some())
-            .map(|e| e.pane)
-        else {
-            return false;
-        };
-        let visible = (self.batch_blink_origin.elapsed().as_millis() / 530) % 2 == 0;
-        if visible == self.batch_blink_visible {
-            return false;
-        }
-        self.batch_blink_visible = visible;
-        self.notify_pane(pane, cx);
-        false
+            .min()
     }
 
     /// Apply every queued background result to state. Returns `true` if at least
@@ -609,13 +649,10 @@ impl App {
                 had = true;
                 continue;
             }
-            if hover_command.as_ref().is_some_and(|command| {
-                crate::ui::drag_hover::drop_is_structurally_blocked(
-                    command, &p.paths, p.ctrl, p.shift,
-                )
-            }) {
-                self.toast_error(rust_i18n::t!("dnd_intent_blocked").into_owned());
-                self.cancel_dropzone_file_drag();
+            if hover_command
+                .as_ref()
+                .is_some_and(|command| self.drop_refused(command, &p.paths, p.ctrl, p.shift))
+            {
                 self.drag_hover_external_left();
                 had = true;
                 continue;
@@ -831,9 +868,6 @@ impl App {
                 self.notify_pane(id, cx);
             }
         }
-        if !self.is_pane_or_dock_animating() && !self.pending_column_reflow.is_empty() {
-            self.flush_pending_column_reflows(cx);
-        }
         changed
     }
 
@@ -903,7 +937,7 @@ impl App {
         for result in results {
             match result {
                 BgResult::ConversionWake => self.drain_converter(),
-                BgResult::VaultWake => {
+                BgResult::DialogWake => {
                     info.changed = true;
                 }
                 BgResult::DirListPreview {
@@ -912,14 +946,16 @@ impl App {
                     entries,
                 } => {
                     let entries = self.private_folder_entries(entries);
-                    if let Some(ts) = self.state.tab_states.get_mut(&tab) {
-                        if op_id == ts.last_nav_op_id
-                            && (ts.load_state == LoadState::Loading || ts.entries.is_empty())
-                        {
-                            self.file_filter_projections.remove(&tab);
-                            ts.set_entries(entries.into());
-                            info.notify_panes.push(tab);
-                        }
+                    // Only a folder being opened fills in as it is read. Read again, it keeps
+                    // its list until the new one is whole: the selection holds places in it.
+                    if self.state.tab_states.get(&tab).is_some_and(|ts| {
+                        op_id == ts.last_nav_op_id
+                            && ts.search.original_entries.is_none()
+                            && (ts.pending_appear || ts.entries.is_empty())
+                    }) {
+                        self.file_filter_projections.remove(&tab);
+                        self.mutate_tab(tab, |ts| ts.set_entries(entries.into()));
+                        info.notify_panes.push(tab);
                     }
                 }
                 BgResult::PreviewDelayElapsed {
@@ -986,17 +1022,6 @@ impl App {
                         self.request_icon(key);
                     }
                 }
-                BgResult::DirTypeLabels { tab, op_id, labels } => {
-                    if let Some(state) = self
-                        .state
-                        .tab_states
-                        .get_mut(&tab)
-                        .filter(|state| state.last_nav_op_id == op_id)
-                    {
-                        state.install_type_labels(labels);
-                        info.notify_panes.push(tab);
-                    }
-                }
                 BgResult::DirListed {
                     tab,
                     op_id,
@@ -1012,26 +1037,18 @@ impl App {
                         continue;
                     }
                     crate::perf::count_by("bg.entries", entries.len() as u64);
-                    let entries: std::sync::Arc<[_]> = entries.into();
+                    if let Some(dir) = self
+                        .tab_data_for(tab)
+                        .and_then(|pane| pane.location.fs_dir().map(std::path::Path::to_path_buf))
                     {
-                        let metadata = entries.clone();
-                        let warm_icons = self.icon_theme.is_some();
-                        let tx = self.tx.clone();
+                        self.note_folder_items(dir, entries.len());
+                    }
+                    let entries: std::sync::Arc<[_]> = entries.into();
+                    if self.icon_theme.is_some() {
+                        let (listed, tx) = (entries.clone(), self.tx.clone());
                         self.rt.spawn_blocking(move || {
-                            if warm_icons {
-                                let _ = tx.send(BgResult::IconKeysReady(
-                                    crate::icon_theme::collect_keys(&metadata),
-                                ));
-                            }
-                            let labels: std::collections::BTreeSet<_> = metadata
-                                .iter()
-                                .map(crate::ui::views::details::entry_type_label)
-                                .collect();
-                            let _ = tx.send(BgResult::DirTypeLabels {
-                                tab,
-                                op_id,
-                                labels: labels.into_iter().collect(),
-                            });
+                            let keys = crate::icon_theme::collect_keys(&listed);
+                            let _ = tx.send(BgResult::IconKeysReady(keys));
                         });
                     }
                     let mut armed_appear = false;
@@ -1049,7 +1066,11 @@ impl App {
                             // Selection continuity is the model invariant (tree rows or
                             // flat listing); a real navigation cleared it beforehand.
                             ts.mutate_preserving_selection(is_tree, |ts| {
-                                ts.set_entries(entries);
+                                match &mut ts.search.original_entries {
+                                    // What a search found is on screen, the folder behind it.
+                                    Some(behind) => *behind = entries,
+                                    None => ts.set_entries(entries),
+                                }
                             });
                             ts.load_state = LoadState::Loaded;
                             // Fresh navigation/create load → arm the item appear anim.
@@ -1183,7 +1204,7 @@ impl App {
                                 .as_ref()
                                 .filter(|(pane, _)| *pane == tab)
                                 .and_then(|(_, path)| {
-                                    c.entries.iter().position(|entry| &entry.path() == path)
+                                    c.entries.iter().position(|entry| entry.is_at(path))
                                 })
                             {
                                 c.selection.clear();
@@ -1191,6 +1212,8 @@ impl App {
                                 c.selection.keyboard_cursor = Some(idx);
                                 c.selection.selection_anchor = Some(idx);
                                 c.selection.last_clicked_index = Some(idx);
+                                // Naming a new item happens in the column that has the keyboard.
+                                ts.miller.focused = column;
                                 self.pending_select = None;
                                 if let Some(scroll) = self.miller_scroll_handles.get(&(tab, column))
                                 {
@@ -1208,15 +1231,30 @@ impl App {
                             }
                         }
                     }
+                    self.close_lost_columns(tab);
                     info.notify_panes.push(tab);
                 }
                 BgResult::TreeListed { tab, path, entries } => {
-                    let entries = self.private_folder_entries(entries);
                     self.tree_loading.remove(&(tab, path.clone()));
-                    // Arriving children push the rows below them down.
-                    self.mutate_tab(tab, |ts| {
-                        ts.tree.children.insert(path, entries.into());
+                    let entries = entries.map(|entries| self.private_folder_entries(entries));
+                    let failed = entries.as_ref().err().map(|error| {
+                        let name = crate::ui::humanize::folder_name(&path);
+                        let reason = crate::ui::humanize::reason(error);
+                        rust_i18n::t!("fs_sync_read_err", path = name, e = reason).into_owned()
                     });
+                    // Arriving children push the rows below them down.
+                    self.mutate_tab(tab, |ts| match entries {
+                        Ok(entries) => {
+                            ts.tree.children.insert(path, entries.into());
+                        }
+                        // It would look empty: it closes again, and says why.
+                        Err(_) => {
+                            ts.tree.expanded.remove(&path);
+                        }
+                    });
+                    if let Some(failed) = failed {
+                        self.toast_error(failed);
+                    }
                     info.notify_panes.push(tab);
                 }
                 BgResult::DirListError { tab, op_id, error } => {
@@ -1250,29 +1288,30 @@ impl App {
                             }
                         })
                         .collect();
-                    for lens in self.space_lens.values_mut() {
-                        lens.apply_fs_changes(&changes);
-                    }
                     self.nucleo.reset();
                     self.goto_index_root = None;
+                    // Every change is under this folder.
                     self.invalidate_folder_sizes_for(&directory);
+                    self.reweigh_preview(|shown| {
+                        use atlas_model::app_state::FsChange;
+                        changes.iter().any(|change| match change {
+                            FsChange::Remove(path) => path.starts_with(shown),
+                            FsChange::Upsert(entry) | FsChange::Rename { entry, .. } => {
+                                entry.path().starts_with(shown)
+                            }
+                        })
+                    });
                     for change in &changes {
                         match change {
                             atlas_model::app_state::FsChange::Remove(path) => {
-                                self.invalidate_folder_sizes_for(path);
                                 self.thumb_textures.remove(path)
                             }
                             atlas_model::app_state::FsChange::Upsert(entry) => {
-                                let p = entry.path();
-                                self.invalidate_folder_sizes_for(&p);
-                                self.thumb_textures.remove(&p)
+                                self.thumb_textures.remove(&entry.path())
                             }
                             atlas_model::app_state::FsChange::Rename { from, entry } => {
-                                let p = entry.path();
-                                self.invalidate_folder_sizes_for(from);
-                                self.invalidate_folder_sizes_for(&p);
                                 self.thumb_textures.remove(from);
-                                self.thumb_textures.remove(&p);
+                                self.thumb_textures.remove(&entry.path());
                             }
                         }
                     }
@@ -1322,7 +1361,9 @@ impl App {
                                     if column.location.fs_dir() == Some(directory.as_path()) {
                                         let mut entries = column.entries.to_vec();
                                         apply(&mut entries);
-                                        column.set_entries(entries.into());
+                                        column.set_entries_with(entries.into(), |path| {
+                                            renamed_path(&path, &changes)
+                                        });
                                     }
                                 }
                                 if let Some(children) = ts.tree.children.get_mut(&directory) {
@@ -1332,6 +1373,7 @@ impl App {
                                 }
                             },
                         );
+                        self.close_lost_columns(id);
                         self.file_filter_projections.remove(&id);
                         if listing {
                             if let Some(op_id) =
@@ -1348,6 +1390,9 @@ impl App {
                         self.refresh_recycle_bin_feedback();
                     }
                     self.invalidate_folder_sizes_for(&changed_path);
+                    self.reweigh_preview(|shown| {
+                        shown.starts_with(&changed_path) || changed_path.starts_with(shown)
+                    });
                     self.nucleo.reset();
                     self.goto_index_root = None;
                     // Refresh any pane watching the directory containing the changed path
@@ -1409,11 +1454,22 @@ impl App {
                     if self.state.preview.paths.get(&tab) != Some(&path) {
                         continue;
                     }
+                    // The panel only says that there is no preview; the reason goes to the
+                    // log, except for what lies in a vault.
+                    if let atlas_model::preview_cache::PreviewResult::Error(reason) = &result {
+                        if !atlas_core::vault::live::is_private(&path) {
+                            tracing::warn!(path = %path.display(), %reason, "no preview");
+                        }
+                    }
+                    let result = crate::ui::preview_content::readable(result);
                     // The decoded RGBA stays in `result`; the UI layer uploads it to a
                     // GPU texture and caches that handle on its own side (state holds no
                     // renderer texture).
                     self.state.preview.results.insert(tab, result);
                     self.state.preview.result_paths.insert(tab, path);
+                    // The same file may have been read again: what was made of it goes too.
+                    self.preview_textures.remove(&tab);
+                    self.preview_editor = None;
                     info.notify_panes.push(tab);
                 }
                 BgResult::MultiPreviewThumbnailReady {
@@ -1466,13 +1522,6 @@ impl App {
                     // Only the panes showing this path care about the texture;
                     // notify_all here repainted every pane per decoded thumbnail.
                     let tabs = self.affected_tabs_for_path(&path);
-                    // The folder preview's ring shows this file's thumbnail.
-                    if self
-                        .shown_preview_path(self.state.focused_tile)
-                        .is_some_and(|dir| path.parent() == Some(dir.as_path()))
-                    {
-                        info.changed = true;
-                    }
                     #[cfg(windows)]
                     let recycle_icon = path == Self::shell_recycle_bin_icon_key();
                     self.apply_grid_thumbnail(path, rgba, width, height);
@@ -1487,6 +1536,7 @@ impl App {
                 }
 
                 BgResult::SearchInPlaceResults { tab, gen, entries } => {
+                    let is_tree = self.selection_is_tree(tab);
                     if let Some(ts) = self.state.tab_states.get_mut(&tab) {
                         if ts.search.generation == gen
                             && ts.search.active
@@ -1494,11 +1544,17 @@ impl App {
                             && ts.search.is_filtering()
                         {
                             self.file_filter_projections.remove(&tab);
-                            ts.set_entries(entries.into());
-                            ts.filter.clear();
+                            ts.mutate_preserving_selection(is_tree, |ts| {
+                                ts.set_entries(entries.into());
+                                ts.filter.clear();
+                            });
                             ts.search.status = atlas_model::tab::SearchStatus::Ready;
                             ts.search.error = None;
-                            self.select_first_visible(tab);
+                            let query = ts.search.query.trim().to_owned();
+                            if ts.search.answered != query {
+                                ts.search.answered = query;
+                                self.select_first_visible(tab);
+                            }
                         }
                     }
                     info.notify_panes.push(tab);
@@ -1519,17 +1575,27 @@ impl App {
                     visible,
                     counts,
                 } => {
+                    let is_tree = self.selection_is_tree(tab);
                     if let Some(ts) = self.state.tab_states.get_mut(&tab) {
                         if ts.search.generation == gen
                             && ts.search.active
                             && !ts.search.recursive
                             && ts.search.query.trim() == query
                         {
-                            ts.filter.clone_from(&query);
-                            ts.set_visible_filter_result(query, visible, counts);
+                            // The folder read again answers the same words: the selection
+                            // stays, on what still matches.
+                            let typed = ts.filter != query;
+                            ts.mutate_preserving_selection(is_tree, |ts| {
+                                ts.filter.clone_from(&query);
+                                ts.set_visible_filter_result(query, visible, counts);
+                            });
                             ts.search.status = atlas_model::tab::SearchStatus::Ready;
                             ts.search.error = None;
-                            self.select_first_visible(tab);
+                            if typed {
+                                self.select_first_visible(tab);
+                            } else if !is_tree {
+                                ts.selection.retain_visible(&ts.visible);
+                            }
                         }
                     }
                     info.notify_panes.push(tab);
@@ -1551,20 +1617,13 @@ impl App {
                     result,
                     affected_tabs,
                 } => {
-                    let op = self.state.ops.active_ops.remove(&id);
-                    if op.as_ref().is_some_and(|op| {
-                        op.label == rust_i18n::t!("op_emptying_bin")
-                            || op.label == rust_i18n::t!("op_deleting")
-                            || op.label == rust_i18n::t!("op_restoring")
-                    }) {
+                    let errors = result.err().unwrap_or_default();
+                    let kind = self.end_op(id, false, errors.is_empty(), &errors);
+                    if matches!(
+                        kind,
+                        Some(OpKind::Trash | OpKind::Delete | OpKind::EmptyBin | OpKind::Restore)
+                    ) {
                         self.refresh_recycle_bin_feedback();
-                    }
-                    self.operation_feedback.borrow_mut().finish(id);
-                    if let Err(errors) = result {
-                        for err in &errors {
-                            tracing::error!("Background operation failed: {}", err);
-                            self.toast_error(crate::app::ops::op_error_text(err));
-                        }
                     }
                     self.refresh_tabs(affected_tabs);
                     // refresh_tabs spawns new list_dir ops that produce DirListed
@@ -1585,7 +1644,7 @@ impl App {
                                 let existing: Vec<_> =
                                     paths.iter().filter(|p| p.exists()).cloned().collect();
                                 if !existing.is_empty() {
-                                    self.delete_files(existing, false);
+                                    self.delete_files_opts(existing, false, false);
                                 }
                             }
                             self.state.ops.clipboard = None;
@@ -1605,9 +1664,6 @@ impl App {
                     self.operation_feedback
                         .borrow_mut()
                         .complete(paths.iter().cloned(), Instant::now());
-                    self.toast_info(
-                        rust_i18n::t!("op_restore_complete", count = paths.len()).into_owned(),
-                    );
                     info.notify_all = true;
                 }
                 BgResult::RecycleBinStatus(full) => {
@@ -1628,16 +1684,16 @@ impl App {
                     report,
                     affected_tabs,
                 } => {
-                    self.state.ops.active_ops.remove(&id);
-                    self.operation_feedback.borrow_mut().finish(id);
+                    self.end_op(
+                        id,
+                        report.cancelled,
+                        !report.completed.is_empty(),
+                        &report.errors,
+                    );
                     self.operation_feedback.borrow_mut().complete(
                         report.completed.iter().map(|(_, dst)| dst.clone()),
                         Instant::now(),
                     );
-                    for err in &report.errors {
-                        tracing::error!("transfer: {}", err);
-                        self.toast_error(crate::app::ops::op_error_text(err));
-                    }
                     // Files cut in another app and pasted here: report the move
                     // back so the source clears its cut state — only when
                     // everything actually moved.
@@ -1657,30 +1713,6 @@ impl App {
                     {
                         self.state.ops.clipboard = None;
                         self.clear_system_clipboard();
-                    }
-                    if report.cancelled {
-                        self.toast_error(
-                            rust_i18n::t!("op_cancelled_partial", done = report.completed.len())
-                                .into_owned(),
-                        );
-                    }
-                    if !report.cancelled
-                        && (!report.skipped.is_empty() || !report.errors.is_empty())
-                    {
-                        self.toast_info(
-                            rust_i18n::t!(
-                                "op_transfer_summary",
-                                done = report.completed.len(),
-                                skipped = report.skipped.len(),
-                                failed = report.errors.len()
-                            )
-                            .into_owned(),
-                        );
-                    } else if !report.cancelled && !report.completed.is_empty() {
-                        self.toast_info(
-                            rust_i18n::t!("op_transfer_complete", count = report.completed.len())
-                                .into_owned(),
-                        );
                     }
                     if !report.completed.is_empty() {
                         if matches!(
@@ -1743,6 +1775,8 @@ impl App {
                         op.bytes_total = bytes_total;
                         op.current_file = current_file;
                     }
+                    // Up to twenty times a second: the transfers card looks by itself.
+                    info.changed = false;
                 }
                 BgResult::TagAssignmentComplete { tag, paths, result } => {
                     self.operation_feedback.borrow_mut().finish_tag(tag, &paths);
@@ -1758,10 +1792,6 @@ impl App {
                                 .cloned()
                                 .collect::<Vec<_>>();
                             self.consume_completed_staged_paths(&staged);
-                            self.toast_info(
-                                rust_i18n::t!("tags_assignment_complete", count = paths.len())
-                                    .into_owned(),
-                            );
                         }
                         Err(error) => {
                             tracing::error!(%error, "tag assignment failed");
@@ -1774,6 +1804,11 @@ impl App {
                         }
                     }
                     info.notify_all = true;
+                }
+                BgResult::FolderCounts(counted) => {
+                    if self.store_folder_counts(counted) {
+                        info.notify_all = true;
+                    }
                 }
                 BgResult::TagDefinitions(defs) => {
                     self.state.tag_cache.apply_definitions(defs);
@@ -1794,6 +1829,10 @@ impl App {
                 BgResult::ContentResults { gen, mut paths } => {
                     // Drop stale batches from a superseded query generation.
                     if gen == self.content_gen {
+                        if self.content_results_gen != gen {
+                            self.content_results_gen = gen;
+                            self.content_results.clear();
+                        }
                         self.content_results.append(&mut paths);
                     }
                 }
@@ -1849,6 +1888,7 @@ impl App {
                 }
                 BgResult::DevicesChanged => {
                     atlas_core::fs::udisks::invalidate();
+                    atlas_core::fs::mounts::warm_drives(crate::ui_wake::redraw);
                     self.request_volume_snapshot();
                 }
                 BgResult::ExtCommandDone {
@@ -1867,7 +1907,6 @@ impl App {
                     // and with the open animation (mirrors OpenPalette/Goto).
                     self.ext_palette_input = None;
                     self.palette_host = None;
-                    self.palette_closing = None;
                     info.changed = true;
                 }
                 BgResult::ArchiveListed {
@@ -1911,20 +1950,26 @@ impl App {
                         info.notify_panes.push(tab);
                     }
                     Err(error) => {
-                        self.state.preview.result_paths.insert(tab, path);
-                        self.state.preview.results.insert(
-                            tab,
-                            atlas_model::preview_cache::PreviewResult::Error(format!(
-                                "Could not install {}: {}",
-                                crate::ui::inspector::tool_label(&tool),
-                                error
-                            )),
-                        );
+                        tracing::warn!(%tool, %error, "preview tool not installed");
+                        if self.state.preview.paths.get(&tab) == Some(&path) {
+                            self.state.preview.result_paths.insert(tab, path);
+                            self.state.preview.results.insert(
+                                tab,
+                                atlas_model::preview_cache::PreviewResult::Error(error),
+                            );
+                        }
                         info.notify_panes.push(tab);
                     }
                 },
                 BgResult::AppUpdateAvailable { version, url } => {
-                    self.toast_info(format!("Atlas {version} is available: {url}"));
+                    self.toast_info(
+                        rust_i18n::t!("app_update_available", version = version).into_owned(),
+                    );
+                    if let Some(toast) = self.state.overlay.op_errors.back_mut() {
+                        toast.link = Some((rust_i18n::t!("app_update_get").into_owned(), url));
+                        // Long enough to decide.
+                        toast.expires_at = Instant::now() + Duration::from_secs(12);
+                    }
                 }
                 BgResult::LicenseChanged(result) => {
                     self.toast_info(result.unwrap_or_else(|error| error));
@@ -1947,6 +1992,10 @@ impl App {
                     self.handle_ext_local_installed(result);
                 }
                 #[cfg(feature = "provider-host")]
+                BgResult::TransferUpdate(snapshot) => {
+                    info.changed = self.follow_transfers(snapshot);
+                }
+                #[cfg(feature = "provider-host")]
                 other => self.handle_cloud_bg(other),
             }
         }
@@ -1966,9 +2015,11 @@ impl App {
                     ts.miller
                         .columns
                         .iter()
-                        .any(|col| col.entries.iter().any(|entry| entry.path() == edit.path))
+                        .any(|col| col.entries.iter().any(|entry| entry.is_at(&edit.path)))
                 } else {
-                    ts.entries.iter().any(|entry| entry.path() == edit.path)
+                    // The rows of an unfolded folder too.
+                    let mut lists = ts.tree.children.values().chain([&ts.entries]);
+                    lists.any(|list| list.iter().any(|entry| entry.is_at(&edit.path)))
                 }
             });
             if !present {
@@ -2091,42 +2142,25 @@ fn apply_directory_delta(
     use atlas_model::app_state::FsChange;
     for change in changes {
         match change {
-            FsChange::Remove(path) => entries.retain(|entry| entry.path() != *path),
+            FsChange::Remove(path) => entries.retain(|entry| !entry.is_at(path)),
             FsChange::Rename { from, entry } => {
-                entries
-                    .retain(|existing| existing.path() != *from && existing.path() != entry.path());
+                let to = entry.path();
+                entries.retain(|existing| !existing.is_at(from) && !existing.is_at(&to));
                 entries.push(entry.clone());
             }
             FsChange::Upsert(entry) => {
-                if let Some(existing) = entries
-                    .iter_mut()
-                    .find(|existing| existing.path() == entry.path())
-                {
-                    *existing = entry.clone();
-                } else {
-                    entries.push(entry.clone());
+                let path = entry.path();
+                match entries.iter_mut().find(|existing| existing.is_at(&path)) {
+                    Some(existing) => *existing = entry.clone(),
+                    None => entries.push(entry.clone()),
                 }
             }
         }
     }
 }
 
-fn toast_alive(toast: &Toast) -> bool {
-    toast.created_at.elapsed() < toast_ttl(toast.kind)
-}
-
-fn toast_ttl(kind: ToastKind) -> Duration {
-    match kind {
-        ToastKind::Info => Duration::from_secs(4),
-        ToastKind::Error => Duration::from_secs(10),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{toast_alive, Toast, ToastKind};
-    use std::time::{Duration, Instant};
-
     fn entry(name: &str, bytes: u64) -> atlas_model::file_entry::FileEntry {
         atlas_model::file_entry::FileEntry::from(atlas_model::file_entry::FileEntryData {
             name: name.into(),
@@ -2167,19 +2201,5 @@ mod tests {
             super::renamed_path(std::path::Path::new("b"), &changes),
             std::path::PathBuf::from("d")
         );
-    }
-
-    #[test]
-    fn toast_lifetimes_match_kind() {
-        assert!(!toast_alive(&Toast {
-            message: String::new(),
-            kind: ToastKind::Info,
-            created_at: Instant::now() - Duration::from_secs(5),
-        }));
-        assert!(toast_alive(&Toast {
-            message: String::new(),
-            kind: ToastKind::Error,
-            created_at: Instant::now() - Duration::from_secs(5),
-        }));
     }
 }

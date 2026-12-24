@@ -1,6 +1,7 @@
 pub use compact_str::CompactString;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
@@ -198,6 +199,17 @@ impl FileEntry {
             .unwrap_or_else(|| self.directory.parent.join(self.name.as_str()))
     }
 
+    /// Whether this is the file at `path`. Only its namesakes have their own built.
+    pub fn is_at(&self, path: &Path) -> bool {
+        match &self.directory.exact_path {
+            Some(exact) => exact == path,
+            None => {
+                let end = path.as_os_str().as_encoded_bytes();
+                end.ends_with(self.name.as_bytes()) && self.path() == path
+            }
+        }
+    }
+
     pub fn size(&self) -> Option<u64> {
         (self.flags & (1 << 5) != 0).then_some(self.size_bytes)
     }
@@ -297,6 +309,20 @@ impl FileEntry {
         lowercase_compact(&self.name)
     }
 
+    /// What it is called on screen, where people know it by another name than the disk.
+    pub fn shown_name(&self) -> Cow<'_, str> {
+        if self.kind() == FileKind::Dir {
+            let places = PLACES.read().unwrap_or_else(PoisonError::into_inner);
+            let place = places
+                .iter()
+                .find(|place| place.on_disk == self.name && place.path == self.path());
+            if let Some(place) = place {
+                return Cow::Owned(place.shown.clone());
+            }
+        }
+        Cow::Borrowed(&self.name)
+    }
+
     pub fn archive_root(&self) -> Option<PathBuf> {
         self.directory.archive_root.clone()
     }
@@ -312,6 +338,45 @@ impl FileEntry {
         Arc::make_mut(&mut self.directory).exact_path = Some(path);
         self.name = name;
     }
+}
+
+/// A folder every language has a name for, as "Téléchargements" for "Downloads".
+struct Place {
+    path: PathBuf,
+    on_disk: CompactString,
+    shown: String,
+}
+
+static PLACES: RwLock<Vec<Place>> = RwLock::new(Vec::new());
+
+/// Replaces what these folders are called.
+pub fn name_places(places: impl IntoIterator<Item = (PathBuf, String)>) {
+    let places = places.into_iter().filter_map(|(path, shown)| {
+        let on_disk = path.file_name()?.to_str()?.into();
+        Some(Place {
+            path,
+            on_disk,
+            shown,
+        })
+    });
+    *PLACES.write().unwrap_or_else(PoisonError::into_inner) = places.collect();
+}
+
+pub fn place_name(path: &Path) -> Option<String> {
+    let places = PLACES.read().unwrap_or_else(PoisonError::into_inner);
+    let place = places.iter().find(|place| place.path == path)?;
+    Some(place.shown.clone())
+}
+
+/// Letters without their accents, some of which come after them.
+pub fn unaccented(text: impl Iterator<Item = char> + Clone) -> impl Iterator<Item = char> + Clone {
+    text.filter(|c| !matches!(c, '\u{300}'..='\u{36f}'))
+        .map(nucleo_matcher::chars::normalize)
+}
+
+/// A name as a search reads it: without its capitals or its accents.
+pub fn plain(name: &str) -> String {
+    unaccented(name.chars().flat_map(char::to_lowercase)).collect()
 }
 
 fn lowercase_compact(text: &str) -> CompactString {

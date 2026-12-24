@@ -6,7 +6,7 @@
 //! `BASE * scale` while gpui lays out `BASE` logical pixels at that scale, i.e. a real
 //! Retina-style frame on a 96-DPI display. `ATLAS_MARKETING_THEME` picks the theme.
 use super::{click_control, key, type_text};
-use crate::app::{App, PreviewView};
+use crate::app::App;
 use crate::input::action::Action;
 use anyhow::Context as _;
 use atlas_model::settings::ViewMode;
@@ -115,7 +115,6 @@ fn preview(view: &Entity<App>, cx: &mut gpui::App, path: PathBuf) {
     view.update(cx, |app, cx| {
         let tab = app.state.focused_tile;
         app.state.settings.show_inspector = true;
-        app.preview_view.insert(tab, PreviewView::default());
         app.load_preview_gpui(tab, path);
         app.notify_pane(tab, cx);
         cx.notify();
@@ -169,12 +168,14 @@ pub(super) fn install(
                             name: "Client".into(),
                             color: [236, 171, 72],
                             profile: None,
+                            files: 12,
                         },
                         atlas_model::tag_cache::TagDef {
                             id: atlas_model::tag_cache::TagId(-2),
                             name: "Approved".into(),
                             color: [76, 183, 130],
                             profile: None,
+                            files: 8,
                         },
                     ];
                 });
@@ -224,9 +225,13 @@ pub(super) fn install(
                 // Atlas' own entries only: the native shell section lists whatever this machine
                 // has installed (WinRAR, MEGA, Defender...), which is not part of the product.
                 view.update(cx, |app, cx| {
+                    #[cfg(windows)]
                     let shell = app.shell_menu.take();
                     app.open_ctx_menu(paths, anchor, window, cx);
-                    app.shell_menu = shell;
+                    #[cfg(windows)]
+                    {
+                        app.shell_menu = shell;
+                    }
                 });
             })?;
             wait!(cx, 2000);
@@ -302,7 +307,7 @@ pub(super) fn install(
                 shot(window, cx, &directory, "06-preview-image")
             })??;
 
-            // 07 — PDF preview, docked then expanded
+            // 07 — PDF preview, docked then in Quick Look
             handle.update(cx, |_, _, cx| navigate(&view, cx, root.clone()))?;
             wait!(cx, 1500);
             settle!(cx, handle, view);
@@ -315,7 +320,7 @@ pub(super) fn install(
             settle!(cx, handle, view);
             handle.update(cx, |_, window, cx| -> anyhow::Result<()> {
                 shot(window, cx, &directory, "07-preview-pdf")?;
-                if click_control("preview-expand", window, cx).is_ok() {
+                if click_control("preview-quick-look", window, cx).is_ok() {
                     present(window, cx);
                 }
                 Ok(())
@@ -323,7 +328,7 @@ pub(super) fn install(
             wait!(cx, 2000);
             settle!(cx, handle, view);
             handle.update(cx, |_, window, cx| -> anyhow::Result<()> {
-                shot(window, cx, &directory, "07b-preview-pdf-expanded")?;
+                shot(window, cx, &directory, "07b-preview-pdf-quick-look")?;
                 key("escape", window, cx)?;
                 Ok(())
             })??;

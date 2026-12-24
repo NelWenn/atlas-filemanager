@@ -1,121 +1,108 @@
-//! Searchable type-filter overlay for the Details view.
-//!
-//! Opened when the user clicks the "Tipo" header cell. Renders as an
-//! absolutely-positioned panel anchored below the click point, with a search
-//! input that filters the list of unique type labels for the current pane.
-//!
-//! Follows the same structural pattern as `shell_context_menu.rs`:
-//!   - State lives on `App` (`type_filter_menu`, `type_filter_input`, `type_filter_sub`).
-//!   - `open_type_filter_menu` / `close_type_filter_menu` manage the lifecycle.
-//!   - `render_type_filter_layer` paints the overlay layer (called from `overlays/mod.rs`).
-//!   - Focus is claimed by `overlay_focus.rs` → `overlay_focus_target`.
+//! Filter of the Details view by type, opened from the header of its "Type" column.
 
 use crate::app::App;
-use crate::ui::icons::{file_type_icon, icon, AtlasIcon};
+use crate::ui::breadcrumb_menu::SHORT_LIST;
+use crate::ui::file_icons::FileIconRef;
+use crate::ui::icons::{icon, AtlasIcon};
+use crate::ui::views::details::entry_type_label;
+use crate::ui::{kit, rem_px};
 use atlas_model::file_entry::FileKind;
 use atlas_model::pane::TabId;
 use gpui::prelude::*;
-use gpui::ColorExt as _;
 use gpui::{
-    div, px, AnimationExt, AnyElement, Context, MouseButton, Pixels, Point, SharedString, Window,
+    div, px, AnyElement, Bounds, ColorExt as _, Context, KeyDownEvent, Pixels, Point, Role,
+    ScrollHandle, SharedString, Size, Toggled, Window,
 };
-use gpui_component::scroll::ScrollableElement;
-use gpui_component::StyledExt as _;
-use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, IconName, Sizable as _};
-use std::collections::HashMap;
+use gpui_component::input::InputEvent;
+use gpui_component::ActiveTheme as _;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
-const SCROLLBAR_GUTTER: f32 = 16.0;
-
-/// State for the open type-filter overlay.
 pub(crate) struct TypeFilterMenuState {
-    pub pane: TabId,
-    /// Window-relative position of the click that opened the overlay.
-    pub anchor: Point<Pixels>,
-    /// All unique type rows for the current pane (pre-computed on open).
-    pub items: Vec<TypeFilterItem>,
+    pane: TabId,
+    anchor: Point<Pixels>,
+    /// Types present in the pane, the most common first.
+    types: Vec<TypeFilterItem>,
+    selected: Option<usize>,
 }
 
 #[derive(Clone)]
-pub(crate) struct TypeFilterItem {
-    pub label: String,
-    pub count: usize,
-    pub kind: FileKind,
-    pub ext: Option<String>,
+struct TypeFilterItem {
+    label: SharedString,
+    count: usize,
+    icon: FileIconRef,
 }
 
 impl App {
-    /// Open the type-filter overlay for `pane`, anchored below `anchor`.
+    /// Open the type filter of `pane` under `anchor`.
     pub(crate) fn open_type_filter_menu(
         &mut self,
         pane: TabId,
         anchor: Point<Pixels>,
-        labels: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.close_ctx_menu(cx);
-        let items = self.type_filter_items(pane, labels);
-        let placeholder = rust_i18n::t!("type_filter_placeholder", count = items.len()).to_string();
-        let input = crate::ui::text_input::single_line(window, cx, &placeholder, "");
-        self.type_filter_sub = Some(cx.subscribe(
-            &input,
-            |_this, _input, ev: &gpui_component::input::InputEvent, cx| {
-                if matches!(ev, gpui_component::input::InputEvent::Change) {
-                    cx.notify();
+        let types = self.types_in_pane(pane);
+        for item in &types {
+            self.maybe_request_file_icon(&item.icon);
+        }
+        let input = crate::ui::text_input::single_line(
+            window,
+            cx,
+            rust_i18n::t!("type_filter_placeholder", count = types.len()),
+            "",
+        );
+        self.type_filter_sub = Some(cx.subscribe(&input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let typed = !input.read(cx).value().is_empty();
+                if let Some(menu) = this.type_filter_menu.as_mut() {
+                    menu.selected = typed.then_some(0);
                 }
-            },
-        ));
+                this.type_filter_scroll.set_offset(Point::default());
+                cx.notify();
+            }
+        }));
         self.type_filter_input = Some(input);
+        self.type_filter_scroll = ScrollHandle::new();
+        let (ease, boost) = crate::app::scroll_smooth_params(self.state.settings.scroll_smoothness);
+        self.type_filter_scroll.set_smooth(ease, boost);
         self.type_filter_menu = Some(TypeFilterMenuState {
             pane,
             anchor,
-            items,
+            types,
+            selected: None,
         });
         cx.notify();
     }
 
-    fn type_filter_items(&self, pane: TabId, labels: Vec<String>) -> Vec<TypeFilterItem> {
-        let mut by_label: HashMap<String, TypeFilterItem> = labels
-            .into_iter()
-            .map(|label| {
-                (
-                    label.clone(),
+    fn types_in_pane(&self, pane: TabId) -> Vec<TypeFilterItem> {
+        let mut types: HashMap<String, TypeFilterItem> = HashMap::new();
+        let listing = self.state.tab_states.get(&pane);
+        for entry in listing.into_iter().flat_map(|tab| tab.entries.iter()) {
+            let item = types
+                .entry(entry_type_label(entry))
+                .or_insert_with_key(|label| {
+                    // Not the file's own name: its thumbnail must not stand for a whole type.
+                    let sample = entry
+                        .extension()
+                        .map_or_else(|| "_".to_string(), |extension| format!("_.{extension}"));
                     TypeFilterItem {
-                        label,
+                        label: label.clone().into(),
                         count: 0,
-                        kind: FileKind::File,
-                        ext: None,
-                    },
-                )
-            })
-            .collect();
-        if let Some(ts) = self.state.tab_states.get(&pane) {
-            for entry in ts.entries.iter() {
-                let label = crate::ui::views::details::entry_type_label(entry);
-                let item = by_label
-                    .entry(label.clone())
-                    .or_insert_with(|| TypeFilterItem {
-                        label,
-                        count: 0,
-                        kind: entry.kind().clone(),
-                        ext: entry.extension().as_ref().map(ToString::to_string),
-                    });
-                item.count += 1;
-                if item.ext.is_none() {
-                    item.kind = entry.kind().clone();
-                    item.ext = entry.extension().as_ref().map(ToString::to_string);
-                }
-            }
+                        icon: Self::file_icon_ref_for_path(
+                            PathBuf::from(sample),
+                            matches!(entry.kind(), FileKind::Dir),
+                        ),
+                    }
+                });
+            item.count += 1;
         }
-        let mut items: Vec<_> = by_label
-            .into_values()
-            .filter(|item| item.count > 0)
-            .collect();
-        items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
-        items
+        let mut types: Vec<_> = types.into_values().collect();
+        types.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+        types
     }
 
-    /// Close the type-filter overlay.
     pub(crate) fn close_type_filter_menu(&mut self, cx: &mut Context<Self>) {
         self.type_filter_menu = None;
         self.type_filter_input = None;
@@ -123,280 +110,165 @@ impl App {
         cx.notify();
     }
 
-    /// Render the type-filter overlay layer (called from `render_overlays`).
+    /// Rows to show. `None` stands for every type and gives way to what is typed.
+    fn type_filter_rows(&self, cx: &gpui::App) -> Vec<Option<TypeFilterItem>> {
+        let (Some(menu), Some(input)) = (&self.type_filter_menu, &self.type_filter_input) else {
+            return Vec::new();
+        };
+        let query = input.read(cx).value().trim().to_lowercase();
+        let every = query.is_empty().then_some(None);
+        let matches = menu
+            .types
+            .iter()
+            .filter(|item| item.label.to_lowercase().contains(&query))
+            .map(|item| Some(item.clone()));
+        every.into_iter().chain(matches).collect()
+    }
+
     pub(crate) fn render_type_filter_layer(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(state) = self.type_filter_menu.as_ref() else {
-            return div().into_any_element();
+        let (Some(menu), Some(input)) = (&self.type_filter_menu, &self.type_filter_input) else {
+            return gpui::Empty.into_any_element();
         };
-        let pane = state.pane;
-        let items = state.items.clone();
-        let anchor = state.anchor;
-
-        let (fg, muted, border, accent, accent_fg) = {
-            let t = cx.theme();
-            (
-                t.popover_foreground,
-                t.muted_foreground,
-                t.border,
-                t.accent,
-                t.accent_foreground,
-            )
-        };
-
-        let query = self
-            .type_filter_input
-            .as_ref()
-            .map(|i| i.read(cx).value().to_string().to_lowercase())
-            .unwrap_or_default();
-
-        let type_filter = self.type_filters.get(&pane).cloned().unwrap_or_default();
-        let (smooth_ease, smooth_boost) =
-            crate::app::scroll_smooth_params(self.state.settings.scroll_smoothness);
-        self.type_filter_scroll
-            .set_smooth(smooth_ease, smooth_boost);
-
-        // Clamp the panel into the window.
-        let win = window.bounds().size;
-        const W: f32 = 340.;
-        let row_h = 30_f32;
-        let visible_items: Vec<TypeFilterItem> = items
-            .iter()
-            .filter(|item| query.is_empty() || item.label.to_lowercase().contains(&query))
-            .cloned()
-            .collect();
-        const MAX_H: f32 = 640.;
-        const V_MARGIN: f32 = 72.;
-        const INPUT_H: f32 = 40.;
-        let content_h = (visible_items.len() as f32 + 1.0) * row_h + 8.0;
-        let ax = f32::from(anchor.x);
-        let ay = f32::from(anchor.y);
-        let ww = f32::from(win.width);
-        let wh = f32::from(win.height);
-        let max_h = MAX_H.min((wh - V_MARGIN * 2.0).max(180.0));
-        let panel_h = (content_h + INPUT_H).min(max_h);
-        let list_h = panel_h - INPUT_H;
-        let left = ax.min((ww - W - 6.0).max(6.0)).max(6.0);
-        let top = ay.min((wh - panel_h - 6.0).max(6.0)).max(6.0);
-
-        let input = self.type_filter_input.clone();
-        let view = cx.entity();
-
-        // Build type-filter rows.
-        let mut rows: Vec<AnyElement> = Vec::new();
-
-        // "Todos los tipos" row.
-        let all_checked = type_filter.is_empty();
-        let v_all = view.clone();
-        let total_count = items.iter().map(|item| item.count).sum();
-        rows.push(
-            type_filter_row(
-                SharedString::from("tf-all"),
-                None,
-                &rust_i18n::t!("all_types"),
-                total_count,
-                all_checked,
-                fg,
-                muted,
-                border,
-                accent,
-                accent_fg,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                v_all.update(cx, |this, cx| {
-                    this.type_filters.remove(&pane);
-                    this.close_type_filter_menu(cx);
-                });
-            })
-            .into_any_element(),
+        let theme = cx.theme();
+        let (fg, muted, on_accent) = (
+            theme.popover_foreground,
+            theme.muted_foreground,
+            theme.accent_foreground,
         );
-
-        // One row per matching label.
-        for item in &visible_items {
-            let label = item.label.clone();
-            let checked = type_filter.contains(&label);
-            let v = view.clone();
-            let lc = label.clone();
-            let icon_el = Some(file_type_icon(&item.kind, item.ext.as_deref(), 16.));
-
-            rows.push(
-                type_filter_row(
-                    SharedString::from(format!("tf-{}", lc)),
-                    icon_el,
-                    &label,
+        let chosen = self.type_filters.get(&menu.pane);
+        let items = self.type_filter_rows(cx);
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(items.len() + 1);
+        for (row, item) in items.iter().enumerate() {
+            let current = menu.selected == Some(row);
+            let (text, quiet) = if current {
+                (on_accent, on_accent.opacity(0.8))
+            } else {
+                (fg, muted)
+            };
+            let (label, count, on, glyph) = match item {
+                Some(item) => (
+                    item.label.clone(),
                     item.count,
-                    checked,
-                    fg,
-                    muted,
-                    border,
-                    accent,
-                    accent_fg,
+                    chosen.is_some_and(|set| set.contains(item.label.as_ref())),
+                    self.menu_file_icon(&item.icon, window),
+                ),
+                None => (
+                    rust_i18n::t!("all_types").into_owned().into(),
+                    menu.types.iter().map(|item| item.count).sum(),
+                    chosen.is_none_or(HashSet::is_empty),
+                    icon(AtlasIcon::SelectionAll, 16.0, text.opacity(0.8)),
+                ),
+            };
+            rows.push(
+                kit::menu_follow(
+                    kit::menu_row(("type-filter-row", row), current, true, cx),
+                    row,
+                    |this: &mut Self| {
+                        this.type_filter_menu
+                            .as_mut()
+                            .map(|menu| &mut menu.selected)
+                    },
+                    cx,
                 )
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    let ls = lc.clone();
-                    v.update(cx, |this, cx| {
-                        let set = this.type_filters.entry(pane).or_default();
-                        if set.contains(&ls) {
-                            set.remove(&ls);
-                            if set.is_empty() {
-                                this.type_filters.remove(&pane);
-                            }
-                        } else {
-                            set.insert(ls);
-                        }
-                        cx.notify();
-                    });
-                })
+                .role(Role::MenuItemCheckBox)
+                .aria_label(label.clone())
+                .aria_selected(current)
+                .aria_toggled(Toggled::from(on))
+                .child(kit::menu_tick(on, text))
+                .child(glyph)
+                .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(rem_px(12.0))
+                        .text_color(quiet)
+                        .child(crate::ui::humanize::grouped(count as u64)),
+                )
+                .on_click(cx.listener({
+                    let item = item.clone();
+                    move |this, _, _, cx| this.choose_type(item.clone(), cx)
+                }))
                 .into_any_element(),
             );
+            if item.is_none() {
+                rows.push(kit::menu_separator(cx).into_any_element());
+            }
         }
-
-        let input_row = input.as_ref().map(|state| {
-            h_flex()
-                .w_full()
-                .px_2()
-                .py_1()
-                .gap_2()
-                .border_b_1()
-                .border_color(border)
-                .items_center()
-                .child(icon(AtlasIcon::Search, 14., muted))
-                .child(div().flex_1().child(crate::ui::text_input::flat(state)))
-        });
-
-        let panel = v_flex()
-            .id("type-filter-panel")
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(W))
-            .h(px(panel_h))
-            .popover_style(cx)
-            .text_color(fg)
-            .occlude()
-            .overflow_hidden()
-            .children(input_row)
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .max_h(px(list_h))
-                    .child(
-                        v_flex()
-                            .id("type-filter-list")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.type_filter_scroll)
-                            .py_1()
-                            .pr(px(SCROLLBAR_GUTTER))
-                            .children(rows),
-                    )
-                    .vertical_scrollbar(&self.type_filter_scroll),
-            )
-            .with_animation(
-                SharedString::from("type-filter-panel-appear"),
-                gpui_component::animation::dropdown_animation(),
-                gpui_component::animation::dropdown_appear,
+        if items.is_empty() {
+            rows.push(
+                kit::menu_row("type-filter-none", false, true, cx)
+                    .text_color(muted)
+                    .child(rust_i18n::t!("palette_no_results").into_owned())
+                    .into_any_element(),
             );
-
-        let v = view.clone();
-        gpui::deferred(
-            div()
-                .id("type-filter-scrim")
-                .absolute()
-                .inset_0()
-                .size_full()
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    v.update(cx, |this, cx| {
-                        this.close_type_filter_menu(cx);
-                    });
-                })
-                .on_mouse_down(MouseButton::Right, {
-                    let v = view.clone();
-                    move |_, _, cx| {
-                        v.update(cx, |this, cx| {
-                            this.close_type_filter_menu(cx);
-                        });
-                    }
-                })
-                .child(panel),
-        )
-        .into_any_element()
+        }
+        let searching = !input.read(cx).value().is_empty() || menu.types.len() > SHORT_LIST;
+        let search = kit::menu_search(input, searching, cx);
+        let trigger = Bounds::new(menu.anchor, Size::default());
+        let instant = self.still();
+        let panel = kit::menu_panel("type-filter-menu", instant, window, cx)
+            .role(Role::Menu)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if this.handle_type_filter_key(ev, cx) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(search)
+            .child(kit::menu_list(&self.type_filter_scroll, rows));
+        let close = cx.listener(|this, _, _, cx| this.close_type_filter_menu(cx));
+        kit::picker(panel, trigger, 240.0, window, close)
     }
-}
 
-/// One filter row: optional icon + label + checkmark on the right.
-#[allow(clippy::too_many_arguments)]
-fn type_filter_row(
-    id: SharedString,
-    icon: Option<AnyElement>,
-    label: &str,
-    count: usize,
-    checked: bool,
-    fg: gpui::Hsla,
-    muted: gpui::Hsla,
-    border: gpui::Hsla,
-    accent: gpui::Hsla,
-    accent_fg: gpui::Hsla,
-) -> gpui::Stateful<gpui::Div> {
-    let (bg, text, count_color) = if checked {
-        (accent.opacity(0.92), accent_fg, accent_fg.opacity(0.9))
-    } else {
-        (gpui::transparent_black(), fg, muted)
-    };
-    div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .px_2()
-        .h(px(30.))
-        .bg(bg)
-        .text_color(text)
-        .text_sm()
-        .rounded(px(6.))
-        .hover(move |s| s.bg(if checked { bg } else { border.opacity(0.5) }))
-        .cursor_pointer()
-        .child(
-            div()
-                .size(px(16.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(3.))
-                .border_1()
-                .border_color(if checked {
-                    accent_fg.opacity(0.75)
-                } else {
-                    border
-                })
-                .when(checked, |el| {
-                    el.child(
-                        Icon::new(IconName::Check)
-                            .with_size(gpui_component::Size::XSmall)
-                            .text_color(accent_fg),
-                    )
-                }),
-        )
-        .when_some(icon, |el, icon| el.child(icon))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .truncate()
-                .child(SharedString::from(label.to_string())),
-        )
-        .child(
-            div()
-                .min_w(px(24.))
-                .text_right()
-                .text_color(count_color)
-                .child(SharedString::from(count.to_string())),
-        )
+    fn handle_type_filter_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let rows = self.type_filter_rows(cx);
+        // Without a query the first row is every type, and a separator follows it.
+        let whole = rows.first().is_some_and(Option::is_none);
+        let Some(menu) = self.type_filter_menu.as_mut() else {
+            return false;
+        };
+        match ev.keystroke.key.as_str() {
+            "escape" => self.close_type_filter_menu(cx),
+            key @ ("down" | "up") => {
+                menu.selected = kit::menu_step(rows.len(), menu.selected, key == "down");
+                if let Some(row) = menu.selected {
+                    self.type_filter_scroll
+                        .scroll_to_item(row + usize::from(whole && row > 0));
+                }
+            }
+            "space" if !whole => return false,
+            "enter" | "space" => {
+                if let Some(item) = menu.selected.and_then(|row| rows.get(row)) {
+                    self.choose_type(item.clone(), cx);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Toggle one type and stay open, so several can be picked; or go back to every type.
+    fn choose_type(&mut self, item: Option<TypeFilterItem>, cx: &mut Context<Self>) {
+        let Some(pane) = self.type_filter_menu.as_ref().map(|menu| menu.pane) else {
+            return;
+        };
+        if let Some(item) = item {
+            let chosen = self.type_filters.entry(pane).or_default();
+            if !chosen.remove(item.label.as_ref()) {
+                chosen.insert(item.label.to_string());
+            }
+            if chosen.is_empty() {
+                self.type_filters.remove(&pane);
+            }
+        } else {
+            self.type_filters.remove(&pane);
+            self.close_type_filter_menu(cx);
+        }
+        self.notify_pane(pane, cx);
+        cx.notify();
+    }
 }

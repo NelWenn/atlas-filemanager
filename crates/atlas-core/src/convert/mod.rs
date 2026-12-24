@@ -197,11 +197,21 @@ impl Report {
     }
 }
 
-/// Two isolated lanes cap simultaneous decoders/processes and peak memory. Results
-/// retain input order; only the monotonic completion counter is shared by workers.
 pub fn execute(
     plan: &Plan,
     cancel: &Arc<AtomicBool>,
+    progress: impl Fn(usize, usize, &Path) + Sync,
+) -> Report {
+    execute_with(plan, cancel, |_| {}, progress)
+}
+
+/// Two isolated lanes cap simultaneous decoders/processes and peak memory. Results
+/// retain input order; only the monotonic completion counter is shared by workers.
+/// `started` names each file as a lane picks it up, `progress` once it is dealt with.
+pub fn execute_with(
+    plan: &Plan,
+    cancel: &Arc<AtomicBool>,
+    started: impl Fn(&Path) + Sync,
     progress: impl Fn(usize, usize, &Path) + Sync,
 ) -> Report {
     // Plans are public and can be constructed without the builders. Enforce the
@@ -241,6 +251,7 @@ pub fn execute(
                 source: command.source.clone(),
             }
         } else {
+            started(&command.source);
             match execute_one(command, plan, cancel) {
                 Ok(output) => Outcome::Created {
                     source: command.source.clone(),

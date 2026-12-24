@@ -3,26 +3,21 @@
 //! Run with `--features ui-lab`, `ATLAS_PREVIEW_LAB=<output directory>` and
 //! `ATLAS_CONFIG_DIR=<isolated configuration directory>`. The real App renders
 //! in a hidden native window; screenshots use the renderer's GPU readback.
-use crate::app::{App, PreviewView};
+use crate::app::App;
 use anyhow::{ensure, Context as _};
 use atlas_model::preview_cache::PreviewResult;
 use gpui::{point, px, size, Bounds, Entity, Pixels, Point, Window};
 use std::path::PathBuf;
 
-#[path = "preview_lab/settings_palette.rs"]
-mod settings_palette;
-#[path = "preview_lab/settings_scroll.rs"]
-mod settings_scroll;
-
 #[path = "preview_lab/zip_docx.rs"]
 mod zip_docx;
 
-#[path = "preview_lab/brand_flow.rs"]
-mod brand_flow;
 #[path = "preview_lab/compat.rs"]
 mod compat;
 #[path = "preview_lab/marketing.rs"]
 mod marketing;
+#[path = "preview_lab/shots.rs"]
+pub mod shots;
 
 const IMAGE_SIZE: (usize, usize) = (1536, 1024);
 const VARIANTS: [(&str, &str, f32, f32); 4] = [
@@ -77,12 +72,6 @@ pub(crate) fn prepare(initial_paths: Vec<PathBuf>) -> Vec<PathBuf> {
     .unwrap();
     std::fs::write(fixtures.join("cube.obj"), CUBE_OBJ).unwrap();
     std::fs::write(fixtures.join("sample.rs"), SAMPLE_RS).unwrap();
-    if std::env::var_os("ATLAS_SETTINGS_SCROLL_LAB").is_some() {
-        let source = (0..300)
-            .map(|i| format!("// Preview scroll regression, line {i}\n"))
-            .collect::<String>();
-        std::fs::write(fixtures.join("sample.rs"), source).unwrap();
-    }
     std::fs::write(
         fixtures.join("bundle.zip"),
         stored_zip(&[
@@ -240,20 +229,8 @@ pub(crate) fn install(view: &Entity<App>, window: &mut Window, cx: &mut gpui::Ap
         crate::ui::converter::crash_lab::install(view, window, cx, directory);
         return;
     }
-    if std::env::var_os("ATLAS_BRAND_FLOW_LAB").is_some() {
-        brand_flow::install(view, window, cx, directory);
-        return;
-    }
     if std::env::var_os("ATLAS_MARKETING_LAB").is_some() {
         marketing::install(view, window, cx, directory);
-        return;
-    }
-    if std::env::var_os("ATLAS_SETTINGS_PALETTE_LAB").is_some() {
-        settings_palette::install(view, window, cx, directory);
-        return;
-    }
-    if std::env::var_os("ATLAS_SETTINGS_SCROLL_LAB").is_some() {
-        settings_scroll::install(view, window, cx, directory);
         return;
     }
     if std::env::var_os("ATLAS_ZIP_DOCX_LAB").is_some() {
@@ -280,8 +257,6 @@ pub(crate) fn install(view: &Entity<App>, window: &mut Window, cx: &mut gpui::Ap
         checks: Vec::new(),
         origin_pane: None,
         split_pane: None,
-        deep_zoomed: false,
-        stack_tested: false,
     };
     cx.spawn(async move |cx| {
         for _ in 0..2400 {
@@ -338,8 +313,6 @@ struct Lab {
     checks: Vec<String>,
     origin_pane: Option<atlas_model::layout_tree::TileId>,
     split_pane: Option<atlas_model::layout_tree::TileId>,
-    deep_zoomed: bool,
-    stack_tested: bool,
 }
 
 impl Lab {
@@ -376,7 +349,6 @@ impl Lab {
                     state.selection.selected.insert(index);
                     state.selection.keyboard_cursor = Some(index);
                     app.state.settings.show_inspector = true;
-                    app.preview_view.insert(tab, PreviewView::default());
                     app.state.profiles.active_mut().theme = theme.to_owned();
                     app.theme_dirty = true;
                     app.state.tag_cache.defs = vec![
@@ -385,12 +357,14 @@ impl Lab {
                             name: "Artwork".into(),
                             color: [157, 125, 232],
                             profile: None,
+                            files: 12,
                         },
                         atlas_model::tag_cache::TagDef {
                             id: atlas_model::tag_cache::TagId(-2),
                             name: "Review".into(),
                             color: [236, 171, 72],
                             profile: None,
+                            files: 5,
                         },
                     ];
                     app.state
@@ -420,33 +394,9 @@ impl Lab {
                     ensure!(self.ticks < 250, "Real image preview did not decode");
                     return Ok(false);
                 }
-                let geometry = geometry(view, cx)?;
-                ensure!(
-                    geometry.minimap.is_none(),
-                    "Fit preview unexpectedly overflows"
-                );
-                ensure!(
-                    !current_view(view, cx).details_open,
-                    "Metadata must start collapsed"
-                );
-                control_bounds("preview-open-external", window)?;
-                control_bounds("preview-expand", window)?;
-                control_bounds("preview-close", window)?;
+                control_bounds("preview-open", window)?;
+                control_bounds("preview-more", window)?;
                 self.capture("preview-fit", window)?;
-                click_control("preview-details", window, cx)?;
-                ensure!(
-                    current_view(view, cx).details_open,
-                    "Metadata click did not open details"
-                );
-                self.checked("Metadata is collapsed initially and opens through its button");
-            }
-            2 => {
-                self.capture("preview-details", window)?;
-                click_control("preview-details", window, cx)?;
-                ensure!(
-                    !current_view(view, cx).details_open,
-                    "Metadata did not collapse"
-                );
                 click_control("preview-add-tag", window, cx)?;
                 ensure!(
                     view.read(cx).tag_picker_menu.is_some(),
@@ -454,7 +404,7 @@ impl Lab {
                 );
                 self.checked("Add tag opens the real picker");
             }
-            3 => {
+            2 => {
                 self.capture("preview-tags", window)?;
                 key("escape", window, cx)?;
                 ensure!(
@@ -473,170 +423,36 @@ impl Lab {
                     }),
                     "Tag chip did not remove its assignment"
                 );
-                click_control("preview-zoom-actual", window, cx)?;
+                self.checked("Escape dismisses tag picker; a tag leaves through its chip");
+                click_control("preview-quick-look", window, cx)?;
                 ensure!(
-                    (geometry(view, cx)?.scale - 1.).abs() < 0.01,
-                    "1:1 did not select native pixel scale"
-                );
-                self.checked("Escape dismisses tag picker; 1:1 selects native pixel scale");
-            }
-            4 => {
-                self.capture("preview-actual", window)?;
-                let before = current_view(view, cx).zoom;
-                click_control("preview-zoom-in", window, cx)?;
-                ensure!(
-                    current_view(view, cx).zoom > before,
-                    "Zoom in did not increase scale"
-                );
-                self.checked("Zoom in increases scale");
-            }
-            5 => {
-                self.capture("preview-zoom-minimap", window)?;
-                let map = geometry(view, cx)?
-                    .minimap
-                    .context("Zoomed image has no minimap")?;
-                let before = current_view(view, cx);
-                let target = point(
-                    map.image.left() + map.image.size.width * 0.72,
-                    map.image.top() + map.image.size.height * 0.68,
-                );
-                mouse_down(map.image.center(), window, cx);
-                ensure!(
-                    current_view(view, cx).minimap_drag,
-                    "Minimap did not start its drag gesture"
-                );
-                window.dispatch_event(
-                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                        position: target,
-                        pressed_button: Some(gpui::MouseButton::Left),
-                        modifiers: gpui::Modifiers::default(),
-                    }),
-                    cx,
-                );
-                mouse_up(target, window, cx);
-                let after = current_view(view, cx);
-                ensure!(
-                    after.pan_x != before.pan_x || after.pan_y != before.pan_y,
-                    "Minimap click did not pan the image"
-                );
-                ensure!(
-                    !after.minimap_drag,
-                    "Minimap drag remained active after release"
-                );
-                self.checked("Minimap drag changes image pan and releases its drag state");
-            }
-            6 => {
-                self.capture("preview-minimap-panned", window)?;
-                let stage = geometry(view, cx)?.viewport;
-                let before = current_view(view, cx);
-                let start = stage.center();
-                let middle = point(start.x + px(20.), start.y + px(14.));
-                let end = point(start.x + px(42.), start.y + px(28.));
-                mouse_down(start, window, cx);
-                window.dispatch_event(
-                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                        position: middle,
-                        pressed_button: Some(gpui::MouseButton::Left),
-                        modifiers: gpui::Modifiers::default(),
-                    }),
-                    cx,
-                );
-                window.dispatch_event(
-                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                        position: end,
-                        pressed_button: Some(gpui::MouseButton::Left),
-                        modifiers: gpui::Modifiers::default(),
-                    }),
-                    cx,
-                );
-                mouse_up(end, window, cx);
-                let after = current_view(view, cx);
-                ensure!(
-                    (after.pan_x - before.pan_x - 42.).abs() < 0.01
-                        && (after.pan_y - before.pan_y - 28.).abs() < 0.01,
-                    "Image drag lost movement between frames: before ({}, {}), after ({}, {})",
-                    before.pan_x,
-                    before.pan_y,
-                    after.pan_x,
-                    after.pan_y
-                );
-                ensure!(
-                    view.read(cx).preview_drag.is_none(),
-                    "Image drag remained active after release"
-                );
-                self.checked("Dragging the image pans it and releases its drag state");
-            }
-            7 => {
-                if !self.deep_zoomed {
-                    self.deep_zoomed = true;
-                    view.update(cx, |app, cx| {
-                        let tab = app.state.focused_tile;
-                        let state = app.preview_view.entry(tab).or_default();
-                        state.zoom = 40.;
-                        state.pan_x = 0.;
-                        state.pan_y = 0.;
-                        cx.notify();
-                    });
-                    self.ticks = 0;
-                    return Ok(false);
-                }
-                let deep = geometry(view, cx)?;
-                let map = deep.minimap.context("Deep zoom lost the minimap")?;
-                ensure!(
-                    map.image.contains(&map.visible.origin)
-                        && map.visible.size.width >= px(8.)
-                        && map.visible.size.height >= px(8.),
-                    "Deep-zoom marker left the navigator or collapsed: {:?}",
-                    map.visible
-                );
-                self.capture("preview-zoom-deep", window)?;
-                self.checked("Deep zoom keeps a visible, grabbable navigator marker");
-                let before = current_view(view, cx).zoom;
-                click_control("preview-zoom-out", window, cx)?;
-                ensure!(
-                    current_view(view, cx).zoom < before,
-                    "Zoom out did not reduce scale"
-                );
-                click_control("preview-zoom-fit", window, cx)?;
-                let state = current_view(view, cx);
-                ensure!(
-                    state.zoom == 1. && state.pan_x == 0. && state.pan_y == 0.,
-                    "Fit did not reset zoom and pan"
-                );
-                self.checked("Zoom out reduces scale; Fit resets zoom and pan");
-            }
-            8 => {
-                self.capture("preview-fit-reset", window)?;
-                click_control("preview-expand", window, cx)?;
-                ensure!(
-                    current_view(view, cx).expanded,
-                    "Expand did not open the large preview"
+                    view.read(cx).quick_look_open,
+                    "Quick Look did not open from the panel"
                 );
             }
-            9 => {
+            3 => {
+                self.capture("quick-look", window)?;
+                let before = view.read(cx).selected_paths();
+                key("down", window, cx)?;
                 ensure!(
-                    geometry(view, cx)?.viewport.size.width > window.viewport_size().width * 0.75,
-                    "Expanded preview did not use the available window width"
+                    view.read(cx).quick_look_open && view.read(cx).selected_paths() != before,
+                    "Down did not move the selection behind Quick Look"
                 );
-                self.capture("preview-expanded", window)?;
-                click_control("preview-expand", window, cx)?;
+                key("up", window, cx)?;
+                key("space", window, cx)?;
                 ensure!(
-                    !current_view(view, cx).expanded,
-                    "Expand button did not return to the docked preview"
+                    !view.read(cx).quick_look_open,
+                    "Space did not close Quick Look"
                 );
-                window.refresh();
-                window.draw(cx).clear(cx);
-                click_control("preview-expand", window, cx)?;
+                key("space", window, cx)?;
                 ensure!(
-                    current_view(view, cx).expanded,
-                    "Expand button did not reopen the large preview"
+                    view.read(cx).quick_look_open,
+                    "Space did not open Quick Look"
                 );
-                window.refresh();
-                window.draw(cx).clear(cx);
                 key("escape", window, cx)?;
                 ensure!(
-                    !current_view(view, cx).expanded,
-                    "Escape did not collapse expanded preview"
+                    !view.read(cx).quick_look_open,
+                    "Escape did not close Quick Look"
                 );
                 let focus = view.read(cx).focus_handle.clone();
                 focus.focus(window, cx);
@@ -645,9 +461,9 @@ impl Lab {
                     view.read(cx).state.overlay.show_palette,
                     "Command palette shortcut did not open it"
                 );
-                self.checked("Expand button opens and returns; Escape collapses; command palette shortcut works");
+                self.checked("Quick Look follows the arrows, Space and Escape; command palette shortcut works");
             }
-            10 => {
+            4 => {
                 self.capture("commands", window)?;
                 let before = view.read(cx).state.overlay.palette_state.selected_idx;
                 key("down", window, cx)?;
@@ -662,7 +478,7 @@ impl Lab {
                     "Command palette supports arrow navigation, Tab and native text input",
                 );
             }
-            11 => {
+            5 => {
                 ensure!(
                     view.read(cx).state.overlay.palette_state.query == "preview",
                     "Command query was not synchronized from native input"
@@ -671,7 +487,7 @@ impl Lab {
                 key("ctrl-a", window, cx)?;
                 type_text("zzzzunfindablezzzz", window, cx)?;
             }
-            12 => {
+            6 => {
                 let count = view.update(cx, |app, cx| {
                     app.command_palette_spec(cx)
                         .sections
@@ -700,13 +516,13 @@ impl Lab {
                     "Unmatched commands show no results; Escape dismisses; Ctrl+K opens search",
                 );
             }
-            13 => {
+            7 => {
                 self.capture("file-search", window)?;
                 // An absolute prefix confines search to our fixture directory,
                 // keeping this run independent of the user's system-wide index.
                 type_text(&self.scoped_query("alpha")?, window, cx)?;
             }
-            14 => {
+            8 => {
                 let count = view.update(cx, |app, cx| {
                     app.goto_spec(cx)
                         .sections
@@ -726,7 +542,7 @@ impl Lab {
                 key("ctrl-a", window, cx)?;
                 type_text(&self.scoped_query("zzzzunfindablezzzz")?, window, cx)?;
             }
-            15 => {
+            9 => {
                 let count = view.update(cx, |app, cx| {
                     app.goto_spec(cx)
                         .sections
@@ -754,7 +570,7 @@ impl Lab {
                     "Scoped fuzzy search finds fixture; no matching files; Escape clears then closes",
                 );
             }
-            16 => {
+            10 => {
                 let selected = view.update(cx, |app, cx| {
                     let tab = app.state.focused_tile;
                     let Some((index, path)) = app.state.tab_states.get(&tab).and_then(|state| {
@@ -778,7 +594,7 @@ impl Lab {
                 });
                 ensure!(selected, "CSV fixture is missing from the pane");
             }
-            17 => {
+            11 => {
                 let table = match view
                     .read(cx)
                     .state
@@ -812,53 +628,14 @@ impl Lab {
                     cx.notify();
                 });
             }
-            18 => {
+            12 => {
                 let count = view.read(cx).selected_paths().len();
                 ensure!(count >= 4, "Multi-selection has {count} items");
                 if self.ticks < 40 {
                     return Ok(false);
                 }
-                if !self.stack_tested {
-                    self.capture("preview-multi", window)?;
-                    self.checked("Multi-selection shows stack, kind chips and item list");
-                    let start = current_view(view, cx).stack_index;
-                    click_control("preview-stack-next", window, cx)?;
-                    let clicked = current_view(view, cx).stack_index;
-                    ensure!(
-                        clicked != start,
-                        "Clicking the next card did not advance the stack"
-                    );
-                    let stack = control_bounds("preview-stack", window)?;
-                    let from = stack.center();
-                    let to = point(from.x - px(90.), from.y);
-                    mouse_down(from, window, cx);
-                    window.dispatch_event(
-                        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                            position: to,
-                            pressed_button: Some(gpui::MouseButton::Left),
-                            modifiers: gpui::Modifiers::default(),
-                        }),
-                        cx,
-                    );
-                    ensure!(
-                        current_view(view, cx).stack_dx < -40.,
-                        "Swiping did not move the front photo"
-                    );
-                    mouse_up(to, window, cx);
-                    let swiped = current_view(view, cx);
-                    ensure!(
-                        swiped.stack_index != clicked && swiped.stack_drag.is_none(),
-                        "Swipe did not advance the stack or release its drag"
-                    );
-                    self.checked(
-                        "Stack advances by clicking a peeking card and by swiping the photo",
-                    );
-                    self.stack_tested = true;
-                    self.ticks = 0;
-                    return Ok(false);
-                }
-                self.capture("preview-multi-swiped", window)?;
-                self.stack_tested = false;
+                self.capture("preview-multi", window)?;
+                self.checked("Multi-selection shows its stack and total");
                 let origin = view.read(cx).state.focused_tile;
                 self.origin_pane = Some(origin);
                 view.update(cx, |app, cx| {
@@ -866,7 +643,7 @@ impl Lab {
                     cx.notify();
                 });
             }
-            19 => {
+            13 => {
                 let origin = self.origin_pane.context("origin pane missing")?;
                 let (focused, loaded) = {
                     let app = view.read(cx);
@@ -894,7 +671,7 @@ impl Lab {
                     cx.notify();
                 });
             }
-            20 => {
+            14 => {
                 if self.ticks < 30 {
                     return Ok(false);
                 }
@@ -910,7 +687,7 @@ impl Lab {
                     });
                 }
             }
-            21 => {
+            15 => {
                 if self.ticks < 20 {
                     return Ok(false);
                 }
@@ -919,7 +696,7 @@ impl Lab {
                     "cube.obj fixture missing"
                 );
             }
-            22 => {
+            16 => {
                 let ready = matches!(
                     view.read(cx)
                         .state
@@ -939,7 +716,7 @@ impl Lab {
                     "bundle.zip fixture missing"
                 );
             }
-            23 => {
+            17 => {
                 let count = match view
                     .read(cx)
                     .state
@@ -970,7 +747,7 @@ impl Lab {
                     cx.notify();
                 });
             }
-            24 => {
+            18 => {
                 let folder = {
                     let app = view.read(cx);
                     let tab = app.state.focused_tile;
@@ -1002,7 +779,7 @@ impl Lab {
                 view.update(cx, |app, _| app.inspector_resize = None);
                 self.checked("Inspector resize handle is grabbable left of the panel edge");
             }
-            25 => {
+            19 => {
                 if self.ticks == 12 {
                     view.update(cx, |app, cx| {
                         let tab = app.state.focused_tile;
@@ -1053,24 +830,24 @@ impl Lab {
                     let Some(path) = path else { return false };
                     app.load_preview_gpui(tab, path);
                     app.state.preview.results.contains_key(&tab)
-                        && app.preview_is_stale_for_lab(tab)
+                        && app.state.preview.result_paths.get(&tab)
+                            != app.state.preview.paths.get(&tab)
                 });
                 ensure!(kept, "Switching files dropped the previous preview (flash)");
                 self.checked("Switching files keeps the previous preview until the next one lands");
             }
-            26 => {
-                click_control("preview-close", window, cx)?;
+            20 => {
+                key("alt-p", window, cx)?;
                 ensure!(
                     !view.read(cx).preview_visible_for_focused(),
-                    "Preview close button did not hide the panel"
+                    "Alt+P did not hide the panel"
                 );
-                self.checked("Preview close button hides the panel");
+                self.checked("Alt+P hides the panel");
                 self.variant += 1;
-                self.deep_zoomed = false;
                 if self.variant == VARIANTS.len() {
                     self.report()?;
                     std::fs::write(self.directory.join("passed.txt"), format!(
-                        "PASS: {} native GPU screenshots and {} interaction checks.\n1280x800 and 980x760, dark and light. Real image decoding, metadata, tag picker, 1:1/zoom/Fit, minimap, image panning, expanded preview, command navigation/search and scoped file search.\n", self.captures.len(), self.checks.len()))?;
+                        "PASS: {} native GPU screenshots and {} interaction checks.\n1280x800 and 980x760, dark and light. Real image decoding, metadata, tag picker, Quick Look, command navigation/search and scoped file search.\n", self.captures.len(), self.checks.len()))?;
                     cx.quit();
                     return Ok(true);
                 }
@@ -1103,15 +880,13 @@ impl Lab {
         let common = matches!(
             name,
             "preview-fit"
-                | "preview-zoom-minimap"
                 | "preview-csv"
                 | "preview-code"
                 | "preview-multi"
                 | "two-panes-new-focus"
                 | "two-panes-refocus"
                 | "preview-model"
-                | "preview-zoom-deep"
-                | "preview-multi-swiped"
+                | "quick-look"
                 | "preview-tags"
                 | "preview-archive"
                 | "preview-folder"
@@ -1120,12 +895,7 @@ impl Lab {
         let desktop = VARIANTS[self.variant].0.starts_with("desktop")
             && matches!(
                 name,
-                "preview-details"
-                    | "preview-tags"
-                    | "preview-expanded"
-                    | "commands-empty"
-                    | "file-search-results"
-                    | "file-search-empty"
+                "commands-empty" | "file-search-results" | "file-search-empty"
             );
         if !common && !desktop {
             return Ok(());
@@ -1152,27 +922,6 @@ impl Lab {
         )?;
         Ok(())
     }
-}
-
-fn current_view(view: &Entity<App>, cx: &gpui::App) -> PreviewView {
-    let app = view.read(cx);
-    app.preview_view
-        .get(&app.state.focused_tile)
-        .copied()
-        .unwrap_or_default()
-}
-
-fn geometry(
-    view: &Entity<App>,
-    cx: &gpui::App,
-) -> anyhow::Result<super::preview_image::ImageGeometry> {
-    let state = current_view(view, cx);
-    let viewport = state
-        .viewport
-        .context("Image canvas did not publish its viewport")?;
-    Ok(super::preview_image::ImageGeometry::new(
-        viewport, IMAGE_SIZE, state,
-    ))
 }
 
 fn control_bounds(id: &str, window: &Window) -> anyhow::Result<Bounds<Pixels>> {

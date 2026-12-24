@@ -39,6 +39,17 @@ pub enum IconStyle {
     Theme,
 }
 
+/// Which half of a light/dark theme pair is shown. Themes without a counterpart
+/// keep their own mode whatever this says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+pub enum Appearance {
+    /// Follow the operating system, live.
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 pub enum ViewMode {
     #[default]
@@ -89,12 +100,12 @@ impl Default for Workspace {
             sidebar_collapsed: false,
             show_inspector: false,
             inspector_placement: InspectorPlacement::Global,
-            view_mode: ViewMode::Details,
+            view_mode: ViewMode::Grid,
             sidebar_width: 220.0,
-            inspector_width: 560.0,
+            inspector_width: 300.0,
             font_size: 13.0,
             font_family: "Geist".to_string(),
-            thumbnail_size: 128.0,
+            thumbnail_size: DEFAULT_THUMBNAIL_SIZE,
             global_zoom: 1.0,
             grid_spacing: default_grid_spacing(),
             vim_mode: false,
@@ -162,6 +173,7 @@ pub struct Settings {
     /// Guide topics (by id) the user has practised to the end with the coach.
     pub guide_done: Vec<String>,
     pub vim_mode: bool,
+    pub appearance: Appearance,
     pub icon_style: IconStyle,
     /// On Windows, keep using the active icon theme for ordinary files while
     /// showing native embedded Windows icons for executables and shortcuts
@@ -243,8 +255,11 @@ pub fn default_glass_opacity() -> f32 {
 }
 
 pub fn default_grid_spacing() -> f32 {
-    16.0
+    10.0
 }
+
+/// Width of a card in the icon view, before cards share what is left of the row.
+pub const DEFAULT_THUMBNAIL_SIZE: f32 = 144.0;
 
 impl Settings {
     pub fn scroll_overscroll_fraction(&self) -> f32 {
@@ -338,6 +353,7 @@ impl Default for Settings {
             single_click_folders_only: false,
             scroll_overscroll: 0.0,
             character_key_action: CharacterKeyAction::TypeInFilter,
+            appearance: Appearance::Auto,
             icon_style: IconStyle::Auto,
             native_executable_icons: true,
             show_folder_sizes: true,
@@ -348,13 +364,13 @@ impl Default for Settings {
             sidebar_collapsed: false,
             show_inspector: false,
             inspector_placement: InspectorPlacement::Global,
-            view_mode: ViewMode::Details,
+            view_mode: ViewMode::Grid,
             default_sort: None,
             sidebar_width: 220.0,
-            inspector_width: 560.0,
+            inspector_width: 300.0,
             font_size: 13.0,
             font_family: "Geist".to_string(),
-            thumbnail_size: 128.0,
+            thumbnail_size: DEFAULT_THUMBNAIL_SIZE,
             recent_folders: Vec::new(),
             global_zoom: 1.0,
             language: None,
@@ -446,7 +462,7 @@ mod tests {
     fn settings_defaults_grid_spacing_when_absent() {
         let json = r#"{"font_size": 13.0}"#;
         let s: Settings = serde_json::from_str(json).unwrap();
-        assert!((s.grid_spacing - 16.0).abs() < 1e-4);
+        assert!((s.grid_spacing - default_grid_spacing()).abs() < 1e-4);
     }
 
     #[test]

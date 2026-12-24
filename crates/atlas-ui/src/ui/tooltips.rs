@@ -1,9 +1,9 @@
-use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use atlas_core::util::display::{format_date, format_size};
+use crate::ui::humanize::{format_date, format_size};
+use crate::ui::rem_px;
 use gpui::prelude::*;
-use gpui::{div, px, AnyView, App, Context, Keystroke, SharedString, Task, Window};
+use gpui::{div, AnyView, App, Context, Keystroke, SharedString, Task, Window};
 use gpui_component::kbd::Kbd;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex, ActiveTheme as _};
@@ -17,33 +17,25 @@ pub(crate) fn shortcut_tooltip(
 ) -> AnyView {
     let title = title.into();
     let description = description.into();
-
-    Tooltip::element(move |_window, cx| {
-        h_flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
+    let keys: Vec<String> = shortcuts
+        .iter()
+        .filter_map(|keys| Keystroke::parse(keys).ok())
+        .map(|keys| Kbd::format(&keys))
+        .collect();
+    let keys = SharedString::from(keys.join("  "));
+    Tooltip::element(move |_, cx| {
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .gap(rem_px(1.0))
             .child(
-                v_flex()
-                    .gap(px(2.))
-                    .child(div().text_sm().child(title.clone()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(description.clone()),
-                    ),
+                h_flex()
+                    .justify_between()
+                    .gap(rem_px(12.0))
+                    .child(title.clone())
+                    .child(div().flex_none().text_color(muted).child(keys.clone())),
             )
-            .when(!shortcuts.is_empty(), |this| {
-                this.child(
-                    h_flex()
-                        .gap_1()
-                        .children(shortcuts.iter().filter_map(|shortcut| {
-                            Keystroke::parse(shortcut)
-                                .ok()
-                                .map(|stroke| Kbd::new(stroke).outline().into_any_element())
-                        })),
-                )
+            .when(!description.is_empty(), |s| {
+                s.child(div().text_color(muted).child(description.clone()))
             })
     })
     .build(window, cx)
@@ -89,8 +81,6 @@ impl Render for EntryHoverTooltip {
 /// drives, making hover and scrolling appear to update in bursts.
 pub(crate) fn entry_hover_tooltip(
     name: impl Into<SharedString>,
-    _path: PathBuf,
-    is_dir: bool,
     size: Option<u64>,
     modified: Option<SystemTime>,
     window: &mut Window,
@@ -98,33 +88,20 @@ pub(crate) fn entry_hover_tooltip(
 ) -> AnyView {
     let name = name.into();
 
-    let content = Tooltip::element(move |_window, cx| {
+    let details: Vec<String> = [
+        modified.map(|at| rust_i18n::t!("inspector_modified", date = format_date(at)).into_owned()),
+        size.map(|size| rust_i18n::t!("hover_size", size = format_size(size)).into_owned()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let content = Tooltip::element(move |_, cx| {
         let muted = cx.theme().muted_foreground;
-        let col = v_flex().gap_1().min_w(px(200.)).child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(name.clone()),
-        );
-
-        let mut rows = v_flex().text_xs().gap(px(2.)).mt_1();
-
-        if !is_dir {
-            if let Some(modified) = modified {
-                rows = rows.child(div().text_color(muted).child(
-                    rust_i18n::t!("inspector_modified", date = format_date(modified)).to_string(),
-                ));
-            }
-            if let Some(size) = size {
-                rows = rows.child(
-                    div()
-                        .text_color(muted)
-                        .child(rust_i18n::t!("hover_size", size = format_size(size)).to_string()),
-                );
-            }
-        }
-
-        col.child(rows)
+        v_flex().gap(rem_px(1.0)).child(name.clone()).children(
+            details
+                .iter()
+                .map(|line| div().text_color(muted).child(line.clone())),
+        )
     })
     .build(window, cx);
     cx.new(|cx| EntryHoverTooltip::new(content, window, cx))
