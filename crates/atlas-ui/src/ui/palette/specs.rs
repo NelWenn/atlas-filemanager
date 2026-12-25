@@ -466,6 +466,10 @@ fn goto_location_label(path: &Path, home: Option<&Path>) -> String {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(path);
+    #[cfg(feature = "ui-lab")]
+    if let Some(folder) = crate::ui::preview_lab::shots::windows_path(folder) {
+        return folder;
+    }
     let home = home.filter(|home| folder.starts_with(home));
     home.and_then(Path::parent)
         .and_then(|users| folder.strip_prefix(users).ok())

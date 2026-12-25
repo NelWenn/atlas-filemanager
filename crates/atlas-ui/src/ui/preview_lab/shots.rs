@@ -33,6 +33,10 @@ use gpui_component::{menu::in_popup_menu, Root, ThemeRegistry, TitleBar};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[path = "readme_shots.rs"]
+mod readme_shots;
+pub(crate) use readme_shots::windows_path;
+
 type Step = fn(&Entity<App>, &Path, &mut Window, &mut gpui::App) -> anyhow::Result<()>;
 
 struct Scene {
@@ -3581,11 +3585,18 @@ fn draw(window: &mut Window, cx: &mut gpui::App) {
     window.draw(cx).clear(cx);
 }
 
-/// The file icons are decoded and the preview asked for is there: a busy machine takes its time.
+/// The file icons are decoded, the preview and the names asked for are there: a busy machine
+/// takes its time.
 fn landed(app: &App) -> bool {
     let (tab, preview) = (app.state.focused_tile, &app.state.preview);
+    let bar = &app.state.overlay;
+    let searching = bar.show_goto_bar
+        && !app.state.profiles.active().search_in_content
+        && !bar.goto_state.query.trim().is_empty()
+        && app.goto_snapshot.is_pending();
     let folder = app.type_icons.for_entry(&FileKind::Dir, None);
-    i32::from(folder.full.size(0).width) > 1
+    !searching
+        && i32::from(folder.full.size(0).width) > 1
         && preview.paths.get(&tab) == preview.result_paths.get(&tab)
 }
 
@@ -3616,6 +3627,8 @@ pub fn run(directory: PathBuf, filters: Vec<String>) -> anyhow::Result<()> {
     demo_workspace(&fixture)?;
     std::env::set_var("ATLAS_CONFIG_DIR", directory.join("config"));
     std::env::set_var("ATLAS_DISABLE_SEARCH_SERVICE", "1");
+    // Each window indexes the home folder on this pool: the search of a later scene would wait.
+    std::env::set_var("RAYON_NUM_THREADS", "64");
     let language = std::env::var("ATLAS_SHOTS_LANGUAGE");
     crate::set_language(language.as_deref().unwrap_or("fr"));
     let film = std::env::var_os("ATLAS_SHOTS_FILM").is_some();
@@ -3650,15 +3663,17 @@ pub fn run(directory: PathBuf, filters: Vec<String>) -> anyhow::Result<()> {
             cx.spawn(async move |cx| {
                 let mut failed = Vec::new();
                 for theme in &themes {
-                    for scene in SCENES {
+                    for scene in SCENES.iter().chain(readme_shots::SCENES) {
                         if !filters.is_empty() && !filters.iter().any(|filter| filter == scene.name)
                         {
                             continue;
                         }
+                        let fixture = readme_shots::home(scene.name, &fixture);
                         let slug = theme.to_lowercase().replace(' ', "-");
                         let room = sized.unwrap_or(scene.size);
                         let started = Instant::now();
                         let shot: anyhow::Result<()> = async {
+                            let fixture = fixture?;
                             let mut app = None;
                             let handle = cx.update(|cx| {
                                 cx.open_window(

@@ -11,7 +11,7 @@ use gpui::*;
 use gpui_component::{Root, ThemeRegistry, TitleBar};
 
 /// Name, megabytes, folder or not.
-type Invented = (&'static str, u64, bool);
+pub(crate) type Invented = (&'static str, u64, bool);
 
 const DISK: &[Invented] = &[
     ("Projets", 47_600, true),
@@ -259,6 +259,27 @@ pub(crate) fn stage(app: &Entity<AtlasApp>, state: &str, cx: &mut gpui::App) {
             }
             _ => {}
         }
+        panel
+    });
+    app.update(cx, |app, cx| {
+        app.cleanup_panel = Some(panel);
+        cx.notify();
+    });
+}
+
+/// The map of one drive of the invented computer, over `entries`.
+pub(crate) fn stage_drive(
+    app: &Entity<AtlasApp>,
+    volume: PathBuf,
+    entries: &[Invented],
+    cx: &mut gpui::App,
+) {
+    let parent = app.downgrade();
+    let panel = cx.new(|cx| {
+        let mut panel = CleanupPanel::new(volume, parent, cx);
+        invent(&mut panel, "", entries, ScanStatus::Complete);
+        Arc::make_mut(&mut panel.snapshot).skipped = 0;
+        panel.name_drive();
         panel
     });
     app.update(cx, |app, cx| {

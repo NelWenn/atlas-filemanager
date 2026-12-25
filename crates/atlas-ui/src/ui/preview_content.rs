@@ -405,7 +405,13 @@ impl App {
             (!exposure.is_empty()).then_some(exposure),
             false,
         );
-        let place = item.path.parent().map(|place| place.display().to_string());
+        let place = item.path.parent().map(|place| {
+            #[cfg(feature = "ui-lab")]
+            if let Some(place) = crate::ui::preview_lab::shots::windows_path(place) {
+                return place;
+            }
+            place.display().to_string()
+        });
         add(
             "inspector_location",
             place.filter(|place| !place.is_empty()),

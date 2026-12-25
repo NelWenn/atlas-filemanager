@@ -99,6 +99,15 @@ pub fn list_drives() -> Vec<DriveInfo> {
     Vec::new()
 }
 
+/// These volumes instead of the real ones: the image lab shows an invented computer.
+pub fn pin_drives(drives: Vec<DriveInfo>) {
+    // Said to be under way, their refresh never starts.
+    *DRIVE_CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), drives, true));
+}
+
 fn list_drives_internal() -> Vec<DriveInfo> {
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let mut drives: Vec<(DriveInfo, String)> = disks
