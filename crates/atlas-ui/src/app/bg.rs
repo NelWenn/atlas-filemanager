@@ -1974,14 +1974,6 @@ impl App {
                 BgResult::LicenseChanged(result) => {
                     self.toast_info(result.unwrap_or_else(|error| error));
                 }
-                BgResult::CrashReportSent(result) => match result {
-                    Ok(message) => self.toast_info(message),
-                    Err(message) => {
-                        // Allow a retry once the connection is back.
-                        self.crash_report_sent = false;
-                        self.toast_error(message);
-                    }
-                },
                 BgResult::ExtRegistryFetched(result) => {
                     self.handle_ext_registry_fetched(result);
                 }

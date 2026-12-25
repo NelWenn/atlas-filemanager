@@ -895,12 +895,8 @@ cmd_sys_crash_reports_title: "Apri rapporti di arresto"
 cmd_sys_crash_reports_desc: "Mostra la cartella in cui Atlas salva i rapporti di arresto ed errore."
 crash_previous_session: "Atlas si è chiuso in modo imprevisto l’ultima volta. Aiutaci a risolvere: esegui «Invia rapporto di arresto» dalla tavolozza dei comandi."
 cmd_sys_send_crash_report_title: "Invia rapporto di arresto"
-cmd_sys_send_crash_report_desc: "Invia al team di Atlas il testo dell’errore dell’ultimo arresto. La tua cartella utente è nascosta; nessun file viene inviato."
-crash_report_sending: "Invio del rapporto di arresto…"
-crash_report_sent: "Rapporto inviato. Grazie!"
-crash_report_failed: "Impossibile inviare il rapporto. Controlla la connessione e riprova."
+cmd_sys_send_crash_report_desc: "Apre una segnalazione su GitHub con il testo dell’errore. Diventa pubblica solo quando la invii."
 crash_report_none: "Non c’è alcun rapporto di arresto dell’ultima sessione."
-crash_report_already_sent: "Questo rapporto è già stato inviato."
 
 # Extension manager
 ext_manager_title: "Gestione estensioni"

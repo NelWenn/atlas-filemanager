@@ -19,6 +19,8 @@ pub const SOURCE_URL: &str = match option_env!("ATLAS_SOURCE_URL") {
     None => "https://github.com/NelWenn/atlas-filemanager",
 };
 
+pub const ISSUES_URL: &str = "https://github.com/NelWenn/atlas-filemanager/issues";
+
 #[cfg(not(windows))]
 const RELEASE_API: &str = match option_env!("ATLAS_RELEASE_API") {
     Some(url) => url,

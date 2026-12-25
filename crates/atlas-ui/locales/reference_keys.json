@@ -5796,32 +5796,12 @@
   },
   {
     "key": "cmd_sys_send_crash_report_desc",
-    "en": "Sends the last crash's error text to the Atlas team. Your user folder is hidden; no files are sent.",
-    "es": "Envía al equipo de Atlas el texto del error del último cierre. Tu carpeta de usuario se oculta; no se envían archivos."
-  },
-  {
-    "key": "crash_report_sending",
-    "en": "Sending crash report…",
-    "es": "Enviando reporte de errores…"
-  },
-  {
-    "key": "crash_report_sent",
-    "en": "Crash report sent. Thank you!",
-    "es": "Reporte enviado. ¡Gracias!"
-  },
-  {
-    "key": "crash_report_failed",
-    "en": "Couldn't send the crash report. Check your connection and try again.",
-    "es": "No se pudo enviar el reporte. Revisa tu conexión e inténtalo de nuevo."
+    "en": "Opens a report on GitHub with the error text. It becomes public only when you submit it.",
+    "es": "Abre un reporte en GitHub con el texto del error. Solo se hace público cuando lo envías."
   },
   {
     "key": "crash_report_none",
     "en": "There is no crash report from the last session.",
     "es": "No hay reporte de errores de la última sesión."
-  },
-  {
-    "key": "crash_report_already_sent",
-    "en": "This crash report was already sent.",
-    "es": "Este reporte ya se envió."
   }
 ]

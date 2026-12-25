@@ -51,8 +51,6 @@ pub struct App {
     pub(crate) is_wayland: bool,
     #[cfg(target_os = "linux")]
     pub(crate) os_clipboard_ops: Vec<ops::OsClipboardOp>,
-    /// The previous crash's report was uploaded (or is uploading) this session.
-    pub(crate) crash_report_sent: bool,
     #[cfg(windows)]
     pub(crate) pending_tab_restore:
         Option<(TileId, crate::dnd::windows::ole_clipboard::TabTransfer)>,

@@ -895,12 +895,8 @@ cmd_sys_crash_reports_title: "Absturzberichte öffnen"
 cmd_sys_crash_reports_desc: "Zeigt den Ordner, in dem Atlas Absturz- und Fehlerberichte speichert."
 crash_previous_session: "Atlas wurde beim letzten Mal unerwartet beendet. Hilf bei der Behebung: Führe „Absturzbericht senden“ in der Befehlspalette aus."
 cmd_sys_send_crash_report_title: "Absturzbericht senden"
-cmd_sys_send_crash_report_desc: "Sendet den Fehlertext des letzten Absturzes an das Atlas-Team. Dein Benutzerordner wird ausgeblendet; es werden keine Dateien gesendet."
-crash_report_sending: "Absturzbericht wird gesendet…"
-crash_report_sent: "Absturzbericht gesendet. Danke!"
-crash_report_failed: "Der Absturzbericht konnte nicht gesendet werden. Prüfe deine Verbindung und versuche es erneut."
+cmd_sys_send_crash_report_desc: "Öffnet auf GitHub eine Meldung mit dem Fehlertext. Sie wird erst öffentlich, wenn du sie abschickst."
 crash_report_none: "Es gibt keinen Absturzbericht der letzten Sitzung."
-crash_report_already_sent: "Dieser Absturzbericht wurde bereits gesendet."
 
 # Extension manager
 ext_manager_title: "Erweiterungsverwaltung"

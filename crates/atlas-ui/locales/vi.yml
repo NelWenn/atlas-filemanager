@@ -895,12 +895,8 @@ cmd_sys_crash_reports_title: "Mở báo cáo sự cố"
 cmd_sys_crash_reports_desc: "Hiển thị thư mục nơi Atlas lưu báo cáo sự cố và lỗi."
 crash_previous_session: "Lần trước Atlas đã đóng đột ngột. Hãy giúp khắc phục: chạy “Gửi báo cáo sự cố” trong bảng lệnh."
 cmd_sys_send_crash_report_title: "Gửi báo cáo sự cố"
-cmd_sys_send_crash_report_desc: "Gửi nội dung lỗi của lần sự cố gần nhất đến nhóm Atlas. Thư mục người dùng được ẩn; không gửi tệp nào."
-crash_report_sending: "Đang gửi báo cáo sự cố…"
-crash_report_sent: "Đã gửi báo cáo sự cố. Cảm ơn bạn!"
-crash_report_failed: "Không thể gửi báo cáo sự cố. Hãy kiểm tra kết nối và thử lại."
+cmd_sys_send_crash_report_desc: "Mở một báo cáo trên GitHub kèm nội dung lỗi. Báo cáo chỉ được công khai khi bạn gửi."
 crash_report_none: "Không có báo cáo sự cố từ phiên trước."
-crash_report_already_sent: "Báo cáo sự cố này đã được gửi."
 
 # Extension manager
 ext_manager_title: "Trình quản lý tiện ích mở rộng"

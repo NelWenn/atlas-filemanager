@@ -5,6 +5,13 @@ Write user-facing release notes here. Release headings use
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-25
+
+### Changed
+
+- **Send Crash Report** opens a report on the GitHub page of this version, with the error text filled in. You read it and submit it yourself. These reports no longer go to the original project.
+- Settings → About has a link to report a problem.
+
 ## [0.4.1] - 2026-12-25
 
 ### Fixed

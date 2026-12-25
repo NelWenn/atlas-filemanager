@@ -877,7 +877,6 @@ impl App {
             is_wayland: cx.compositor_name() == "Wayland",
             #[cfg(target_os = "linux")]
             os_clipboard_ops: Vec::new(),
-            crash_report_sent: false,
             #[cfg(windows)]
             pending_tab_restore,
             tx,

@@ -1,84 +1,58 @@
-//! Sends a crash report to the Atlas API, only when the user asks for it.
+//! Fills in a problem report for the tracker of this version, only when the user asks for it.
 //!
-//! What leaves the machine: the panic text (message, location, thread,
-//! version) and the symbolized stack. Minidumps stay local: they hold process
-//! memory. The user's home path and account name are redacted first.
+//! What the address holds: the panic text (message, location, thread, version) and the start
+//! of the symbolized stack. Minidumps stay local: they hold process memory. The user's home
+//! path and account name are redacted first, and the page is public only once it is submitted.
 
-use std::{path::Path, time::Duration};
+use crate::update::ISSUES_URL;
+use std::path::Path;
+use url::form_urlencoded::byte_serialize;
 
-const ENDPOINT: &str = "https://atlasnative.com/api/crash-report";
-/// Mirrors the Worker's per-field limit.
-const TEXT_LIMIT: usize = 40 * 1024;
+/// GitHub escapes the address once more to ask for a sign-in, which up to doubles it, and
+/// loses the report when that is over about 6.6 KB (measured on 2026-12-25).
+const URL_LIMIT: usize = 3000;
 
-#[derive(serde::Serialize)]
-struct Payload<'a> {
-    version: &'a str,
-    os: String,
-    summary: &'a str,
-    panic: String,
-    stack: String,
-}
-
-/// Uploads the `.panic.txt` / `.stack.txt` among `reports`. Returns the
-/// server's report id on success.
-pub async fn send(
-    reports: &[impl AsRef<Path>],
-    version: &str,
-    summary: Option<&str>,
-) -> Result<String, String> {
+/// The page of a new problem with the `.panic.txt` / `.stack.txt` among `reports` in it.
+/// The names are those of the fields in `.github/ISSUE_TEMPLATE/bug_report.yml`.
+pub fn issue_url(reports: &[impl AsRef<Path>], version: &str, summary: Option<&str>) -> String {
     let read = |suffix: &str| {
         reports
             .iter()
             .map(AsRef::as_ref)
             .find(|p| p.to_string_lossy().ends_with(suffix))
             .and_then(|p| std::fs::read(p).ok())
-            .map(|bytes| prepare(&String::from_utf8_lossy(&bytes)))
+            .map(|bytes| redact(&String::from_utf8_lossy(&bytes)))
             .unwrap_or_default()
     };
-    let payload = Payload {
-        version,
-        os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
-        summary: &redact(summary.unwrap_or_default()),
-        panic: read(".panic.txt"),
-        stack: read(".stack.txt"),
-    };
-    if payload.panic.is_empty() && payload.stack.is_empty() {
-        return Err("no readable report".into());
-    }
-    let response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent(concat!("Atlas/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| e.to_string())?
-        .post(ENDPOINT)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status().as_u16()));
-    }
-    #[derive(serde::Deserialize)]
-    struct Ack {
-        id: String,
-    }
-    Ok(response
-        .json::<Ack>()
-        .await
-        .map(|ack| ack.id)
-        .unwrap_or_default())
+    let log = format!("{}\n\n{}", read(".panic.txt"), read(".stack.txt"));
+    compose(version, &redact(summary.unwrap_or_default()), log.trim())
 }
 
-fn prepare(text: &str) -> String {
-    let text = redact(text);
-    if text.len() <= TEXT_LIMIT {
-        return text;
+fn compose(version: &str, summary: &str, log: &str) -> String {
+    let mut url = format!("{ISSUES_URL}/new?template=bug_report.yml");
+    let summary: String = summary.chars().take(100).collect();
+    let system = format!(
+        "{} {}",
+        sysinfo::System::long_os_version().unwrap_or_default(),
+        std::env::consts::ARCH
+    );
+    for (field, text) in [
+        ("title", format!("Crash: {summary}").as_str()),
+        ("version", version),
+        ("os", &system),
+        ("log", log),
+    ] {
+        url.extend(["&", field, "="]);
+        for letter in text.chars() {
+            let end = url.len();
+            url.extend(byte_serialize(letter.encode_utf8(&mut [0; 4]).as_bytes()));
+            if url.len() > URL_LIMIT {
+                url.truncate(end);
+                break;
+            }
+        }
     }
-    let mut end = TEXT_LIMIT;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
+    url
 }
 
 /// Replaces the home directory and account name with placeholders.
@@ -141,9 +115,29 @@ mod tests {
     }
 
     #[test]
-    fn long_reports_are_cut_on_a_char_boundary() {
-        let text = "é".repeat(TEXT_LIMIT);
-        let out = prepare(&text);
-        assert!(out.len() <= TEXT_LIMIT && out.chars().all(|c| c == 'é'));
+    fn a_report_fills_in_the_form_and_a_long_one_is_cut_between_two_letters() {
+        let fields = |url: &str| -> std::collections::HashMap<String, String> {
+            let url = url::Url::parse(url).unwrap();
+            url.query_pairs().into_owned().collect()
+        };
+        let log = "message: \"é\" & 100%\r\nlocation: C:\\a+b.rs:1";
+        let form = fields(&compose("0.4.2", "é (a.rs:1)", log));
+        assert_eq!(form["title"], "Crash: é (a.rs:1)");
+        assert_eq!(
+            (form["version"].as_str(), form["log"].as_str()),
+            ("0.4.2", log)
+        );
+
+        let url = compose("0.4.2", "", &"é".repeat(URL_LIMIT));
+        assert!(url.len() <= URL_LIMIT, "{}", url.len());
+        assert!(fields(&url)["log"].chars().all(|letter| letter == 'é'));
+    }
+
+    #[test]
+    fn the_form_has_the_fields_that_a_report_fills_in() {
+        let form = include_str!("../../../.github/ISSUE_TEMPLATE/bug_report.yml");
+        for field in ["version", "os", "log"] {
+            assert!(form.contains(&format!("id: {field}\n")), "{field}");
+        }
     }
 }

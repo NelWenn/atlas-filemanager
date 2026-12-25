@@ -1858,6 +1858,7 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         },
         link!("", "changelog", AtlasIcon::Sparkle, "settings_changelog", None, "changelog novedades release notas", atlas_core::update::RELEASES_URL),
         link!("", "source", AtlasIcon::GitBranch, "sp_source", None, "source code codigo fuente github", atlas_core::update::SOURCE_URL),
+        link!("", "report", AtlasIcon::Warning, "sp_report", Some("sp_report_desc"), "report problem bug crash support signaler probleme plantage reportar problema soporte", atlas_core::update::ISSUES_URL),
         link!("sp_group_origin", "website", AtlasIcon::GlobeSimple, "sp_website", None, "website web sitio", "https://atlasfm.modhyt.org/"),
         link!("sp_group_origin", "community", AtlasIcon::DiscordLogo, "sp_community", Some("sp_community_desc"), "discord community comunidad support soporte", "https://discord.gg/aeAvQ27bgG"),
         link!("sp_group_origin", "privacy", AtlasIcon::Lock, "sp_privacy", None, "privacy privacidad policy politica", "https://atlasfm.modhyt.org/privacy-policy"),
