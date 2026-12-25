@@ -25,6 +25,8 @@ Zed checkout remains as reference material; it is no longer a runtime dependency
   them when the HLSL changed since.
 - `App::set_app_icon(Option<&Path>)` on Windows: every window, open or to come, shows the
   `.ico` the person chose instead of the icon in the program, large and small.
+- On Windows, a window also says itself which app it belongs to (`System.AppUserModel.ID`) once
+  `App::set_app_identity` was called: docks of others cannot ask the process.
 - macOS: the window background uses a typed null `CGColor` (a debug assertion in
   objc2 aborted the image lab).
 - Cached view replay retains input listeners and text layout data while moving.

@@ -7,15 +7,16 @@ use std::{
 use windows::{
     core::{Interface, GUID, HSTRING},
     Win32::{
+        Foundation::PROPERTYKEY,
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
-            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, STGM_READ,
-            STGM_READWRITE,
+            StructuredStorage::PROPVARIANT, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+            COINIT_DISABLE_OLE1DDE, STGM_READ, STGM_READWRITE,
         },
         UI::Shell::{
             FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_RoamingAppData, IShellItem, IShellLinkW,
-            IStartMenuPinnedList, SHCreateItemFromParsingName, SHGetKnownFolderPath, ShellLink,
-            StartMenuPin, KF_FLAG_DONT_VERIFY,
+            IStartMenuPinnedList, PropertiesSystem::IPropertyStore, SHCreateItemFromParsingName,
+            SHGetKnownFolderPath, ShellLink, StartMenuPin, KF_FLAG_DONT_VERIFY,
         },
     },
 };
@@ -107,8 +108,14 @@ pub(crate) fn write(
     write().map_err(plain)
 }
 
-/// Gives a shortcut the first icon of `file` and tells Explorer, which may be reading it.
-pub(crate) fn set_icon(shortcut: &Path, file: &Path) -> io::Result<()> {
+const APP_ID_KEY: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
+
+/// Gives a shortcut the first icon of `file`, and [`crate::APP_ID`] so that the windows of Atlas
+/// show it too. Tells Explorer, which may be reading it.
+pub(crate) fn dress(shortcut: &Path, file: &Path) -> io::Result<()> {
     let _com = ComScope::new();
     let name = HSTRING::from(shortcut.as_os_str());
     // SAFETY: every string outlives its call, and the objects die before `_com`.
@@ -117,6 +124,9 @@ pub(crate) fn set_icon(shortcut: &Path, file: &Path) -> io::Result<()> {
         let stored: IPersistFile = link.cast()?;
         stored.Load(&name, STGM_READWRITE)?;
         link.SetIconLocation(&HSTRING::from(file.as_os_str()), 0)?;
+        let properties: IPropertyStore = link.cast()?;
+        properties.SetValue(&APP_ID_KEY, &PROPVARIANT::from(crate::APP_ID))?;
+        properties.Commit()?;
         stored.Save(&name, true)
     };
     patiently(|| write().map_err(plain))?;
@@ -215,5 +225,35 @@ pub(crate) fn remove(exe: &Path, folder: &Path) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // reason: a test with its own files
+    fn a_dressed_shortcut_keeps_its_target_and_says_which_app_it_starts() {
+        let folder = std::env::temp_dir().join(format!("atlas-dress-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let link = folder.join("Atlas.lnk");
+        write(&link, &exe, "", "", &exe).unwrap();
+        dress(&link, &folder.join("other.ico")).unwrap();
+        assert_eq!(plain_to(&exe, &folder), [link.clone()]);
+        let _com = ComScope::new();
+        // SAFETY: every string outlives its call, and the objects die before `_com`.
+        let app = unsafe {
+            let stored: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            let file: IPersistFile = stored.cast().unwrap();
+            file.Load(&HSTRING::from(link.as_os_str()), STGM_READ)
+                .unwrap();
+            let properties: IPropertyStore = stored.cast().unwrap();
+            properties.GetValue(&APP_ID_KEY).unwrap().to_string()
+        };
+        assert_eq!(app, crate::APP_ID);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

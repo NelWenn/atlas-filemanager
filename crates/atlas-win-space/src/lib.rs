@@ -59,6 +59,10 @@ pub mod tray;
 pub mod vault_driver;
 pub mod vault_safety;
 
+/// What tells Windows that the windows and the shortcuts are the same app: its taskbar, and docks
+/// of others, then show the icon of the shortcut.
+pub const APP_ID: &str = "NelWenn.Atlas";
+
 /// Returns `Some(<exe_dir>\data)` when a portable marker file sits next to the
 /// running executable so all Windows-layer persistence stays self-contained.
 pub fn portable_data_dir() -> Option<std::path::PathBuf> {

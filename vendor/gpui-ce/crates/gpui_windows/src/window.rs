@@ -436,6 +436,7 @@ impl WindowsWindow {
 
         let WindowCreationInfo {
             icons,
+            app_identifier,
             executor,
             current_cursor,
             cursor_visible,
@@ -562,6 +563,10 @@ impl WindowsWindow {
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, true);
         configure_dwm_dark_mode(hwnd, appearance);
+        if app_identifier.is_some() {
+            // Before it shows: a dock looks at it then.
+            identify_window(hwnd, app_identifier.as_deref()).log_err();
+        }
         this.state.border_offset.update(hwnd)?;
         let placement =
             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;

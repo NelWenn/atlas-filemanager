@@ -24,7 +24,7 @@ pub(crate) fn point(exe: &Path, ico: Option<&Path>) {
     let file = ico.unwrap_or(exe);
     for place in shortcut::places() {
         for path in shortcut::plain_to(exe, &place) {
-            if let Err(error) = shortcut::set_icon(&path, file) {
+            if let Err(error) = shortcut::dress(&path, file) {
                 tracing::warn!("icon of {}: {error}", path.display());
             }
         }

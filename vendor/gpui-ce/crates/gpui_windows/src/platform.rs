@@ -23,7 +23,7 @@ use windows::{
         Foundation::*,
         Graphics::Gdi::*,
         Security::Credentials::*,
-        System::{Com::*, LibraryLoader::*, Ole::*, Power::*, SystemInformation::*},
+        System::{Com::{StructuredStorage::PROPVARIANT, *}, LibraryLoader::*, Ole::*, Power::*, SystemInformation::*},
         UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
     core::*,
@@ -281,6 +281,7 @@ impl WindowsPlatform {
     fn generate_creation_info(&self) -> WindowCreationInfo {
         WindowCreationInfo {
             icons: self.icons.get(),
+            app_identifier: self.app_identity.borrow().as_ref().map(|(id, _)| id.clone()),
             executor: self.foreground_executor.clone(),
             current_cursor: self.inner.state.current_cursor.get(),
             cursor_visible: self.inner.state.cursor_visible.clone(),
@@ -1362,6 +1363,7 @@ impl Drop for WindowsPlatform {
 
 pub(crate) struct WindowCreationInfo {
     pub(crate) icons: [HICON; 2],
+    pub(crate) app_identifier: Option<String>,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) current_cursor: Option<HCURSOR>,
     pub(crate) cursor_visible: Arc<AtomicBool>,
@@ -1586,6 +1588,25 @@ fn load_icons(path: Option<&Path>) -> Result<[HICON; 2]> {
         anyhow::Ok(HICON(icon.context("unable to load the icon")?.0))
     };
     Ok([load(SM_CXICON, SM_CYICON)?, load(SM_CXSMICON, SM_CYSMICON)?])
+}
+
+/// Says on the window itself which app it belongs to, `None` before it goes. The process says it
+/// too, but only Windows' own taskbar can ask a process; other docks read the window, and take
+/// the icon of the Start menu shortcut with the same identifier.
+pub(crate) fn identify_window(hwnd: HWND, app_identifier: Option<&str>) -> Result<()> {
+    const APP_ID: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+        pid: 5,
+    };
+    let value = app_identifier.map(PROPVARIANT::from).unwrap_or_default();
+    // SAFETY: the key and the value outlive the calls, which copy them.
+    unsafe {
+        let store: PropertiesSystem::IPropertyStore =
+            PropertiesSystem::SHGetPropertyStoreForWindow(hwnd)?;
+        store.SetValue(&APP_ID, &value)?;
+        store.Commit()?;
+    }
+    Ok(())
 }
 
 fn show_icons(hwnd: HWND, icons: [HICON; 2]) {

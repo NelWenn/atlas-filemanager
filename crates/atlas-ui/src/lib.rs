@@ -424,6 +424,8 @@ pub fn run_with_options(
             .as_ref()
             .is_some_and(|p| p.settings.run_in_system_tray);
         #[cfg(windows)]
+        cx.set_app_identity(atlas_win_space::APP_ID, "Atlas");
+        #[cfg(windows)]
         let icon = app_icon::put_on(cx);
         if !start_in_background {
             open_atlas_window(
