@@ -103,7 +103,7 @@ for f in features:
 
 ET.SubElement(root, 'launchable', {'type': 'desktop-id'}).text = 'atlas.desktop'
 ET.SubElement(root, 'url', {'type': 'homepage'}).text = 'https://atlasnative.com'
-ET.SubElement(root, 'url', {'type': 'bugtracker'}).text = 'https://github.com/neondeex/atlas-filemanager/issues'
+ET.SubElement(root, 'url', {'type': 'bugtracker'}).text = 'https://github.com/NelWenn/atlas-filemanager/issues'
 ET.SubElement(root, 'url', {'type': 'vcs-browser'}).text = 'https://github.com/neondeex/atlas-filemanager'
 dev_el = ET.SubElement(root, 'developer', {'id': 'io.github.neondeex'})
 ET.SubElement(dev_el, 'name').text = 'NeonDeex'

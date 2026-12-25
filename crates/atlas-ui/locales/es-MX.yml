@@ -1266,8 +1266,6 @@ sp_goto_index_desc: "Incluye todas las unidades y distros WSL; usa más memoria.
 sp_thumb_cache: "Memoria de miniaturas"
 sp_thumb_cache_desc: "Presupuesto de memoria GPU para miniaturas. Se aplica al reiniciar."
 sp_version: "Versión"
-sp_community: "Comunidad y soporte"
-sp_community_desc: "Discord: dudas, ideas y reportes de errores."
 sp_website: "Sitio web"
 sp_source: "Código fuente"
 sp_licenses: "Licencias de terceros"

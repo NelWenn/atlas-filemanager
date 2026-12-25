@@ -6,7 +6,7 @@ Please do **not** open a public issue for security problems.
 
 Use GitHub's private reporting: [**Security → Report a vulnerability**](https://github.com/NelWenn/atlas-filemanager/security/advisories/new) on this repository.
 
-This is an unofficial version, kept by [NelWenn](https://github.com/NelWenn). If the problem is also in [the original Atlas](https://github.com/neondeex/atlas-filemanager), its authors want to know too.
+This is an unofficial version, kept by [NelWenn](https://github.com/NelWenn).
 
 Include the Atlas version, your Windows version, and steps to reproduce. You will be credited in the release notes if you wish.
 

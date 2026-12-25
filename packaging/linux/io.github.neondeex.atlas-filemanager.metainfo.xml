@@ -39,7 +39,7 @@
   </description>
   <launchable type="desktop-id">io.github.neondeex.atlas-filemanager.desktop</launchable>
   <url type="homepage">https://atlasnative.com</url>
-  <url type="bugtracker">https://github.com/neondeex/atlas-filemanager/issues</url>
+  <url type="bugtracker">https://github.com/NelWenn/atlas-filemanager/issues</url>
   <url type="vcs-browser">https://github.com/neondeex/atlas-filemanager</url>
   <developer id="io.github.neondeex">
     <name>NeonDeex</name>

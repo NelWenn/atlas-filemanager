@@ -234,7 +234,7 @@ pub enum Action {
     /// Reveal the crash-report folder (newest report selected when there is one).
     #[cfg(windows)]
     OpenCrashReports,
-    /// Upload the previous session's crash report (text only, paths redacted).
+    /// Open a filled-in problem report for the previous session's crash (text only, paths redacted).
     #[cfg(windows)]
     SendCrashReport,
     /// Open the Premium purchase options.

@@ -1,6 +1,6 @@
 # Code of conduct
 
-We want Atlas to be a welcoming project. Everyone taking part in issues, pull requests, discussions and the community Discord is expected to:
+We want Atlas to be a welcoming project. Everyone taking part in issues and pull requests is expected to:
 
 - Be respectful. Disagree with ideas, not people.
 - Assume good faith and keep feedback specific and constructive.

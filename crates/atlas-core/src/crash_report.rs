@@ -71,6 +71,7 @@ fn redact_with(text: &str, home: &str, user: &str) -> String {
     if home.len() > 3 {
         out = replace_ignore_case(&out, home, "%USERPROFILE%");
         out = replace_ignore_case(&out, &home.replace('\\', "/"), "%USERPROFILE%");
+        out = replace_ignore_case(&out, &home.replace('\\', r"\\"), "%USERPROFILE%");
     }
     // Short names would mangle unrelated words.
     if user.chars().count() >= 3 {
@@ -107,6 +108,13 @@ mod tests {
         let out = redact_with(text, r"C:\Users\Ana.Lopez", "Ana.Lopez");
         assert!(!out.to_lowercase().contains("ana.lopez"), "{out}");
         assert!(out.contains(r"%USERPROFILE%\Documents\a.txt"), "{out}");
+    }
+
+    #[test]
+    fn a_folder_named_unlike_the_account_is_redacted_in_every_spelling() {
+        let text = r#"C:\Users\old.name\a "C:\\Users\\old.name\\b" C:/Users/old.name/c"#;
+        let out = redact_with(text, r"C:\Users\old.name", "Ana");
+        assert!(!out.contains("old.name"), "{out}");
     }
 
     #[test]
