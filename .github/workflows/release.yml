@@ -1,8 +1,8 @@
 name: Release
 
+# In this fork, a tag only marks the source of a release: the Windows installer is built by
+# scripts/build-windows-setup.sh. This workflow, the original project's, runs only by hand.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version:

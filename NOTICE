@@ -3,7 +3,7 @@ Copyright (c) the Atlas contributors
 Licensed under the GNU Affero General Public License v3.0 or later (see LICENSE).
 
 This is a modified version of https://github.com/neondeex/atlas-filemanager 0.3.2,
-changed since December 2026: see the unreleased section of CHANGELOG.md.
+changed since December 2026: see CHANGELOG.md.
 
 This product includes third-party software, fonts and artwork that keep their
 own licenses. The complete, generated list is in legal/THIRD-PARTY-NOTICES.txt
@@ -18,6 +18,9 @@ and legal/dependency-inventory.json. Notable components:
   shown in Settings > About)
 - File icons in crates/atlas-ui/assets/icons/filetypes/mac: original artwork,
   drawn by scripts/mac-icons.py ................... AGPL-3.0-or-later
+- Application icons in crates/atlas-ui/assets/icons/app and
+  packaging/windows/setup.ico: original artwork, drawn by
+  scripts/app-icons.py ............................ AGPL-3.0-or-later
 - Dropbox, Google Drive and OneDrive marks ....... trademarks of their owners,
   shown only to name these services
 - UnRAR (bundled extractor) ...................... UnRAR license (see

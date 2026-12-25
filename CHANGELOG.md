@@ -5,6 +5,18 @@ Write user-facing release notes here. Release headings use
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
+The first release of this fork, with everything of 0.3.2.
+
+### Added
+
+- Windows: one installer for ARM64 and x64. It picks the right version by itself, asks for no administrator rights, and lets you choose the appearance, the theme, the accent color, the icon and the profile while a picture of Atlas follows your choices.
+- **App icon** (Settings → Appearance): seven new icons drawn like the folders of Windows, next to the original one. The folders take the color you like, or the accent color. Windows, the taskbar, the notification area and the shortcuts follow at once.
+- **Profile** (Settings): a name, a color and a picture, your Windows picture if you want.
+- Windows: Atlas can be made the default file manager from the installer, and later in Settings → General. So can **Open with Atlas** in the right-click menu of folders. Removing Atlas gives everything back to File Explorer.
+- The **Windows** theme follows the light and dark mode, like the default one.
+
 ### Changed
 
 - The whole interface is redrawn: a translucent window with the sidebar and the preview panel on it, files on a card, folders shown as icons by default, and new menus, search, settings, dialogs, notifications and first-run setup.
@@ -30,6 +42,8 @@ Write user-facing release notes here. Release headings use
 - Thumbnails of folders that are closed leave the memory.
 - The colors of a source file stay on their words after an accented letter.
 - The filter always has the keyboard as soon as it opens.
+- Windows: **Open folders with Atlas** works on a double click. Windows went on opening them in File Explorer.
+- The main buttons take the accent color you choose.
 - Windows: files dragged from the Explorer are moved on the same volume instead of always copied, and folders are no longer left out.
 - Windows: the window buttons answer every time the pointer reaches them.
 - Windows: snap layouts are told where the maximize button is, so that they open under it instead of over the buttons.

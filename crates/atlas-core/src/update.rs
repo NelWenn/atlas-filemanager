@@ -11,18 +11,18 @@ pub const APP_VERSION: &str = match option_env!("ATLAS_RELEASE_VERSION") {
 
 pub const RELEASES_URL: &str = match option_env!("ATLAS_RELEASES_URL") {
     Some(url) => url,
-    None => "https://github.com/neondeex/atlas-filemanager/releases",
+    None => "https://github.com/NelWenn/atlas-filemanager/releases",
 };
 
 pub const SOURCE_URL: &str = match option_env!("ATLAS_SOURCE_URL") {
     Some(url) => url,
-    None => "https://atlasfm.modhyt.org/source-code",
+    None => "https://github.com/NelWenn/atlas-filemanager",
 };
 
 #[cfg(not(windows))]
 const RELEASE_API: &str = match option_env!("ATLAS_RELEASE_API") {
     Some(url) => url,
-    None => "https://api.github.com/repos/neondeex/atlas-filemanager/releases/latest",
+    None => "https://api.github.com/repos/NelWenn/atlas-filemanager/releases/latest",
 };
 
 pub struct AppUpdate {

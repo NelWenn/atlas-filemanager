@@ -1,5 +1,7 @@
 > [!NOTE]
-> This is an unofficial fork of [neondeex/atlas-filemanager](https://github.com/neondeex/atlas-filemanager), modified since December 2026, now from version 0.3.2: the interface is redrawn, see the [changelog](CHANGELOG.md#unreleased). The pictures, downloads, website and Discord below are those of the original project.
+> This is an unofficial fork of [neondeex/atlas-filemanager](https://github.com/neondeex/atlas-filemanager), modified since December 2026, now from version 0.3.2: the interface is redrawn, with its own icons and installer: see the [changelog](CHANGELOG.md).
+>
+> **[Download it for Windows](https://github.com/NelWenn/atlas-filemanager/releases/latest)** (one installer for ARM64 and x64). The pictures, other downloads, website and Discord below are those of the original project.
 
 <div align="center">
   <a href="https://atlasnative.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/hero-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/readme/hero-light.webp"><img src="docs/images/readme/hero-dark.webp" alt="Atlas file manager window" width="100%"></picture></a>
@@ -156,6 +158,10 @@
 
 ### Windows 10 / 11
 
+- **This version:** `AtlasSetup` on [this fork's releases](https://github.com/NelWenn/atlas-filemanager/releases/latest). It picks ARM64 or x64 by itself, asks for no administrator rights, and lets you choose the look, the icon and the profile. It is not signed, so SmartScreen may ask you to confirm (**More info**, then **Run anyway**).
+
+The original project:
+
 - **Microsoft Store (recommended):** [Get Atlas on the Microsoft Store](https://apps.microsoft.com/detail/9MX95D1GDMR3) — free, auto-updating, with opt-in <kbd>Win+E</kbd> integration that cleanly restores File Explorer on uninstall.
 - **Direct download:** Windows installer and portable ZIP on [GitHub Releases](https://github.com/neondeex/atlas-filemanager/releases/latest). The portable build keeps its settings in a `data` folder next to `atlas.exe`.
 
@@ -222,6 +228,8 @@ cargo run --release          # build and launch Atlas
 cargo check --workspace      # type-check the workspace
 cargo test --workspace       # run all tests
 ```
+
+The Windows installer is built from macOS or Linux by [`scripts/build-windows-setup.sh`](scripts/build-windows-setup.sh).
 
 The first build compiles GPUI and takes a few minutes. Useful aliases live in [`.cargo/config.toml`](.cargo/config.toml). For opt-in Free edition limits, see [Build editions](docs/build-editions.md).
 
