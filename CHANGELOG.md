@@ -5,6 +5,16 @@ Write user-facing release notes here. Release headings use
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-25
+
+### Fixed
+
+- Windows: the icon you choose shows in docks other than the taskbar of Windows. They kept the original one.
+
+### Changed
+
+- Settings → About says who made this version, and keeps the links of the original project together.
+
 ## [0.4.0] - 2026-12-25
 
 The first release of this fork, with everything of 0.3.2.

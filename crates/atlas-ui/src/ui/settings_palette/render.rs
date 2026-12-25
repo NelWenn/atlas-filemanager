@@ -847,7 +847,8 @@ impl App {
             Category::About => {
                 let logo = app_icon::logo(&self.state.settings, 72.0, window, cx);
                 let version = atlas_core::update::APP_VERSION;
-                let version = format!("{} {version}", t("sp_version"));
+                let (label, credit) = (t("sp_version"), t("sp_redesign"));
+                let version = format!("{label} {version} · {credit}");
                 Some(page_header(logo, "Atlas".into(), version.into(), cx))
             }
             Category::Profile => {

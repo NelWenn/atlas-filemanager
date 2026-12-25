@@ -1826,6 +1826,8 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             },
         },
         // ── About ───────────────────────────────────────────────────────────
+        link!("sp_group_credits", "author", AtlasIcon::Sparkle, "sp_author", Some("sp_author_desc"), "nelwenn author autor auteur design credits creditos", "https://github.com/NelWenn"),
+        link!("sp_group_credits", "origin", AtlasIcon::GitBranch, "sp_origin", Some("sp_origin_desc"), "neondeex original project proyecto projet origine github", "https://github.com/neondeex/atlas-filemanager"),
         SettingDef {
             id: "version",
             category: Category::About,
@@ -1855,14 +1857,14 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             },
         },
         link!("", "changelog", AtlasIcon::Sparkle, "settings_changelog", None, "changelog novedades release notas", atlas_core::update::RELEASES_URL),
-        link!("", "community", AtlasIcon::DiscordLogo, "sp_community", Some("sp_community_desc"), "discord community comunidad support soporte", "https://discord.gg/aeAvQ27bgG"),
-        link!("", "website", AtlasIcon::GlobeSimple, "sp_website", None, "website web sitio", "https://atlasfm.modhyt.org/"),
         link!("", "source", AtlasIcon::GitBranch, "sp_source", None, "source code codigo fuente github", atlas_core::update::SOURCE_URL),
-        link!("sp_group_legal", "licenses", AtlasIcon::TextFile, "sp_licenses", None, "licenses licencias third party terceros notices", crate::ui::overlays::legal::NOTICES_URL),
-        link!("sp_group_legal", "privacy", AtlasIcon::Lock, "sp_privacy", None, "privacy privacidad policy politica", "https://atlasfm.modhyt.org/privacy-policy"),
-        link!("sp_group_legal", "terms", AtlasIcon::TextFile, "sp_terms", None, "terms terminos service servicio", "https://atlasfm.modhyt.org/terms-of-service"),
-        link!("sp_group_credits", "winfsp", AtlasIcon::HardDrives, "sp_winfsp", Some("sp_winfsp_desc"), "winfsp file system proxy", "https://github.com/winfsp/winfsp"),
-        link!("sp_group_credits", "icons8", AtlasIcon::Image, "sp_icons8", Some("settings_icons_by"), "icons iconos icons8 credits creditos", "https://icons8.com"),
+        link!("sp_group_origin", "website", AtlasIcon::GlobeSimple, "sp_website", None, "website web sitio", "https://atlasfm.modhyt.org/"),
+        link!("sp_group_origin", "community", AtlasIcon::DiscordLogo, "sp_community", Some("sp_community_desc"), "discord community comunidad support soporte", "https://discord.gg/aeAvQ27bgG"),
+        link!("sp_group_origin", "privacy", AtlasIcon::Lock, "sp_privacy", None, "privacy privacidad policy politica", "https://atlasfm.modhyt.org/privacy-policy"),
+        link!("sp_group_origin", "terms", AtlasIcon::TextFile, "sp_terms", None, "terms terminos service servicio", "https://atlasfm.modhyt.org/terms-of-service"),
+        link!("sp_group_components", "licenses", AtlasIcon::TextFile, "sp_licenses", None, "licenses licencias third party terceros notices", crate::ui::overlays::legal::NOTICES_URL),
+        link!("sp_group_components", "winfsp", AtlasIcon::HardDrives, "sp_winfsp", Some("sp_winfsp_desc"), "winfsp file system proxy", "https://github.com/winfsp/winfsp"),
+        link!("sp_group_components", "icons8", AtlasIcon::Image, "sp_icons8", Some("settings_icons_by"), "icons iconos icons8 credits creditos", "https://icons8.com"),
     ];
     // A packaged install is registered by its package, not by a switch.
     #[cfg(windows)]
