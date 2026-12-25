@@ -139,7 +139,7 @@ The Linux code of the original project is still here, but this version is only m
 ## Credits
 
 - **Design, icons, settings and Windows installer of this version:** [NelWenn](https://github.com/NelWenn)
-- **Atlas:** [neondeex](https://github.com/neondeex/atlas-filemanager) and its contributors. This is an unofficial version, based on 0.3.2 and changed since December 2026: they do not support it, so please do not send them its problems.
+- **Atlas:** [neondeex](https://github.com/neondeex/atlas-filemanager) and its contributors. This is an unofficial version, based on 0.3.2 and changed since December 2026: they do not support it, so please [report its problems here](https://github.com/NelWenn/atlas-filemanager/issues) and not to them.
 - **Components:** GPUI, gpui-component, Geist, Phosphor, Icons8 and [many others](NOTICE)
 
 Licensed under the [GNU AGPL 3.0 or later](LICENSE). The Atlas name and logo belong to the original project and are not covered by this license.

@@ -4,7 +4,7 @@ labels: [bug]
 body:
   - type: textarea
     id: what
-    attributes: { label: What happened?, description: What did you expect instead? }
+    attributes: { label: "What happened?", description: "What did you expect instead?" }
     validations: { required: true }
   - type: textarea
     id: steps
@@ -12,8 +12,14 @@ body:
     validations: { required: true }
   - type: input
     id: version
-    attributes: { label: Atlas version, placeholder: "e.g. 0.1.1" }
+    attributes: { label: Atlas version, placeholder: "e.g. 0.4.2" }
     validations: { required: true }
   - type: input
     id: os
     attributes: { label: Windows version, placeholder: "e.g. Windows 11 23H2" }
+  - type: textarea
+    id: log
+    attributes:
+      label: Crash report
+      description: Atlas fills in the start after a crash, and “Open Crash Reports” shows the whole file. This page is public, so remove anything you would rather keep to yourself.
+      render: text

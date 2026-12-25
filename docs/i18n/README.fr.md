@@ -139,7 +139,7 @@ Le code Linux du projet d’origine est toujours là, mais cette version n’est
 ## Crédits
 
 - **Design, icônes, réglages et installateur Windows de cette version :** [NelWenn](https://github.com/NelWenn)
-- **Atlas :** [neondeex](https://github.com/neondeex/atlas-filemanager) et ses contributeurs. Ceci est une version non officielle, issue de la 0.3.2 et modifiée depuis décembre 2026 : ils n’en assurent pas l’assistance, merci de ne pas leur signaler ses problèmes.
+- **Atlas :** [neondeex](https://github.com/neondeex/atlas-filemanager) et ses contributeurs. Ceci est une version non officielle, issue de la 0.3.2 et modifiée depuis décembre 2026 : ils n’en assurent pas l’assistance, merci de [signaler ses problèmes ici](https://github.com/NelWenn/atlas-filemanager/issues) et non chez eux.
 - **Composants :** GPUI, gpui-component, Geist, Phosphor, Icons8 et [bien d’autres](../../NOTICE)
 
 Sous licence [GNU AGPL 3.0 ou ultérieure](../../LICENSE). Le nom et le logo Atlas appartiennent au projet d’origine et ne sont pas couverts par cette licence.
