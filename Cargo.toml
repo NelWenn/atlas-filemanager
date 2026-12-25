@@ -35,6 +35,7 @@ members = [
     "crates/atlas-cloud-extension",
     "crates/atlas-icon-extension",
     "crates/atlas-search-service",
+    "crates/atlas-setup",
 ]
 exclude = ["vendor/gpui-component-fork", "vendor/gpui-ce", "vendor/gpui-ce/crates/*", "vendor/gpui-ce/tooling/perf"]
 resolver = "2"
