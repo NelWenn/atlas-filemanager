@@ -20,6 +20,11 @@ Zed checkout remains as reference material; it is no longer a runtime dependency
   (`Scene::fade_since`, `Window::with_exit_fade`). No closing state in the app.
 - `App::set_window_appearance` on Windows: the DWM frame and backdrop follow the
   theme the app shows instead of the system setting.
+- `gpui_render`'s build script takes the DirectX shaders of an earlier Windows build from
+  `GPUI_RENDER_DXBC_DIR`, so that Windows can be built from another system; it refuses
+  them when the HLSL changed since.
+- `App::set_app_icon(Option<&Path>)` on Windows: every window, open or to come, shows the
+  `.ico` the person chose instead of the icon in the program, large and small.
 - macOS: the window background uses a typed null `CGColor` (a debug assertion in
   objc2 aborted the image lab).
 - Cached view replay retains input listeners and text layout data while moving.

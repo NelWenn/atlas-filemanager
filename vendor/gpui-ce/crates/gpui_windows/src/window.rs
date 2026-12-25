@@ -435,7 +435,7 @@ impl WindowsWindow {
         }
 
         let WindowCreationInfo {
-            icon,
+            icons,
             executor,
             current_cursor,
             cursor_visible,
@@ -449,7 +449,7 @@ impl WindowsWindow {
             frame_demand,
             draw_coordinator,
         } = creation_info;
-        register_window_class(icon);
+        register_window_class(icons);
         let parent_hwnd = if params.kind == WindowKind::Dialog {
             let parent_window = unsafe { GetActiveWindow() };
             if parent_window.is_invalid() {
@@ -1490,12 +1490,14 @@ enum WindowOpenState {
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("Zed::Window");
 
-fn register_window_class(icon_handle: HICON) {
+fn register_window_class([icon, small_icon]: [HICON; 2]) {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let wc = WNDCLASSW {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_procedure),
-            hIcon: icon_handle,
+            hIcon: icon,
+            hIconSm: small_icon,
             hCursor: load_cursor(CursorStyle::Arrow).unwrap_or_default(),
             lpszClassName: PCWSTR(WINDOW_CLASS_NAME.as_ptr()),
             style: CS_HREDRAW | CS_VREDRAW,
@@ -1503,7 +1505,7 @@ fn register_window_class(icon_handle: HICON) {
             hbrBackground: unsafe { CreateSolidBrush(COLORREF(0x00000000)) },
             ..Default::default()
         };
-        unsafe { RegisterClassW(&wc) };
+        unsafe { RegisterClassExW(&wc) };
     });
 }
 

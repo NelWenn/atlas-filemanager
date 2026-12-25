@@ -1603,6 +1603,12 @@ impl App {
         self.platform.set_app_identity(identifier, name);
     }
 
+    /// Shows the icon file at `path` for every window of the app, open or to come; `None` for
+    /// the icon the program carries. Windows only (an `.ico`), a no-op elsewhere.
+    pub fn set_app_icon(&self, path: Option<&Path>) {
+        self.platform.set_app_icon(path);
+    }
+
     /// Posts a notification to the operating system's notification center.
     ///
     /// Posting a notification whose [`SystemNotification::tag`] matches an

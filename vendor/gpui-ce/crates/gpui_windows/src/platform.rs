@@ -56,7 +56,8 @@ pub struct WindowsPlatform {
     raw_window_handles: Arc<RwLock<SmallVec<[SafeHwnd; 4]>>>,
     // The below members will never change throughout the entire lifecycle of the app.
     headless: bool,
-    icon: HICON,
+    /// Large and small. Earlier ones are never destroyed: the window class may still hold them.
+    icons: Cell<[HICON; 2]>,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
@@ -226,10 +227,10 @@ impl WindowsPlatform {
         } else {
             None
         };
-        let icon = if !headless {
-            load_icon().unwrap_or_default()
+        let icons = if !headless {
+            load_icons(None).unwrap_or_default()
         } else {
-            HICON::default()
+            Default::default()
         };
         log::info!(
             "WindowsPlatform::new tail: msg_win={}ms total={}ms",
@@ -242,7 +243,7 @@ impl WindowsPlatform {
             handle,
             raw_window_handles,
             headless,
-            icon,
+            icons: Cell::new(icons),
             background_executor,
             foreground_executor,
             text_system,
@@ -279,7 +280,7 @@ impl WindowsPlatform {
 
     fn generate_creation_info(&self) -> WindowCreationInfo {
         WindowCreationInfo {
-            icon: self.icon,
+            icons: self.icons.get(),
             executor: self.foreground_executor.clone(),
             current_cursor: self.inner.state.current_cursor.get(),
             cursor_visible: self.inner.state.cursor_visible.clone(),
@@ -723,6 +724,8 @@ impl Platform for WindowsPlatform {
     ) -> Result<Box<dyn PlatformWindow>> {
         let window = WindowsWindow::new(handle, options, self.generate_creation_info())?;
         let handle = window.get_raw_handle();
+        // The class keeps the icons of the first window.
+        show_icons(handle, self.icons.get());
         self.raw_window_handles.write().push(handle.into());
 
         Ok(Box::new(window))
@@ -739,6 +742,16 @@ impl Platform for WindowsPlatform {
         let system = self.window_appearance();
         for hwnd in self.raw_window_handles.read().iter() {
             configure_dwm_dark_mode(hwnd.as_raw(), system);
+        }
+    }
+
+    fn set_app_icon(&self, path: Option<&Path>) {
+        let Some(icons) = load_icons(path).log_err() else {
+            return;
+        };
+        self.icons.set(icons);
+        for hwnd in self.raw_window_handles.read().iter() {
+            show_icons(hwnd.as_raw(), icons);
         }
     }
 
@@ -1348,7 +1361,7 @@ impl Drop for WindowsPlatform {
 }
 
 pub(crate) struct WindowCreationInfo {
-    pub(crate) icon: HICON,
+    pub(crate) icons: [HICON; 2],
     pub(crate) executor: ForegroundExecutor,
     pub(crate) current_cursor: Option<HCURSOR>,
     pub(crate) cursor_visible: Arc<AtomicBool>,
@@ -1555,20 +1568,32 @@ fn file_save_dialog(
     Ok(Some(PathBuf::from(file_path_string)))
 }
 
-fn load_icon() -> Result<HICON> {
-    let module = unsafe { GetModuleHandleW(None).context("unable to get module handle")? };
-    let handle = unsafe {
-        LoadImageW(
-            Some(module.into()),
-            windows::core::PCWSTR(1 as _),
-            IMAGE_ICON,
-            0,
-            0,
-            LR_DEFAULTSIZE | LR_SHARED,
-        )
-        .context("unable to load icon file")?
+/// The large and the small icon of the file at `path`, or of the program itself.
+fn load_icons(path: Option<&Path>) -> Result<[HICON; 2]> {
+    let file = path.map(|path| HSTRING::from(path.as_os_str()));
+    // SAFETY: the file name ends with a zero and outlives the call; 1 is the name of a resource.
+    let load = |width, height| unsafe {
+        let (width, height) = (GetSystemMetrics(width), GetSystemMetrics(height));
+        let icon = match &file {
+            Some(file) => LoadImageW(None, file, IMAGE_ICON, width, height, LR_LOADFROMFILE),
+            None => {
+                let module = GetModuleHandleW(None).context("unable to get module handle")?;
+                let name = windows::core::PCWSTR(1 as _);
+                // Not LR_SHARED, which may give the size loaded first.
+                LoadImageW(Some(module.into()), name, IMAGE_ICON, width, height, LR_DEFAULTCOLOR)
+            }
+        };
+        anyhow::Ok(HICON(icon.context("unable to load the icon")?.0))
     };
-    Ok(HICON(handle.0))
+    Ok([load(SM_CXICON, SM_CYICON)?, load(SM_CXSMICON, SM_CYSMICON)?])
+}
+
+fn show_icons(hwnd: HWND, icons: [HICON; 2]) {
+    for (which, icon) in [ICON_BIG, ICON_SMALL].into_iter().zip(icons) {
+        let (which, icon) = (WPARAM(which as usize), LPARAM(icon.0 as isize));
+        // SAFETY: the icons are never destroyed, and a window that is gone only fails the call.
+        unsafe { SendMessageW(hwnd, WM_SETICON, Some(which), Some(icon)) };
+    }
 }
 
 #[inline]
