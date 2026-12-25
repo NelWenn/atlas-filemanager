@@ -599,6 +599,11 @@ impl Platform for WindowsPlatform {
             }
         }
 
+        // The windows still open are never told that they are destroyed.
+        for hwnd in self.raw_window_handles.read().iter() {
+            identify_window(hwnd.as_raw(), None).log_err();
+        }
+
         self.inner.with_callback(
             |callbacks| &callbacks.quit,
             |callback| {
