@@ -8,7 +8,7 @@
 
 <a href="https://github.com/NelWenn/atlas-filemanager/releases/latest"><img src="docs/images/readme/download-en.webp" alt="Download for Windows" width="260"></a>
 
-<sub>Windows 10 and 11 · ARM64 and x64 in one installer · free and open source</sub>
+<sub>Windows 10 and 11 on x64, Windows 11 on ARM64 · one installer · free and open source</sub>
 
 <sub><b>English</b> · <a href="docs/i18n/README.fr.md">Français</a> · <a href="CHANGELOG.md">What’s new</a></sub>
 
@@ -24,7 +24,7 @@ Designed by **[NelWenn](https://github.com/NelWenn)**, on the foundations of [At
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/themes-en-dark.webp"><img src="docs/images/readme/themes-en-light.webp" alt="The same window in several themes, side by side" width="100%"></picture>
 
-**Day and Night by default, and ten more themes, each with a translucent version.** Atlas follows the light or dark mode of Windows, takes the accent color you like, and lets every profile keep its own look.
+**Day and Night by default, and ten more themes, nearly all with a translucent version.** Atlas follows the light or dark mode of Windows, takes the accent color you like, and lets every profile keep its own theme.
 
 <br>
 
@@ -36,7 +36,7 @@ Designed by **[NelWenn](https://github.com/NelWenn)**, on the foundations of [At
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/installer-en-dark.webp"><img src="docs/images/readme/installer-en-light.webp" alt="Three steps of the installer: theme, icon and profile" width="100%"></picture>
 
-**An installer that asks the right questions.** Appearance, theme, accent color, icon, profile, and whether Atlas should open your folders. Each choice shows at once in the picture at the side, and all of them stay in Settings.
+**An installer that asks the right questions.** Appearance, theme, accent color, icon, profile, and whether Atlas should open your folders. The look, the icon and the profile show at once in the picture at the side, and every choice stays in Settings.
 
 <br>
 
@@ -50,7 +50,7 @@ Designed by **[NelWenn](https://github.com/NelWenn)**, on the foundations of [At
 </td>
 <td width="50%" valign="top">
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/quick-look-en-dark.webp"><img src="docs/images/readme/quick-look-en-light.webp" alt="Quick Look" width="100%"></picture>
-<p><strong>Quick Look</strong><br><kbd>Space</kbd> opens a picture, a PDF, a video or a text over your files. The arrow keys move on to the next one.</p>
+<p><strong>Quick Look</strong><br><kbd>Space</kbd> shows a picture, a text, the first page of a PDF or a still from a video over your files. The arrow keys move on to the next one.</p>
 </td>
 </tr>
 <tr>
@@ -66,7 +66,7 @@ Designed by **[NelWenn](https://github.com/NelWenn)**, on the foundations of [At
 <tr>
 <td width="50%" valign="top">
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/search-en-dark.webp"><img src="docs/images/readme/search-en-light.webp" alt="Search" width="100%"></picture>
-<p><strong>Search</strong><br>A few letters are enough. <kbd>Ctrl</kbd>+<kbd>K</kbd> goes to a folder or a file, wherever it is.</p>
+<p><strong>Search</strong><br>A few letters are enough. <kbd>Ctrl</kbd>+<kbd>K</kbd> goes to a folder or a file on your drives.</p>
 </td>
 <td width="50%" valign="top">
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/convert-en-dark.webp"><img src="docs/images/readme/convert-en-light.webp" alt="Conversion" width="100%"></picture>
@@ -93,7 +93,7 @@ Designed by **[NelWenn](https://github.com/NelWenn)**, on the foundations of [At
 
 1. Download **`AtlasSetup`** from the [latest release](https://github.com/NelWenn/atlas-filemanager/releases/latest). It picks the ARM64 or x64 version by itself and needs no administrator rights.
 2. The installer is not signed yet, so Windows may show a blue warning: choose **More info**, then **Run anyway**. A `.sha256` file sits next to it if you want to check the download.
-3. Follow the steps, or go straight to **Install** and change everything later in Settings.
+3. Follow the steps, or choose **Install now** and change everything later in Settings.
 
 To update, run the new installer: your settings are kept. To remove Atlas, use the installed apps of Windows. Folders go back to File Explorer by themselves.
 
@@ -130,7 +130,7 @@ cd atlas-filemanager
 cargo run --release
 ```
 
-[`scripts/build-windows-setup.sh`](scripts/build-windows-setup.sh) makes the installer for both processors from macOS or Linux. [ARCHITECTURE.md](ARCHITECTURE.md) explains how the code is laid out, and [`scripts/readme-images.py`](scripts/readme-images.py) how the pictures of this page are made from the app itself.
+[`scripts/build-windows-setup.sh`](scripts/build-windows-setup.sh) makes the installer for both processors from macOS or Linux, with the shaders of a build made on Windows. [ARCHITECTURE.md](ARCHITECTURE.md) explains how the code is laid out, and [`scripts/readme-images.py`](scripts/readme-images.py) how the pictures of this page are made from the app itself.
 
 The Linux code of the original project is still here, but this version is only made and tested for Windows. For Linux, take [the original](https://github.com/neondeex/atlas-filemanager).
 
@@ -142,4 +142,4 @@ The Linux code of the original project is still here, but this version is only m
 - **Atlas:** [neondeex](https://github.com/neondeex/atlas-filemanager) and its contributors. This is an unofficial version, based on 0.3.2 and changed since December 2026: they do not support it, so please do not send them its problems.
 - **Components:** GPUI, gpui-component, Geist, Phosphor, Icons8 and [many others](NOTICE)
 
-Licensed under the [GNU AGPL 3.0 or later](LICENSE). The Atlas name and logo belong to the original project and are not covered by it.
+Licensed under the [GNU AGPL 3.0 or later](LICENSE). The Atlas name and logo belong to the original project and are not covered by this license.

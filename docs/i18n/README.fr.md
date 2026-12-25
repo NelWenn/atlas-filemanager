@@ -8,7 +8,7 @@
 
 <a href="https://github.com/NelWenn/atlas-filemanager/releases/latest"><img src="../../docs/images/readme/download-fr.webp" alt="Télécharger pour Windows" width="289"></a>
 
-<sub>Windows 10 et 11 · ARM64 et x64 dans un seul installateur · gratuit et open source</sub>
+<sub>Windows 10 et 11 en x64, Windows 11 en ARM64 · un seul installateur · gratuit et open source</sub>
 
 <sub><a href="../../README.md">English</a> · <b>Français</b> · <a href="../../CHANGELOG.md">Nouveautés</a></sub>
 
@@ -24,7 +24,7 @@ Un design de **[NelWenn](https://github.com/NelWenn)**, sur les fondations d’[
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/images/readme/themes-fr-dark.webp"><img src="../../docs/images/readme/themes-fr-light.webp" alt="La même fenêtre dans plusieurs thèmes, côte à côte" width="100%"></picture>
 
-**Jour et Nuit par défaut, et dix autres thèmes, chacun avec sa version translucide.** Atlas suit le mode clair ou sombre de Windows, prend la couleur d’accent que vous aimez, et chaque profil garde son apparence.
+**Jour et Nuit par défaut, et dix autres thèmes, presque tous avec une version translucide.** Atlas suit le mode clair ou sombre de Windows, prend la couleur d’accent que vous aimez, et chaque profil garde son thème.
 
 <br>
 
@@ -36,7 +36,7 @@ Un design de **[NelWenn](https://github.com/NelWenn)**, sur les fondations d’[
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/images/readme/installer-fr-dark.webp"><img src="../../docs/images/readme/installer-fr-light.webp" alt="Trois étapes de l’installateur : thème, icône et profil" width="100%"></picture>
 
-**Un installateur qui pose les bonnes questions.** Apparence, thème, couleur d’accent, icône, profil, et si Atlas doit ouvrir vos dossiers. Chaque choix se voit aussitôt dans l’image à côté, et tous se retrouvent dans les réglages.
+**Un installateur qui pose les bonnes questions.** Apparence, thème, couleur d’accent, icône, profil, et si Atlas doit ouvrir vos dossiers. L’apparence, l’icône et le profil se voient aussitôt dans l’image à côté, et tous les choix se retrouvent dans les Paramètres.
 
 <br>
 
@@ -50,7 +50,7 @@ Un design de **[NelWenn](https://github.com/NelWenn)**, sur les fondations d’[
 </td>
 <td width="50%" valign="top">
 <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/images/readme/quick-look-fr-dark.webp"><img src="../../docs/images/readme/quick-look-fr-light.webp" alt="Aperçu rapide" width="100%"></picture>
-<p><strong>Aperçu rapide</strong><br><kbd>Espace</kbd> ouvre une image, un PDF, une vidéo ou un texte au-dessus de vos fichiers. Les flèches passent au suivant.</p>
+<p><strong>Aperçu rapide</strong><br><kbd>Espace</kbd> montre une image, un texte, la première page d’un PDF ou une image tirée d’une vidéo au-dessus de vos fichiers. Les flèches passent au suivant.</p>
 </td>
 </tr>
 <tr>
@@ -66,7 +66,7 @@ Un design de **[NelWenn](https://github.com/NelWenn)**, sur les fondations d’[
 <tr>
 <td width="50%" valign="top">
 <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/images/readme/search-fr-dark.webp"><img src="../../docs/images/readme/search-fr-light.webp" alt="Recherche" width="100%"></picture>
-<p><strong>Recherche</strong><br>Quelques lettres suffisent. <kbd>Ctrl</kbd>+<kbd>K</kbd> mène à un dossier ou à un fichier, où qu’il soit.</p>
+<p><strong>Recherche</strong><br>Quelques lettres suffisent. <kbd>Ctrl</kbd>+<kbd>K</kbd> mène à un dossier ou à un fichier de vos disques.</p>
 </td>
 <td width="50%" valign="top">
 <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/images/readme/convert-fr-dark.webp"><img src="../../docs/images/readme/convert-fr-light.webp" alt="Conversion" width="100%"></picture>
@@ -85,7 +85,7 @@ Un design de **[NelWenn](https://github.com/NelWenn)**, sur les fondations d’[
 </tr>
 </table>
 
-**Et aussi :** les archives s’ouvrent comme des dossiers · Google Drive, OneDrive, Dropbox, SFTP, FTP, WebDAV et partages réseau dans la barre latérale · dossiers protégés par un mot de passe · renommage de nombreux fichiers à la fois, annulable · une palette avec toutes les commandes · extensions · des animations qui s’arrêtent quand Windows en demande moins.
+**Et aussi :** des archives qui s’ouvrent comme des dossiers · Google Drive, OneDrive, Dropbox, SFTP, FTP, WebDAV et partages réseau dans la barre latérale · dossiers protégés par un mot de passe · renommage de nombreux fichiers à la fois, annulable · une palette avec toutes les commandes · extensions · des animations qui s’arrêtent quand Windows en demande moins.
 
 <br>
 
@@ -93,7 +93,7 @@ Un design de **[NelWenn](https://github.com/NelWenn)**, sur les fondations d’[
 
 1. Téléchargez **`AtlasSetup`** depuis la [dernière version](https://github.com/NelWenn/atlas-filemanager/releases/latest). Il choisit seul la version ARM64 ou x64 et ne demande pas les droits d’administrateur.
 2. L’installateur n’est pas encore signé, donc Windows peut afficher un avertissement bleu : choisissez **Informations complémentaires**, puis **Exécuter quand même**. Un fichier `.sha256` l’accompagne si vous voulez vérifier le téléchargement.
-3. Suivez les étapes, ou allez droit à **Installer** et changez tout plus tard dans les réglages.
+3. Suivez les étapes, ou choisissez **Installer maintenant** et changez tout plus tard dans les Paramètres.
 
 Pour mettre à jour, lancez le nouvel installateur : vos réglages sont gardés. Pour supprimer Atlas, passez par les applications installées de Windows. Les dossiers reviennent d’eux-mêmes à l’Explorateur de fichiers.
 
@@ -101,7 +101,7 @@ Pour mettre à jour, lancez le nouvel installateur : vos réglages sont gardés.
 
 ## Raccourcis
 
-Tous se changent dans les réglages.
+Tous se changent dans les Paramètres.
 
 | Touches | Action |
 |---|---|
@@ -116,7 +116,7 @@ Tous se changent dans les réglages.
 | <kbd>F2</kbd> | Renommer, un fichier ou plusieurs |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> | Annuler / rétablir |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>C</kbd> | Convertir |
-| <kbd>Ctrl</kbd>+<kbd>,</kbd> / <kbd>F1</kbd> | Réglages / guide |
+| <kbd>Ctrl</kbd>+<kbd>,</kbd> / <kbd>F1</kbd> | Paramètres / guide |
 
 <br>
 
@@ -130,7 +130,7 @@ cd atlas-filemanager
 cargo run --release
 ```
 
-[`scripts/build-windows-setup.sh`](../../scripts/build-windows-setup.sh) produit l’installateur pour les deux processeurs depuis macOS ou Linux. [ARCHITECTURE.md](../../ARCHITECTURE.md) explique l’organisation du code, et [`scripts/readme-images.py`](../../scripts/readme-images.py) comment les images de cette page sont tirées de l’application elle-même.
+[`scripts/build-windows-setup.sh`](../../scripts/build-windows-setup.sh) produit l’installateur pour les deux processeurs depuis macOS ou Linux, avec les shaders d’une compilation faite sous Windows. [ARCHITECTURE.md](../../ARCHITECTURE.md) explique l’organisation du code, et [`scripts/readme-images.py`](../../scripts/readme-images.py) comment les images de cette page sont tirées de l’application elle-même.
 
 Le code Linux du projet d’origine est toujours là, mais cette version n’est faite et testée que pour Windows. Pour Linux, prenez [l’original](https://github.com/neondeex/atlas-filemanager).
 
@@ -139,7 +139,7 @@ Le code Linux du projet d’origine est toujours là, mais cette version n’est
 ## Crédits
 
 - **Design, icônes, réglages et installateur Windows de cette version :** [NelWenn](https://github.com/NelWenn)
-- **Atlas :** [neondeex](https://github.com/neondeex/atlas-filemanager) et ses contributeurs. Ceci est une version non officielle, issue de la 0.3.2 et modifiée depuis décembre 2026 : ils n’en assurent pas l’assistance, merci de ne pas leur envoyer ses problèmes.
+- **Atlas :** [neondeex](https://github.com/neondeex/atlas-filemanager) et ses contributeurs. Ceci est une version non officielle, issue de la 0.3.2 et modifiée depuis décembre 2026 : ils n’en assurent pas l’assistance, merci de ne pas leur signaler ses problèmes.
 - **Composants :** GPUI, gpui-component, Geist, Phosphor, Icons8 et [bien d’autres](../../NOTICE)
 
-Sous licence [GNU AGPL 3.0 ou ultérieure](../../LICENSE). Le nom et le logo Atlas appartiennent au projet d’origine et n’en font pas partie.
+Sous licence [GNU AGPL 3.0 ou ultérieure](../../LICENSE). Le nom et le logo Atlas appartiennent au projet d’origine et ne sont pas couverts par cette licence.
