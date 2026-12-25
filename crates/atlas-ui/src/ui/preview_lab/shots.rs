@@ -8,12 +8,15 @@
 //! one picture per drawn frame, named after the milliseconds elapsed. A scene that still asks for
 //! frames four seconds later fails.
 //!
-//! `ATLAS_SHOTS_SIZE=480x360` draws the scenes in a window of that size.
+//! `ATLAS_SHOTS_SIZE=480x360` draws the scenes in a window of that size, and
+//! `ATLAS_SHOTS_LANGUAGE=es` in that language instead of French.
 //!
 //! `ATLAS_SHOTS_LEAVE=escape` presses that key in each scene instead: whatever was open must give
 //! the keyboard back to the files.
 
-use super::{click_control, key, mouse_down, mouse_up, select_named, stored_zip, type_text};
+use super::{
+    click_control, key, mouse_down, mouse_up, select_named, setup_shots, stored_zip, type_text,
+};
 use crate::app::App;
 use crate::input::action::Action;
 use crate::ui::settings_palette::Category;
@@ -259,6 +262,15 @@ fn other_theme(view: &Entity<App>, cx: &mut gpui::App) {
     act(view, cx, vec![Action::SetTheme(name.into())]);
 }
 
+/// Atlas under another of its icons.
+fn wear(view: &Entity<App>, icon: &str, color: Option<&str>, cx: &mut gpui::App) {
+    view.update(cx, |app, cx| {
+        app.state.settings.app_icon = icon.into();
+        app.state.settings.app_icon_color = color.map(str::to_owned);
+        cx.notify();
+    });
+}
+
 /// One step of the welcome.
 fn welcome<const STEP: usize>(
     view: &Entity<App>,
@@ -413,6 +425,45 @@ fn settings_by_keyboard(
         app.settings_ui.drill.is_none() && app.state.overlay.show_settings
     });
     Ok(())
+}
+
+/// The page of the profile without the mouse: its name, its picture, its colour.
+fn profile_by_keyboard(
+    view: &Entity<App>,
+    root: &Path,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> anyhow::Result<()> {
+    let press = |keys: &[&str], window: &mut Window, cx: &mut gpui::App| -> anyhow::Result<()> {
+        for name in keys {
+            key(name, window, cx)?;
+            window.draw(cx).clear(cx);
+        }
+        Ok(())
+    };
+    let name = |cx: &gpui::App| view.read(cx).state.profiles.active().name.clone();
+    press(&["tab", "enter"], window, cx)?;
+    type_text("Camille", window, cx)?;
+    window.draw(cx).clear(cx);
+    press(&["down"], window, cx)?;
+    anyhow::ensure!(name(cx) == "Camille", "the name is kept on leaving it");
+    press(&["up", "enter"], window, cx)?;
+    type_text(" ", window, cx)?;
+    press(&["escape"], window, cx)?;
+    anyhow::ensure!(name(cx) == "Camille", "an empty name is not kept");
+    anyhow::ensure!(
+        view.read(cx).state.overlay.show_settings,
+        "Escape only leaves the field"
+    );
+    let photo = crate::ui::personalize::import_picture(&root.join("Photos/Dune au crépuscule.png"));
+    anyhow::ensure!(photo.is_some(), "the picture is copied");
+    view.update(cx, |app, _| {
+        let profile = app.state.profiles.active_mut();
+        profile.set_scoped::<atlas_model::profiles::ProfilePictureFeature>(&photo);
+    });
+    window.draw(cx).clear(cx);
+    // Down to the picture, then to the button that removes it.
+    press(&["down", "right"], window, cx)
 }
 
 /// File search over the demo folder alone: its real index would list the folders of this
@@ -1570,6 +1621,45 @@ const SCENES: &[Scene] = &[
         then: Some(|view, _, window, cx| type_hex(view, "0E8F6E", window, cx)),
     },
     Scene {
+        name: "settings-icon",
+        size: WIDE,
+        setup: |view, _, window, cx| {
+            wear(view, "folder", Some(crate::app_icon::ACCENT), cx);
+            settings_at(view, "app-icon", window, cx)
+        },
+        then: None,
+    },
+    Scene {
+        name: "settings-icon-mixed",
+        size: WIDE,
+        setup: |view, _, window, cx| {
+            wear(view, "globe", Some("#7A4FD6"), cx);
+            settings_at(view, "app-icon-color", window, cx)
+        },
+        then: Some(|view, _, window, cx| type_hex(view, "0E8F6E", window, cx)),
+    },
+    Scene {
+        name: "settings-icon-search",
+        size: WIDE,
+        setup: |view, _, window, cx| {
+            wear(view, "folder", None, cx);
+            settings(view, Category::General, window, cx)
+        },
+        then: Some(|_, _, window, cx| type_text("icône", window, cx)),
+    },
+    Scene {
+        name: "settings-profile",
+        size: WIDE,
+        setup: |view, _, window, cx| settings(view, Category::Profile, window, cx),
+        then: None,
+    },
+    Scene {
+        name: "settings-profile-keys",
+        size: WIDE,
+        setup: |view, _, window, cx| settings(view, Category::Profile, window, cx),
+        then: Some(profile_by_keyboard),
+    },
+    Scene {
         name: "settings-files",
         size: WIDE,
         setup: |view, _, window, cx| settings(view, Category::Files, window, cx),
@@ -1990,23 +2080,32 @@ const SCENES: &[Scene] = &[
         then: None,
     },
     Scene {
+        name: "welcome-icon",
+        size: WIDE,
+        setup: |view, directory, window, cx| {
+            wear(view, "folder", None, cx);
+            welcome::<3>(view, directory, window, cx)
+        },
+        then: None,
+    },
+    Scene {
         name: "welcome-view",
         size: WIDE,
-        setup: welcome::<3>,
+        setup: welcome::<4>,
         then: None,
     },
     Scene {
         name: "welcome-ready",
         size: WIDE,
-        setup: welcome::<4>,
+        setup: welcome::<5>,
         then: None,
     },
     Scene {
         name: "welcome-keys",
         size: WIDE,
         setup: welcome::<0>,
-        // Continue, type a name, continue, pick the dark look, continue, pick the third view,
-        // then reach a button with Tab.
+        // Continue, type a name, continue, pick the dark look, continue, pick the second icon,
+        // continue, pick the third view, then reach a button with Tab.
         then: Some(|_, _, window, cx| {
             let press = |keys: &str, window: &mut Window, cx: &mut gpui::App| {
                 window.draw(cx).clear(cx);
@@ -2015,7 +2114,7 @@ const SCENES: &[Scene] = &[
             press("enter", window, cx)?;
             window.draw(cx).clear(cx);
             type_text("Studio", window, cx)?;
-            for keys in ["enter", "3", "right", "3", "tab", "tab"] {
+            for keys in ["enter", "3", "right", "2", "enter", "3", "tab", "tab"] {
                 press(keys, window, cx)?;
             }
             Ok(())
@@ -3517,7 +3616,8 @@ pub fn run(directory: PathBuf, filters: Vec<String>) -> anyhow::Result<()> {
     demo_workspace(&fixture)?;
     std::env::set_var("ATLAS_CONFIG_DIR", directory.join("config"));
     std::env::set_var("ATLAS_DISABLE_SEARCH_SERVICE", "1");
-    crate::set_language("fr");
+    let language = std::env::var("ATLAS_SHOTS_LANGUAGE");
+    crate::set_language(language.as_deref().unwrap_or("fr"));
     let film = std::env::var_os("ATLAS_SHOTS_FILM").is_some();
     let sized: Option<(f32, f32)> = std::env::var("ATLAS_SHOTS_SIZE")
         .ok()
@@ -3750,6 +3850,16 @@ pub fn run(directory: PathBuf, filters: Vec<String>) -> anyhow::Result<()> {
                                 eprintln!("[shots] {} {slug} FAILED: {error:#}", scene.name);
                                 failed.push(format!("{} {slug}: {error:#}", scene.name));
                             }
+                        }
+                    }
+                    for scene in setup_shots::SCENES {
+                        if !filters.is_empty() && !filters.iter().any(|filter| filter == scene.0) {
+                            continue;
+                        }
+                        let shot = setup_shots::shoot(*scene, theme, sized, film, &directory, cx);
+                        if let Err(error) = shot.await {
+                            eprintln!("[shots] {} {theme} FAILED: {error:#}", scene.0);
+                            failed.push(format!("{} {theme}: {error:#}", scene.0));
                         }
                     }
                 }

@@ -151,10 +151,8 @@ impl App {
         .detach();
         #[cfg(windows)]
         cx.observe_window_activation(window, |this, window, cx| {
-            use windows::UI::ViewManagement::UISettings;
             if window.is_window_active() {
-                let animated = UISettings::new().and_then(|system| system.AnimationsEnabled());
-                this.system_still = animated.is_ok_and(|on| !on);
+                this.system_still = crate::ui::motion::system_still();
                 cx.notify();
             }
         })
@@ -809,7 +807,7 @@ impl App {
         {
             let probe_rt = rt.clone();
             cx.spawn(async move |this, cx| {
-                let (enabled, folder_enabled) = probe_rt
+                let (enabled, folder_enabled, menu_enabled) = probe_rt
                     .spawn_blocking(|| {
                         #[cfg(windows)]
                         {
@@ -817,23 +815,29 @@ impl App {
                                 atlas_win_space::integration::win_e_enabled().unwrap_or(false),
                                 atlas_win_space::integration::default_folder_handler_enabled()
                                     .unwrap_or(false),
+                                atlas_win_space::install::folder_menu_enabled(),
                             )
                         }
                         #[cfg(target_os = "linux")]
                         {
-                            (atlas_core::fs::default_file_manager::is_default(), false)
+                            (
+                                atlas_core::fs::default_file_manager::is_default(),
+                                false,
+                                false,
+                            )
                         }
                     })
                     .await
-                    .unwrap_or((false, false));
+                    .unwrap_or((false, false, false));
                 let _ = this.update(cx, |app, _cx| {
                     app.win_e_enabled = enabled;
                     #[cfg(windows)]
                     {
                         app.default_folder_enabled = folder_enabled;
+                        app.folder_menu_enabled = menu_enabled;
                     }
                     #[cfg(not(windows))]
-                    let _ = folder_enabled;
+                    let _ = (folder_enabled, menu_enabled);
                 });
                 #[cfg(windows)]
                 {
@@ -1070,6 +1074,8 @@ impl App {
             win_e_enabled: false,
             #[cfg(windows)]
             default_folder_enabled: false,
+            #[cfg(windows)]
+            folder_menu_enabled: false,
             preview_delay: Default::default(),
             details_column_order: details_prefs.order,
             col_resize: None,

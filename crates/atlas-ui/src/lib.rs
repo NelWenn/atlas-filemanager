@@ -45,11 +45,13 @@ mod input;
 mod color_input_tests;
 
 pub mod app;
+pub(crate) mod app_icon;
 pub mod assets;
 /// Platform drag-and-drop: neutral types + Windows OLE implementation.
 pub(crate) mod dnd;
 pub(crate) mod icon_theme;
 pub(crate) mod perf;
+mod setup;
 #[cfg(windows)]
 pub(crate) mod shell_file_operation;
 /// Windows shell context-menu integration (IContextMenu enumeration + invoke).
@@ -249,6 +251,12 @@ pub fn run(
     run_with_options(handle, app_started, on_quit, initial_paths, false);
 }
 
+/// The installer, or the uninstaller, in a window of its own; `quiet` does the work without one.
+/// Returns whether it went well.
+pub fn run_setup(uninstall: bool, quiet: bool) -> bool {
+    setup::run(uninstall, quiet)
+}
+
 /// Launch the gpui application, optionally starting in warm-resident background
 /// mode (`start_in_background = true`, no initial window, low trimmed RAM,
 /// instant Named Pipe window opens).
@@ -415,6 +423,8 @@ pub fn run_with_options(
         let in_tray = preloaded
             .as_ref()
             .is_some_and(|p| p.settings.run_in_system_tray);
+        #[cfg(windows)]
+        let icon = app_icon::put_on(cx);
         if !start_in_background {
             open_atlas_window(
                 cx,
@@ -475,6 +485,7 @@ pub fn run_with_options(
                     let _ = tray_tx.send(command);
                 },
             );
+            tray::set_icon(icon.as_deref());
             tray::set_enabled(in_tray);
             cx.spawn(async move |cx| {
                 while let Ok(command) = tray_rx.recv_async().await {
@@ -812,7 +823,11 @@ fn fit_centered_bounds(
 }
 
 fn default_window_bounds(cx: &GpuiApp) -> WindowBounds {
-    let desired = size(px(1280.), px(800.));
+    centered_bounds(size(px(1280.), px(800.)), cx)
+}
+
+/// In the middle of the main screen, and no larger than what is free there.
+fn centered_bounds(desired: gpui::Size<gpui::Pixels>, cx: &GpuiApp) -> WindowBounds {
     if let Some(display) = cx.primary_display() {
         let area = usable_display_bounds(display.as_ref());
         if f32::from(area.size.width) > 0. && f32::from(area.size.height) > 0. {

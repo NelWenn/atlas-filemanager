@@ -31,12 +31,16 @@ macro_rules! eprint {
     }};
 }
 
+pub mod account;
+pub mod app_icon;
 pub mod cleanup;
+mod command_line;
 pub mod crash;
 pub mod data_protection;
 pub mod directory;
 pub mod drive_ops;
 pub mod fast_delete;
+pub mod install;
 pub mod integration;
 pub mod media;
 pub mod metadata;
@@ -48,6 +52,7 @@ pub mod persistence;
 pub mod process_job;
 pub mod recycle;
 pub mod shell_new;
+mod shortcut;
 pub mod single_instance;
 pub mod storage;
 pub mod tray;

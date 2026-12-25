@@ -191,10 +191,7 @@ fn handle(
             send_defs(conn, bg_tx)?;
         }
         TagDbCmd::RenameProfile { old, new } => {
-            conn.execute(
-                "UPDATE OR IGNORE tags SET profile = ?2 WHERE profile = ?1",
-                params![old, new],
-            )?;
+            give_tags(conn, &old, &new)?;
             send_defs(conn, bg_tx)?;
         }
         TagDbCmd::AssignTag { tag, mut paths } => {
@@ -280,6 +277,21 @@ fn handle(
                 .collect();
             let _ = bg_tx.send(BgResult::PathsForTag { tag, paths });
         }
+    }
+    Ok(())
+}
+
+fn give_tags(conn: &Connection, old: &str, new: &str) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE OR IGNORE tags SET profile = ?2 WHERE profile = ?1",
+        params![old, new],
+    )
+}
+
+/// [`TagDbCmd::RenameProfile`] while Atlas is closed. A file that is not there is not created.
+pub fn rename_profile(db_path: &Path, old: &str, new: &str) -> rusqlite::Result<()> {
+    if db_path.is_file() {
+        give_tags(&open(db_path)?, old, new)?;
     }
     Ok(())
 }

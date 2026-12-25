@@ -236,7 +236,7 @@ impl App {
             .children(surface)
             .child(pill)
             .child(panel)
-            .child(crate::ui::sidebar::top_zone(shown, self, cx));
+            .child(crate::ui::sidebar::top_zone(shown, self, window, cx));
         let content = if floats {
             let place =
                 place
@@ -1120,9 +1120,10 @@ impl Render for App {
             })
             .children(self.render_drag_hover_blink(window, cx))
             .child(drag_hover_layer(cx.entity()))
-            .children(
-                show_client_titlebar.then(|| crate::ui::window_chrome::window_controls(window, cx)),
-            )
+            .children(show_client_titlebar.then(|| {
+                use crate::ui::window_chrome::{window_controls, Control};
+                window_controls(&Control::ALL, window, cx)
+            }))
     }
 }
 

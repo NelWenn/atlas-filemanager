@@ -66,8 +66,9 @@ impl Look {
         }
     }
 
-    pub(crate) fn accent(self) -> Hsla {
-        self.accent
+    /// The accent, and the ink that reads on it.
+    pub(crate) fn accent(self) -> (Hsla, Hsla) {
+        (self.accent, self.on_accent)
     }
 }
 

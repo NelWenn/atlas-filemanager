@@ -1,6 +1,7 @@
 //! Colours of one's own: the page that edits a copy of a theme, and the mixer it shares
 //! with the accent colour. Copies are files of their own; the bundled themes never change.
 use crate::app::App;
+use crate::app_icon;
 use crate::ui::settings_palette::{
     accent_if, centred, footer, line, push_button, ring, scroll_page, section, window_art,
 };
@@ -8,8 +9,8 @@ use crate::ui::{kit, rem_px, text_input};
 use gpui::prelude::*;
 use gpui::ColorExt as _;
 use gpui::{
-    div, px, AnyElement, Context, Entity, Focusable as _, FontWeight, Hsla, Role as A11y,
-    SharedString, Subscription, Task, Window,
+    div, px, AnyElement, Context, Entity, FontWeight, Hsla, Role as A11y, SharedString,
+    Subscription, Task, Window,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, InputState};
@@ -26,7 +27,7 @@ const OWN_FILE: &str = "custom-";
 const SAVE_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Role {
+pub(crate) enum Role {
     Accent,
     Background,
     Foreground,
@@ -134,10 +135,23 @@ impl ThemeEditor {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ColorTarget {
+pub(crate) enum ColorTarget {
     /// The accent laid over every theme.
     Accent,
+    /// The icon Atlas wears.
+    Icon,
     Theme(Role),
+}
+
+impl ColorTarget {
+    /// The setting under which the mixer opens. The theme has a page for it.
+    pub(crate) fn setting(self) -> Option<&'static str> {
+        match self {
+            Self::Accent => Some("accent"),
+            Self::Icon => Some("app-icon-color"),
+            Self::Theme(_) => None,
+        }
+    }
 }
 
 /// The colour being mixed.
@@ -148,6 +162,12 @@ pub(crate) struct ColorField {
     color: Hsla,
     pub input: Entity<InputState>,
     _typed: Subscription,
+}
+
+impl ColorField {
+    pub(crate) fn is_under(&self, setting: &str) -> bool {
+        self.target.setting() == Some(setting)
+    }
 }
 
 /// Hue, saturation and lightness, each from 0 to 1.
@@ -362,7 +382,7 @@ impl App {
                 ColorTarget::Theme(editor.role)
             })
         } else {
-            self.accent_is_custom().then_some(ColorTarget::Accent)
+            self.color_to_mix()
         };
         if self.settings_ui.color.as_ref().map(|field| field.target) == target {
             return;
@@ -373,11 +393,15 @@ impl App {
                     let config = self.theme_editor.as_ref().map(|editor| &editor.config);
                     config.and_then(|config| role.get(config))
                 }
+                // Stays the mixer's, even once it lands on one of the presets.
                 ColorTarget::Accent => {
-                    // Stays the mixer's, even once it lands on one of the presets.
-                    self.settings_ui.custom_accent = true;
-                    let hex = self.state.settings.accent_override.as_deref();
-                    hex.and_then(|hex| Hsla::parse_hex(hex).ok())
+                    self.settings_ui.mixing = Some(target);
+                    crate::ui::personalize::accent(&self.state.settings)
+                }
+                ColorTarget::Icon => {
+                    self.settings_ui.mixing = Some(target);
+                    let color = app_icon::color(&self.state.settings, cx.theme().accent);
+                    color.or(Some(kit::rgb(app_icon::NATURAL)))
                 }
             }
             .unwrap_or(cx.theme().accent);
@@ -400,13 +424,6 @@ impl App {
         });
     }
 
-    pub(crate) fn settings_hex_focused(&self, window: &Window, cx: &gpui::App) -> bool {
-        self.settings_ui
-            .color
-            .as_ref()
-            .is_some_and(|field| field.input.read(cx).focus_handle(cx).is_focused(window))
-    }
-
     fn settings_paint(&mut self, color: Hsla, cx: &mut Context<Self>) {
         let Some(field) = &mut self.settings_ui.color else {
             return;
@@ -416,13 +433,14 @@ impl App {
             ColorTarget::Accent => {
                 self.state.settings.accent_override = Some(color.to_hex());
             }
+            ColorTarget::Icon => self.state.settings.app_icon_color = Some(code(color)),
             ColorTarget::Theme(role) => {
                 if let Some(editor) = &mut self.theme_editor {
                     if role == Role::Accent {
                         // It would hide the very colour being chosen.
                         let accent = self.state.settings.accent_override.take();
                         editor.accent = accent.or(editor.accent.take());
-                        self.settings_ui.custom_accent = false;
+                        self.settings_ui.mixing = None;
                     }
                     role.set(&mut editor.config, color);
                     editor.changed = true;
@@ -576,8 +594,10 @@ impl App {
             .skip(1)
             .zip(sliders)
             .map(|(id, (key, value, text, stops))| {
+                // The whole mixer comes into view with the setting it opens under.
+                let opened = id == "lightness" && field.target.setting().is_some_and(here);
                 line(id, label(key), None, fill(id), false, cx)
-                    .children(self.settings_reveal(here(id), page))
+                    .children(self.settings_reveal(here(id) || opened, page))
                     .child(div().relative().flex_none().child(self.settings_slider(
                         id,
                         label(key),
@@ -703,7 +723,7 @@ impl App {
                         ),
                 )
                 .on_click(cx.listener(move |app, _, window, cx| {
-                    app.settings_leave_hex(window, cx);
+                    app.settings_leave_field(window, cx);
                     app.settings_ui.selected = Some(id);
                     app.settings_refresh(cx);
                 }))

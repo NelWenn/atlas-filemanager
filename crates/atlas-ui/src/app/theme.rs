@@ -6,7 +6,7 @@
 
 use crate::app::App;
 use atlas_model::profiles::DEFAULT_THEME;
-use atlas_model::settings::Appearance;
+use atlas_model::settings::{Appearance, Settings};
 use gpui::{App as GpuiApp, SharedString, Window, WindowAppearance, WindowBackgroundAppearance};
 use gpui_component::scroll::ScrollbarShow;
 use gpui_component::{ActiveTheme as _, Theme, ThemeColor, ThemeMode, ThemeRegistry};
@@ -45,6 +45,7 @@ const THEME_PAIRS: &[(&str, &str)] = &[
     ("Atlas Light Glass", "Atlas Graphite Glass"),
     ("Atlas Rosé", "Atlas Rosé Pine"),
     ("Atlas Rosé Glass", "Atlas Rosé Pine Glass"),
+    ("Atlas Windows", "Atlas Windows Glass"),
 ];
 
 /// The pair Atlas comes with.
@@ -59,6 +60,44 @@ pub(crate) fn paired_theme(name: &str, dark: bool) -> &str {
         .iter()
         .find(|(light, night)| *light == name || *night == name)
         .map_or(name, |(light, night)| if dark { night } else { light })
+}
+
+/// Whether the theme has a counterpart, and so can be light, dark or like the system. Choosing
+/// one of these while it has none brings [`DEFAULT_THEME`] in its place.
+pub(crate) fn has_two_looks(name: &str) -> bool {
+    paired_theme(name, true) != paired_theme(name, false)
+}
+
+/// The theme `name` stands for on a list where the solid and the Glass one are the same.
+pub(crate) fn theme_family(name: &str) -> &str {
+    name.strip_suffix(GLASS_SUFFIX).unwrap_or(name)
+}
+
+/// The Glass version of a theme, or the solid one, if there is one.
+pub(crate) fn with_glass(name: &str, glass: bool, cx: &GpuiApp) -> Option<String> {
+    let suffix = if glass { GLASS_SUFFIX } else { "" };
+    let name = format!("{}{suffix}", theme_family(name));
+    let themes = ThemeRegistry::global(cx).themes();
+    themes.contains_key(name.as_str()).then_some(name)
+}
+
+/// The themes of a list short enough to be seen at a glance: a pair counts once, as its half for
+/// that mode, a Glass version hides behind the solid one, and the default pair comes first.
+pub(crate) fn theme_families<'a>(names: &[&'a str], dark: bool) -> Vec<&'a str> {
+    let pair = |name: &str| {
+        THEME_PAIRS
+            .iter()
+            .position(|(a, b)| *a == name || *b == name)
+    };
+    let mut families: Vec<_> = names.iter().copied().collect();
+    families.retain(|name| {
+        let family = theme_family(name);
+        theme_is_available(name)
+            && paired_theme(name, dark) == *name
+            && (family == *name || !names.contains(&family) || paired_theme(family, dark) == *name)
+    });
+    families.sort_by_key(|name| pair(name).unwrap_or(usize::MAX));
+    families
 }
 
 pub(crate) fn is_dark(appearance: WindowAppearance) -> bool {
@@ -236,6 +275,10 @@ fn apply_accent_override(
     colors.primary_foreground = on_accent;
     colors.primary_hover = hover;
     colors.primary_active = active;
+    colors.button_primary = accent;
+    colors.button_primary_foreground = on_accent;
+    colors.button_primary_hover = hover;
+    colors.button_primary_active = active;
     colors.ring = accent;
     colors.sidebar_accent = soft_tint;
     colors.sidebar_accent_foreground = tinted_ink;
@@ -258,30 +301,144 @@ const SOLID_CANVAS_SCALE: f32 = 0.45;
 const SOLID_PANE_BASE: f32 = 0.22;
 const SOLID_PANE_SPAN: f32 = 0.78;
 
-impl App {
-    /// Suffix that marks a theme as the translucent "Glass" variant of a base
-    /// theme. Paired by name: `"Atlas Midnight"` ↔ `"Atlas Midnight Glass"`.
-    const GLASS_SUFFIX: &'static str = " Glass";
+/// Suffix that marks a theme as the translucent "Glass" variant of a base theme. Paired by
+/// name: `"Atlas Midnight"` ↔ `"Atlas Midnight Glass"`.
+const GLASS_SUFFIX: &str = " Glass";
 
+/// The theme shown for a saved one, in that mode.
+pub(crate) fn shown_theme(name: &str, dark: bool) -> &str {
+    paired_theme(migrated_theme_name(name), dark)
+}
+
+/// The appearance that choosing `name` settles while Atlas is `dark` or not. Picking the other
+/// half of a pair by hand is a choice of mode: without this the next frame would swap it back.
+pub(crate) fn pinned_appearance(name: &str, dark: bool) -> Option<Appearance> {
+    (paired_theme(name, dark) != name).then_some(if dark {
+        Appearance::Light
+    } else {
+        Appearance::Dark
+    })
+}
+
+/// Dress every window in the theme `name`, or in [`DEFAULT_THEME`] when it is not there (a
+/// removed file, a name from long ago). Returns the name of the one that was applied.
+pub(crate) fn apply_theme(
+    name: &str,
+    settings: &Settings,
+    window: &mut Window,
+    cx: &mut GpuiApp,
+) -> Option<String> {
+    let themes = ThemeRegistry::global(cx).themes();
+    let (name, config) = [name, DEFAULT_THEME]
+        .into_iter()
+        .find_map(|name| Some((name, themes.get(&SharedString::from(name))?.clone())))?;
+    let wants_backdrop = name.ends_with(GLASS_SUFFIX);
+
+    let theme = Theme::global_mut(cx);
+    theme.apply_config(&config);
+    if config.highlight.is_none() {
+        // A theme that names no colours for code would keep those of the previous one.
+        theme.highlight_theme = crate::ui::syntax_provider::code_colors(config.mode);
+    }
+    // X11 compositors (e.g. Muffin on Linux Mint/Cinnamon) have no native
+    // backdrop blur API, so switching the live Vulkan swapchain to Inherit
+    // alpha only exposes raw transparency and driver compositing glitches.
+    let x11_opaque_only = cfg!(target_os = "linux")
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && !std::env::var("ATLAS_X11_TRANSPARENCY")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    // Solid themes may still use a translucent canvas (e.g. Atlas Ember's
+    // sidebar/preview): blur the desktop behind it, keep the cards opaque.
+    let needs_translucent_solid =
+        !x11_opaque_only && !wants_backdrop && Theme::global(cx).colors.background.alpha < 0.999;
+    // Apply the final OS backdrop in a single call (never Opaque -> Blurred)
+    // so DWM composition does not flash on startup or theme reload.
+    window.set_background_appearance(
+        if !x11_opaque_only && (wants_backdrop || needs_translucent_solid) {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
+    );
+    if x11_opaque_only {
+        Theme::global_mut(cx).colors.background.alpha = 1.0;
+    }
+    if needs_translucent_solid {
+        apply_translucent_solid_material(
+            &mut Theme::global_mut(cx).colors,
+            settings.glass_opacity,
+            // Only the canvas behind the sidebar lets the desktop through.
+            is_default_pair(name),
+        );
+    }
+    if wants_backdrop {
+        apply_frosted_material(
+            &mut Theme::global_mut(cx).colors,
+            config.mode,
+            if x11_opaque_only {
+                1.0
+            } else {
+                settings.glass_opacity
+            },
+        );
+        if x11_opaque_only {
+            Theme::global_mut(cx).colors.background.alpha = 1.0;
+        }
+    }
+    if let Some(accent) = settings
+        .accent_override
+        .as_deref()
+        .and_then(|hex| <gpui::Hsla as gpui_component::Colorize>::parse_hex(hex).ok())
+    {
+        apply_accent_override(&mut Theme::global_mut(cx).colors, config.mode, accent);
+    }
+    // Re-apply zoom so Root's per-frame set_rem_size(theme.font_size) picks up
+    // the user's scale instead of the theme default (px(16.)).
+    Theme::global_mut(cx).font_size = gpui::px(16.0 * settings.global_zoom);
+    // Always show scrollbar on hover (not only while scrolling) and boost thumb
+    // opacity so it's actually visible against glass backgrounds.
+    {
+        let t = Theme::global_mut(cx);
+        t.scrollbar_show = ScrollbarShow::Hover;
+        // The text caret follows the foreground: it must read on every theme
+        // (the default falls back to the accent, which can vanish on a tinted row).
+        t.caret = t.foreground;
+        t.scrollbar = gpui::transparent_black();
+        t.scrollbar_thumb.alpha = 0.45;
+        t.scrollbar_thumb_hover.alpha = 0.75;
+    }
+    // The window's own frame, shadow and acrylic follow the theme, not Windows' setting.
+    // Elsewhere an override would come back as "the system's appearance".
+    if cfg!(windows) {
+        cx.set_window_appearance(Some(if cx.theme().mode.is_dark() {
+            gpui::WindowAppearance::Dark
+        } else {
+            gpui::WindowAppearance::Light
+        }));
+    }
+    window.refresh();
+    Some(name.to_string())
+}
+
+impl App {
     /// Record `name` as the active profile's theme, persist, and request that the
     /// next render apply it. Cheap and cx-free so it can run inside `process_actions`.
     pub(crate) fn set_theme(&mut self, name: String) {
         self.theme_preview_before = None;
-        // Picking the other half of a pair by hand is a choice of mode: pin it, or the
-        // next frame would swap it back.
-        if paired_theme(&name, self.wants_dark()) != name {
-            self.state.settings.appearance = if self.wants_dark() {
-                Appearance::Light
-            } else {
-                Appearance::Dark
-            };
+        if let Some(appearance) = pinned_appearance(&name, self.wants_dark()) {
+            self.state.settings.appearance = appearance;
         }
         self.state.profiles.active_mut().theme = name;
         self.theme_dirty = true;
         self.save();
     }
 
+    /// A theme without a counterpart gives way to the default one.
     pub(crate) fn set_appearance(&mut self, appearance: Appearance) {
+        let profile = self.state.profiles.active_mut();
+        if !has_two_looks(&profile.theme) {
+            profile.theme = DEFAULT_THEME.into();
+        }
         self.state.settings.appearance = appearance;
         self.theme_dirty = true;
         self.save();
@@ -321,128 +478,27 @@ impl App {
     /// legacy enum values, or a custom theme file that was removed), rewriting the
     /// profile so the UI reflects what's actually shown.
     pub(crate) fn apply_active_theme(&mut self, window: &mut Window, cx: &mut GpuiApp) {
-        let wanted = migrated_theme_name(&self.state.profiles.active().theme);
         // A hovered preview shows exactly the theme under the pointer.
+        let stored = &self.state.profiles.active().theme;
         let wanted = if self.theme_preview_before.is_some() {
-            wanted
+            migrated_theme_name(stored)
         } else {
-            paired_theme(wanted, self.wants_dark())
-        }
-        .to_string();
-        let registry = ThemeRegistry::global(cx);
-        let custom_themes_loaded = registry.custom_themes_loaded();
-
-        // Try to look up the (possibly redirected) name, falling back to DEFAULT_THEME
-        // when the stored name isn't registered (legacy enum values, removed theme, …).
-        let (resolved_name, config) =
-            if let Some(cfg) = registry.themes().get(&SharedString::from(wanted.as_str())) {
-                (wanted.clone(), cfg.clone())
-            } else if let Some(cfg) = registry.themes().get(&SharedString::from(DEFAULT_THEME)) {
-                (DEFAULT_THEME.to_string(), cfg.clone())
-            } else {
-                // No themes registered at all — nothing to apply.
-                return;
-            };
-
-        let wants_backdrop = resolved_name.ends_with(Self::GLASS_SUFFIX);
-
+            shown_theme(stored, self.wants_dark())
+        };
+        let Some(resolved) = apply_theme(wanted, &self.state.settings, window, cx) else {
+            return;
+        };
         // Persist the normalized name so the migration is one-time and sticky.
-        if let Some(name) = persisted_theme_name(
-            &self.state.profiles.active().theme,
-            &wanted,
-            &resolved_name,
-            custom_themes_loaded,
-        ) {
+        let custom_themes_loaded = ThemeRegistry::global(cx).custom_themes_loaded();
+        if let Some(name) = persisted_theme_name(stored, wanted, &resolved, custom_themes_loaded) {
             self.state.profiles.active_mut().theme = name.to_string();
             self.save();
         }
-
-        let theme = Theme::global_mut(cx);
-        theme.apply_config(&config);
-        if config.highlight.is_none() {
-            // A theme that names no colours for code would keep those of the previous one.
-            theme.highlight_theme = crate::ui::syntax_provider::code_colors(config.mode);
+        // It may follow the accent. A theme being tried on is not worth a new icon.
+        #[cfg(windows)]
+        if self.theme_preview_before.is_none() {
+            crate::app_icon::wear(&self.state.settings, cx);
         }
-        // X11 compositors (e.g. Muffin on Linux Mint/Cinnamon) have no native
-        // backdrop blur API, so switching the live Vulkan swapchain to Inherit
-        // alpha only exposes raw transparency and driver compositing glitches.
-        let x11_opaque_only = cfg!(target_os = "linux")
-            && std::env::var_os("WAYLAND_DISPLAY").is_none()
-            && !std::env::var("ATLAS_X11_TRANSPARENCY")
-                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        // Solid themes may still use a translucent canvas (e.g. Atlas Ember's
-        // sidebar/preview): blur the desktop behind it, keep the cards opaque.
-        let needs_translucent_solid = !x11_opaque_only
-            && !wants_backdrop
-            && Theme::global(cx).colors.background.alpha < 0.999;
-        // Apply the final OS backdrop in a single call (never Opaque -> Blurred)
-        // so DWM composition does not flash on startup or theme reload.
-        window.set_background_appearance(
-            if !x11_opaque_only && (wants_backdrop || needs_translucent_solid) {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Opaque
-            },
-        );
-        if x11_opaque_only {
-            Theme::global_mut(cx).colors.background.alpha = 1.0;
-        }
-        if needs_translucent_solid {
-            apply_translucent_solid_material(
-                &mut Theme::global_mut(cx).colors,
-                self.state.settings.glass_opacity,
-                // Only the canvas behind the sidebar lets the desktop through.
-                is_default_pair(&resolved_name),
-            );
-        }
-        if wants_backdrop {
-            apply_frosted_material(
-                &mut Theme::global_mut(cx).colors,
-                config.mode,
-                if x11_opaque_only {
-                    1.0
-                } else {
-                    self.state.settings.glass_opacity
-                },
-            );
-            if x11_opaque_only {
-                Theme::global_mut(cx).colors.background.alpha = 1.0;
-            }
-        }
-        if let Some(accent) = self
-            .state
-            .settings
-            .accent_override
-            .as_deref()
-            .and_then(|hex| <gpui::Hsla as gpui_component::Colorize>::parse_hex(hex).ok())
-        {
-            apply_accent_override(&mut Theme::global_mut(cx).colors, config.mode, accent);
-        }
-        // Re-apply zoom so Root's per-frame set_rem_size(theme.font_size) picks up
-        // the user's scale instead of the theme default (px(16.)).
-        Theme::global_mut(cx).font_size = gpui::px(16.0 * self.state.settings.global_zoom);
-        // Always show scrollbar on hover (not only while scrolling) and boost thumb
-        // opacity so it's actually visible against glass backgrounds.
-        {
-            let t = Theme::global_mut(cx);
-            t.scrollbar_show = ScrollbarShow::Hover;
-            // The text caret follows the foreground: it must read on every theme
-            // (the default falls back to the accent, which can vanish on a tinted row).
-            t.caret = t.foreground;
-            t.scrollbar = gpui::transparent_black();
-            t.scrollbar_thumb.alpha = 0.45;
-            t.scrollbar_thumb_hover.alpha = 0.75;
-        }
-        // The window's own frame, shadow and acrylic follow the theme, not Windows' setting.
-        // Elsewhere an override would come back as "the system's appearance".
-        if cfg!(windows) {
-            cx.set_window_appearance(Some(if cx.theme().mode.is_dark() {
-                gpui::WindowAppearance::Dark
-            } else {
-                gpui::WindowAppearance::Light
-            }));
-        }
-        window.refresh();
     }
 }
 
@@ -471,6 +527,51 @@ mod gpui_ce_tests {
             ),
             Some("Atlas Graphite Glass")
         );
+    }
+
+    #[test]
+    fn a_short_list_of_themes_shows_each_family_once() {
+        let names = [
+            "Atlas Nord",
+            "Atlas Nord Glass",
+            "Atlas Day",
+            "Atlas Night",
+            "Atlas Rosé",
+            "Atlas Rosé Glass",
+            "Atlas Rosé Pine",
+            "Mine Glass",
+            "Default Dark",
+            "Atlas Windows",
+            "Atlas Windows Glass",
+        ];
+        let families = super::theme_families(&names, true);
+        let shown = [
+            "Atlas Night",
+            "Atlas Rosé Pine",
+            "Atlas Windows Glass",
+            "Atlas Nord",
+            "Mine Glass",
+        ];
+        assert_eq!(families, shown);
+        let families = super::theme_families(&names, false);
+        assert_eq!(families[0], "Atlas Day");
+        // The dark half of this pair is a Glass theme: it hides behind the light one here.
+        assert!(families.contains(&"Atlas Windows") && !families.contains(&"Atlas Windows Glass"));
+    }
+
+    #[test]
+    fn choosing_the_other_half_of_a_pair_pins_the_appearance() {
+        use super::{pinned_appearance, Appearance};
+        assert_eq!(pinned_appearance("Atlas Night", true), None);
+        assert_eq!(
+            pinned_appearance("Atlas Night", false),
+            Some(Appearance::Dark)
+        );
+        assert_eq!(
+            pinned_appearance("Atlas Day", true),
+            Some(Appearance::Light)
+        );
+        assert_eq!(pinned_appearance("Atlas Nord", false), None);
     }
 
     #[test]
@@ -837,6 +938,7 @@ mod gpui_ce_tests {
                     < 1.0
             );
             assert!((colors.sidebar_primary.hue.into_positive_degrees() - orange_hue).abs() < 1.0);
+            assert!((colors.button_primary.hue.into_positive_degrees() - orange_hue).abs() < 1.0);
             assert!((colors.list_active.hue.into_positive_degrees() - orange_hue).abs() < 1.0);
             assert!((colors.table_active.hue.into_positive_degrees() - orange_hue).abs() < 1.0);
             assert!((colors.selection.hue.into_positive_degrees() - orange_hue).abs() < 1.0);

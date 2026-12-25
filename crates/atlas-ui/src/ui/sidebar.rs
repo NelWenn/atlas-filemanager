@@ -534,8 +534,14 @@ impl Render for SidebarPanel {
 /// First row of the sidebar: the name of the app, as at the head of any window of the system,
 /// then its buttons. Whatever holds no button still drags the window. `shown` is how far the
 /// sidebar is out.
-pub(crate) fn top_zone(shown: f32, state: &AtlasApp, cx: &Context<AtlasApp>) -> impl IntoElement {
+pub(crate) fn top_zone(
+    shown: f32,
+    state: &AtlasApp,
+    window: &mut Window,
+    cx: &mut Context<AtlasApp>,
+) -> impl IntoElement {
     let app = cx.entity();
+    let logo = crate::app_icon::logo(&state.state.settings, 18.0, window, cx);
     let button = |id: &'static str, glyph, label: &'static str, command: &'static str, action| {
         let shortcut = state.command_shortcut_keystroke(command);
         let app = app.clone();
@@ -567,11 +573,7 @@ pub(crate) fn top_zone(shown: f32, state: &AtlasApp, cx: &Context<AtlasApp>) -> 
                 .min_w(px(0.0))
                 .pl(rem_px(10.0))
                 .gap(rem_px(8.0))
-                .child(
-                    gpui::img("icons/atlas-app-icon.png")
-                        .flex_none()
-                        .size(rem_px(18.0)),
-                )
+                .child(logo)
                 .child(div().truncate().text_size(rem_px(ROW_TEXT)).child("Atlas")),
         )
         .child(button(

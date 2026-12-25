@@ -9,8 +9,9 @@
 //!   Newer Windows 11 builds can launch File Explorer for Win+E directly
 //!   without consulting the CLSID's shell verbs, so the override alone no
 //!   longer catches the shortcut there.
-mod win_e_helper;
+pub(crate) mod win_e_helper;
 
+use crate::{command_line, shortcut};
 use std::{
     ffi::OsStr,
     io,
@@ -25,6 +26,13 @@ use windows_sys::Win32::{
 };
 
 const RESTORE_WIN_E_ARG: &str = "--atlas-restore-win-e";
+pub(crate) const DEFAULT_ARG: &str = "--atlas-default";
+/// What `--atlas-default` says of a failure: its exit code is the place in this list, from 2.
+pub(crate) const DEFAULT_ERRORS: [io::ErrorKind; 3] = [
+    io::ErrorKind::PermissionDenied,
+    io::ErrorKind::AlreadyExists,
+    io::ErrorKind::TimedOut,
+];
 const TARGET: &str =
     r"Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command";
 const BACKUP: &str = r"Software\Atlas\Integration\WinE";
@@ -33,6 +41,10 @@ const TARGET_OPEN: &str =
 const BACKUP_OPEN: &str = r"Software\Atlas\Integration\WinEOpen";
 const FOLDER_TARGET: &str = r"Software\Classes\Directory\shell\open\command";
 const FOLDER_BACKUP: &str = r"Software\Atlas\Integration\FolderOpen";
+/// Its default value is the verb of a double click. Windows says "none" there, which leaves
+/// folders to the Explorer whatever `open` is, so it has to name `open`.
+const FOLDER_VERB: &str = r"Software\Classes\Directory\shell";
+const FOLDER_VERB_BACKUP: &str = r"Software\Atlas\Integration\FolderVerb";
 const DELEGATE: &str = "DelegateExecute";
 /// Records which executable the unpackaged Win+E helper shortcut runs.
 const HELPER_BACKUP: &str = r"Software\Atlas\Integration\WinEHelper";
@@ -43,14 +55,14 @@ const STARTUP_APPROVED_FOLDER: &str =
 
 /// Tell Windows Explorer to flush its cached shell-verb table immediately so
 /// Win+E and folder-open overrides take effect without restarting explorer.exe.
-fn notify_shell_assoc_changed() {
+pub(crate) fn notify_shell_assoc_changed() {
     use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null());
     }
 }
 
-struct Key(HKEY);
+pub(crate) struct Key(HKEY);
 impl Drop for Key {
     fn drop(&mut self) {
         unsafe {
@@ -59,12 +71,12 @@ impl Drop for Key {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Value {
+pub(crate) struct Value {
     kind: u32,
     bytes: Vec<u8>,
 }
 impl Value {
-    fn text(text: &str) -> Self {
+    pub(crate) fn text(text: &str) -> Self {
         Self {
             kind: REG_SZ,
             bytes: text
@@ -74,6 +86,20 @@ impl Value {
                 .collect(),
         }
     }
+    pub(crate) fn number(number: u32) -> Self {
+        Self {
+            kind: REG_DWORD,
+            bytes: number.to_le_bytes().to_vec(),
+        }
+    }
+    pub(crate) fn as_text(&self) -> String {
+        let units = self
+            .bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|&unit| unit != 0);
+        String::from_utf16_lossy(&units.collect::<Vec<_>>())
+    }
 }
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
@@ -81,7 +107,7 @@ fn wide(text: &str) -> Vec<u16> {
 fn wide_os(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain(Some(0)).collect()
 }
-fn check(code: u32) -> io::Result<()> {
+pub(crate) fn check(code: u32) -> io::Result<()> {
     if code == ERROR_SUCCESS {
         Ok(())
     } else {
@@ -89,13 +115,16 @@ fn check(code: u32) -> io::Result<()> {
     }
 }
 impl Key {
-    fn open(path: &str, create: bool) -> io::Result<Option<Self>> {
+    pub(crate) fn open(path: &str, create: bool) -> io::Result<Option<Self>> {
+        Self::open_in(HKEY_CURRENT_USER, path, create)
+    }
+    pub(crate) fn open_in(root: HKEY, path: &str, create: bool) -> io::Result<Option<Self>> {
         let mut key = 0;
         let name = wide(path);
         let code = unsafe {
             if create {
                 RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
+                    root,
                     name.as_ptr(),
                     0,
                     null(),
@@ -106,7 +135,7 @@ impl Key {
                     null_mut(),
                 )
             } else {
-                RegOpenKeyExW(HKEY_CURRENT_USER, name.as_ptr(), 0, KEY_READ, &mut key)
+                RegOpenKeyExW(root, name.as_ptr(), 0, KEY_READ, &mut key)
             }
         };
         if code == ERROR_FILE_NOT_FOUND {
@@ -115,7 +144,32 @@ impl Key {
         check(code)?;
         Ok(Some(Self(key)))
     }
-    fn get(&self, name: &str) -> io::Result<Option<Value>> {
+    pub(crate) fn raw(&self) -> HKEY {
+        self.0
+    }
+    /// Without values and without keys under it; `false` when it cannot be told.
+    fn is_empty(&self) -> bool {
+        let (mut keys, mut values) = (0, 0);
+        // SAFETY: the two counters outlive the call; null asks for nothing.
+        let code = unsafe {
+            RegQueryInfoKeyW(
+                self.0,
+                null_mut(),
+                null_mut(),
+                null(),
+                &mut keys,
+                null_mut(),
+                null_mut(),
+                &mut values,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        code == ERROR_SUCCESS && keys == 0 && values == 0
+    }
+    pub(crate) fn get(&self, name: &str) -> io::Result<Option<Value>> {
         let name = wide(name);
         let (mut kind, mut size) = (0, 0);
         let code = unsafe {
@@ -152,7 +206,7 @@ impl Key {
         bytes.truncate(size as usize);
         Ok(Some(Value { kind, bytes }))
     }
-    fn set(&self, name: &str, value: Option<&Value>) -> io::Result<()> {
+    pub(crate) fn set(&self, name: &str, value: Option<&Value>) -> io::Result<()> {
         let name = wide(name);
         let code = unsafe {
             match value {
@@ -174,27 +228,28 @@ impl Key {
         }
     }
 }
-fn command_with_args(executable: &Path, args: Option<&str>) -> io::Result<Value> {
+pub(crate) fn command_with_args(executable: &Path, args: Option<&str>) -> io::Result<Value> {
     let text = executable.to_str().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "Executable path is not Unicode",
         )
     })?;
-    if text.contains('"') || !executable.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid executable path",
-        ));
-    }
-    Ok(match args {
-        Some(args) => Value::text(&format!("\"{text}\" {args}")),
-        None => Value::text(&format!("\"{text}\"")),
-    })
+    command_line::write(text, args.unwrap_or_default())
+        .filter(|_| executable.is_absolute())
+        .map(|command| Value::text(&command))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid executable path"))
 }
 #[cfg(test)]
 fn command(executable: &Path) -> io::Result<Value> {
     command_with_args(executable, None)
+}
+/// Whether a recorded command, or a recorded path, starts `executable`.
+pub(crate) fn starts(command: Option<&Value>, executable: &Path) -> bool {
+    command.is_some_and(|command| {
+        command_line::program(&command.as_text())
+            .is_some_and(|program| same_path(Path::new(program), executable))
+    })
 }
 fn save_original(backup: &Key, name: &str, original: Option<&Value>) -> io::Result<()> {
     // One binary value preserves both the native registry type and raw bytes.
@@ -315,39 +370,9 @@ pub fn set_win_e_enabled(enabled: bool) -> io::Result<()> {
 /// uses under `StartupApproved\StartupFolder`).
 const HELPER_SHORTCUT: &str = "Atlas Win+E.lnk";
 
-/// Initializes COM on the current thread for the shortcut calls below and
-/// balances it on drop. A thread already in another apartment keeps it.
-struct ComScope(bool);
-impl ComScope {
-    fn new() -> Self {
-        use windows::Win32::System::Com::{
-            CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-        };
-        Self(
-            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
-                .is_ok(),
-        )
-    }
-}
-impl Drop for ComScope {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { windows::Win32::System::Com::CoUninitialize() };
-        }
-    }
-}
-
 fn helper_shortcut_path() -> io::Result<std::path::PathBuf> {
-    use windows::Win32::{
-        System::Com::CoTaskMemFree,
-        UI::Shell::{FOLDERID_Startup, SHGetKnownFolderPath, KF_FLAG_DEFAULT},
-    };
-    let folder = unsafe { SHGetKnownFolderPath(&FOLDERID_Startup, KF_FLAG_DEFAULT, None) }
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    let text = unsafe { folder.to_string() };
-    unsafe { CoTaskMemFree(Some(folder.0 as _)) };
-    let text = text.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    Ok(Path::new(&text).join(HELPER_SHORTCUT))
+    use windows::Win32::UI::Shell::FOLDERID_Startup;
+    Ok(shortcut::known_folder(&FOLDERID_Startup)?.join(HELPER_SHORTCUT))
 }
 
 /// What is at the helper shortcut's path.
@@ -362,42 +387,15 @@ enum HelperShortcut {
     Foreign,
 }
 
-fn read_helper_shortcut(shortcut: &Path) -> HelperShortcut {
-    use windows::{
-        core::{Interface, HSTRING},
-        Win32::{
-            System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ},
-            UI::Shell::{IShellLinkW, ShellLink},
-        },
-    };
-    if !shortcut.exists() {
+fn read_helper_shortcut(path: &Path) -> HelperShortcut {
+    if !path.exists() {
         return HelperShortcut::Missing;
     }
-    let _com = ComScope::new();
-    let read = (|| -> windows::core::Result<(String, String)> {
-        unsafe {
-            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            link.cast::<IPersistFile>()?
-                .Load(&HSTRING::from(shortcut.as_os_str()), STGM_READ)?;
-            let mut path = vec![0u16; 32_768];
-            link.GetPath(&mut path, std::ptr::null_mut(), 0)?;
-            let mut args = vec![0u16; 32_768];
-            link.GetArguments(&mut args)?;
-            let text = |buffer: &[u16]| {
-                let len = buffer
-                    .iter()
-                    .position(|&unit| unit == 0)
-                    .unwrap_or(buffer.len());
-                String::from_utf16_lossy(&buffer[..len])
-            };
-            Ok((text(&path), text(&args)))
-        }
-    })();
-    match read {
-        Ok((path, args))
-            if args.trim() == win_e_helper::HELPER_ARG && launches_atlas(Path::new(&path)) =>
+    match shortcut::read(path) {
+        Some((target, args))
+            if args.trim() == win_e_helper::HELPER_ARG && launches_atlas(&target) =>
         {
-            HelperShortcut::Atlas(std::path::PathBuf::from(path))
+            HelperShortcut::Atlas(target)
         }
         _ => HelperShortcut::Foreign,
     }
@@ -413,7 +411,7 @@ fn launches_atlas(target: &Path) -> bool {
 
 /// Paths as Windows compares them (case-insensitive, resolving 8.3 short names
 /// such as `RUNNER~1` vs `runneradmin` when the files exist on disk).
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     if a.as_os_str().to_string_lossy().to_lowercase()
         == b.as_os_str().to_string_lossy().to_lowercase()
     {
@@ -460,32 +458,17 @@ fn check_unpackaged_helper_allowed() -> io::Result<()> {
 /// Create (or replace an Atlas) Startup-folder shortcut that runs
 /// `"<atlas.exe>" --atlas-win-e-helper` at sign-in. Never overwrites a file
 /// with the same name that Atlas did not create.
-fn write_helper_shortcut(shortcut: &Path, executable: &Path) -> io::Result<()> {
-    use windows::{
-        core::{Interface, HSTRING},
-        Win32::{
-            System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER},
-            UI::Shell::{IShellLinkW, ShellLink},
-        },
-    };
-    if read_helper_shortcut(shortcut) == HelperShortcut::Foreign {
+fn write_helper_shortcut(path: &Path, executable: &Path) -> io::Result<()> {
+    if read_helper_shortcut(path) == HelperShortcut::Foreign {
         return Err(foreign_shortcut_error());
     }
-    let _com = ComScope::new();
-    let result = (|| -> windows::core::Result<()> {
-        unsafe {
-            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            link.SetPath(&HSTRING::from(executable.as_os_str()))?;
-            link.SetArguments(&HSTRING::from(win_e_helper::HELPER_ARG))?;
-            if let Some(parent) = executable.parent() {
-                link.SetWorkingDirectory(&HSTRING::from(parent.as_os_str()))?;
-            }
-            link.SetDescription(&HSTRING::from("Atlas Win+E shortcut helper"))?;
-            link.cast::<IPersistFile>()?
-                .Save(&HSTRING::from(shortcut.as_os_str()), true)
-        }
-    })();
-    result.map_err(|error| io::Error::other(error.to_string()))
+    shortcut::write(
+        path,
+        executable,
+        win_e_helper::HELPER_ARG,
+        "Atlas Win+E shortcut helper",
+        executable,
+    )
 }
 
 /// Delete the helper shortcut if Atlas created it; a same-named file Atlas did
@@ -516,14 +499,7 @@ fn record_helper_executable(executable: Option<&Value>) -> io::Result<()> {
         Some(value) => Key::open(HELPER_BACKUP, true)?
             .expect("created registry key")
             .set("Executable", Some(value)),
-        None => check(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(HELPER_BACKUP).as_ptr()) })
-            .or_else(|error| {
-                if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
-                    Ok(())
-                } else {
-                    Err(error)
-                }
-            }),
+        None => remove_key(HELPER_BACKUP),
     }
 }
 
@@ -592,7 +568,9 @@ fn enable_unpackaged_helper(executable: &Path) -> io::Result<()> {
 fn start_own_helper(executable: &Path, wait: bool) -> io::Result<()> {
     let hwnd = win_e_helper::find_helper_window();
     if hwnd != 0 {
-        if win_e_helper::helper_executable(hwnd).as_deref() == Some(executable) {
+        if win_e_helper::helper_executable(hwnd)
+            .is_some_and(|helper| same_path(&helper, executable))
+        {
             return Ok(());
         }
         win_e_helper::stop_helper_process()?;
@@ -618,7 +596,10 @@ fn wait_for_own_helper(executable: &Path) -> bool {
     let deadline = std::time::Instant::now() + win_e_helper::HELPER_SYNC_TIMEOUT;
     loop {
         let hwnd = win_e_helper::find_helper_window();
-        if hwnd != 0 && win_e_helper::helper_executable(hwnd).as_deref() == Some(executable) {
+        if hwnd != 0
+            && win_e_helper::helper_executable(hwnd)
+                .is_some_and(|helper| same_path(&helper, executable))
+        {
             return true;
         }
         if std::time::Instant::now() >= deadline {
@@ -626,17 +607,6 @@ fn wait_for_own_helper(executable: &Path) -> bool {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-}
-
-#[cfg(test)]
-fn value_text(value: &Value) -> Option<String> {
-    let units: Vec<u16> = value
-        .bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .take_while(|&unit| unit != 0)
-        .collect();
-    String::from_utf16(&units).ok()
 }
 
 /// Remove the unpackaged helper's record, then its Startup shortcut. Turning
@@ -663,7 +633,7 @@ fn unregister_unpackaged_helper() -> io::Result<()> {
 fn ensure_unpackaged_helper(executable: &Path, backup: &Key) -> io::Result<()> {
     // An elevated Atlas (or one that cannot tell) leaves the helper alone.
     if win_e_helper::running_elevated_split_token().unwrap_or(true)
-        || backup.get("AtlasCommand")? != Some(command_with_args(executable, None)?)
+        || !starts(backup.get("AtlasCommand")?.as_ref(), executable)
         || unpackaged_helper_disabled_by_user()?
     {
         return Ok(());
@@ -691,7 +661,7 @@ fn ensure_unpackaged_helper(executable: &Path, backup: &Key) -> io::Result<()> {
                 return Err(error);
             }
         }
-        (Some(recorded), _) if recorded != mine => return Ok(()),
+        (Some(recorded), _) if !starts(Some(&recorded), executable) => return Ok(()),
         (Some(_), HelperShortcut::Atlas(target)) if same_path(&target, executable) => {}
         // The user deleted the shortcut (or it now points elsewhere).
         (Some(_), _) => return Ok(()),
@@ -710,15 +680,97 @@ fn unpackaged_helper_wanted() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let mine = command_with_args(&exe, None);
     owned(&target, &backup).unwrap_or(false)
-        && matches!((backup.get("AtlasCommand"), mine), (Ok(Some(owner)), Ok(mine)) if owner == mine)
+        && starts(backup.get("AtlasCommand").unwrap_or(None).as_ref(), &exe)
         // The installer also starts the helper after an update; it must not
         // bring back a helper the user disabled or whose shortcut they deleted.
         && !unpackaged_helper_disabled_by_user().unwrap_or(true)
         && helper_shortcut_path().is_ok_and(|shortcut| {
             matches!(read_helper_shortcut(&shortcut), HelperShortcut::Atlas(target) if same_path(&target, &exe))
         })
+}
+
+/// Stops the Win+E helper that runs from `folder`, so that its files can be replaced, and
+/// leaves Win+E on. `atlas.exe --atlas-win-e-helper` starts it again.
+pub(crate) fn stop_win_e_helper(folder: &Path) -> io::Result<()> {
+    let hwnd = win_e_helper::find_helper_window();
+    let ours = hwnd != 0
+        && win_e_helper::helper_executable(hwnd)
+            .is_some_and(|helper| helper.parent().is_some_and(|it| same_path(it, folder)));
+    if ours {
+        win_e_helper::stop_helper_process()?;
+    }
+    Ok(())
+}
+
+/// True when folders open the Atlas at `executable`, not another copy of it.
+pub(crate) fn opens_folders(executable: &Path) -> bool {
+    let backup = Key::open(FOLDER_BACKUP, false).ok().flatten();
+    let command = backup.and_then(|backup| backup.get("AtlasCommand").ok()?);
+    default_folder_handler_enabled().unwrap_or(false) && starts(command.as_ref(), executable)
+}
+
+/// Folders and Win+E, both or none.
+fn set_default(on: bool) -> io::Result<()> {
+    if on {
+        let before = win_e_enabled()?;
+        // Win+E first: it is the one that Windows' startup settings can refuse.
+        set_win_e_enabled(true)?;
+        return set_default_folder_handler_enabled(true).inspect_err(|_| {
+            if !before {
+                let _ = set_win_e_enabled(false);
+            }
+        });
+    }
+    // Another program took over since: Atlas is not the default any more, as asked.
+    let off = |result: io::Result<()>| match result {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    };
+    let win_e = off(set_win_e_enabled(false));
+    win_e.and(off(set_default_folder_handler_enabled(false)))
+}
+
+/// Gives back everything the Atlas at `executable` changed here, from any process. What another
+/// copy of Atlas or another program has now stays theirs.
+pub(crate) fn restore_all(executable: &Path) -> io::Result<()> {
+    let mut result = Ok(());
+    for (target, backup) in [
+        (TARGET, BACKUP),
+        (TARGET_OPEN, BACKUP_OPEN),
+        (FOLDER_TARGET, FOLDER_BACKUP),
+    ] {
+        let command = match Key::open(backup, false)? {
+            Some(key) => key.get("AtlasCommand")?,
+            None => None,
+        };
+        if !starts(command.as_ref(), executable) {
+            continue;
+        }
+        let restored = if target == FOLDER_TARGET {
+            set_folder_open(executable, false)
+        } else {
+            set_enabled_at(target, backup, executable, None, false)
+        };
+        result = result.and(match restored {
+            // The command is another program's now: what was there before us serves nobody.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => remove_key(backup),
+            restored => restored,
+        });
+    }
+    if starts(recorded_helper_executable()?.as_ref(), executable) {
+        result = result.and(unregister_unpackaged_helper());
+    }
+    // A helper turned off in the startup apps would stay off for a later installation, also when
+    // Win+E was turned off since.
+    let gone = helper_shortcut_path().is_ok_and(|shortcut| !shortcut.exists());
+    if gone && Key::open(STARTUP_APPROVED_FOLDER, false)?.is_some() {
+        if let Some(approved) = Key::open(STARTUP_APPROVED_FOLDER, true)? {
+            result = result.and(approved.set(HELPER_SHORTCUT, None));
+        }
+    }
+    notify_shell_assoc_changed();
+    result
 }
 
 /// True when unpackaged Atlas currently owns `HKCU\Software\Classes\Directory\shell\open\command`
@@ -734,7 +786,51 @@ pub fn default_folder_handler_enabled() -> io::Result<bool> {
     ) else {
         return Ok(false);
     };
-    owned(&target, &backup)
+    let verb = Key::open(FOLDER_VERB, false)?.map(|key| key.get(""));
+    let named = verb.transpose()?.flatten() == Some(Value::text("open"));
+    Ok(named && owned(&target, &backup)?)
+}
+
+/// The command of folders, then the verb that makes a double click use it; the same backwards.
+fn set_folder_open(executable: &Path, enabled: bool) -> io::Result<()> {
+    let command = |on| set_enabled_at(FOLDER_TARGET, FOLDER_BACKUP, executable, Some("\"%1\""), on);
+    match command(enabled) {
+        // The verb serves the program that took the command over.
+        Err(error) if !enabled && error.kind() == io::ErrorKind::AlreadyExists => {
+            remove_key(FOLDER_VERB_BACKUP)?;
+            Err(error)
+        }
+        Err(error) => Err(error),
+        Ok(()) => set_verb_at(FOLDER_VERB, FOLDER_VERB_BACKUP, enabled).inspect_err(|_| {
+            if enabled {
+                let _ = command(false);
+            }
+        }),
+    }
+}
+
+fn set_verb_at(target_path: &str, backup_path: &str, enabled: bool) -> io::Result<()> {
+    let ours = Some(Value::text("open"));
+    if !enabled && Key::open(backup_path, false)?.is_none() {
+        return Ok(());
+    }
+    let target = Key::open(target_path, true)?.ok_or(io::ErrorKind::NotFound)?;
+    let now = target.get("")?;
+    if enabled {
+        if now != ours {
+            let backup = Key::open(backup_path, true)?.ok_or(io::ErrorKind::NotFound)?;
+            save_original(&backup, "Verb", now.as_ref())?;
+            target.set("", ours.as_ref())?;
+        }
+        return Ok(());
+    }
+    if now == ours {
+        let backup = Key::open(backup_path, false)?.ok_or(io::ErrorKind::NotFound)?;
+        target.set("", original(&backup, "Verb")?.as_ref())?;
+    }
+    drop(target);
+    remove_empty_keys(target_path);
+    remove_key(backup_path)
 }
 
 /// Toggle unpackaged per-user `Directory\shell\open\command` integration so
@@ -748,13 +844,7 @@ pub fn set_default_folder_handler_enabled(enabled: bool) -> io::Result<()> {
             "Default folder replacement is unavailable in the Microsoft Store package",
         ));
     }
-    set_enabled_at(
-        FOLDER_TARGET,
-        FOLDER_BACKUP,
-        &std::env::current_exe()?,
-        Some("\"%1\""),
-        enabled,
-    )?;
+    set_folder_open(&std::env::current_exe()?, enabled)?;
     notify_shell_assoc_changed();
     Ok(())
 }
@@ -762,6 +852,8 @@ pub fn set_default_folder_handler_enabled(enabled: bool) -> io::Result<()> {
 /// Must run before GUI/logging initialization in `atlas.exe`.
 /// Handles:
 /// - `--atlas-win-e-helper`: Win+E shortcut listener (packaged and unpackaged).
+/// - `--atlas-default on|off`: folders and Win+E, asked by the installer of the installed copy,
+///   because everything here registers the running executable.
 /// - `--atlas-restore-win-e`: unpackaged Inno uninstall cleanup that restores
 ///   the original Win+E and Directory-open registry commands if Atlas owns them.
 pub fn try_run_helper() -> bool {
@@ -774,6 +866,17 @@ pub fn try_run_helper() -> bool {
         win_e_helper::run_helper(from_session);
         return true;
     }
+    if let [flag, on] = args.as_slice() {
+        if flag == DEFAULT_ARG {
+            std::process::exit(match set_default(on == "on") {
+                Ok(()) => 0,
+                Err(error) => {
+                    let known = DEFAULT_ERRORS.iter().position(|kind| *kind == error.kind());
+                    known.map_or(1, |at| at as i32 + 2)
+                }
+            });
+        }
+    }
     if args.iter().any(|arg| arg == RESTORE_WIN_E_ARG) {
         if !is_packaged() {
             // Same order as turning Win+E off: shell commands, then record and
@@ -781,7 +884,7 @@ pub fn try_run_helper() -> bool {
             if let Ok(exe) = std::env::current_exe() {
                 let _ = set_enabled_at(TARGET, BACKUP, &exe, None, false);
                 let _ = set_enabled_at(TARGET_OPEN, BACKUP_OPEN, &exe, None, false);
-                let _ = set_enabled_at(FOLDER_TARGET, FOLDER_BACKUP, &exe, Some("\"%1\""), false);
+                let _ = set_folder_open(&exe, false);
                 notify_shell_assoc_changed();
             }
             let _ = unregister_unpackaged_helper();
@@ -802,6 +905,28 @@ pub fn is_packaged() -> bool {
         GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) == ERROR_INSUFFICIENT_BUFFER
     }
 }
+/// Deletes `path` if it is empty, then the keys above it that are empty in turn: an `open` key
+/// without a command would stand in front of the one Windows has for everybody.
+pub(crate) fn remove_empty_keys(path: &str) {
+    let mut path = path;
+    while Key::open(path, false).is_ok_and(|key| key.is_some_and(|key| key.is_empty())) {
+        // SAFETY: the name ends with a zero and outlives the call.
+        let code = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide(path).as_ptr()) };
+        let Some((parent, _)) = path.rsplit_once('\\').filter(|_| code == ERROR_SUCCESS) else {
+            break;
+        };
+        path = parent;
+    }
+}
+/// Deletes a key and what is under it; nothing to delete is a success.
+pub(crate) fn remove_key(path: &str) -> io::Result<()> {
+    // SAFETY: the name ends with a zero and outlives the call.
+    let code = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(path).as_ptr()) };
+    if code == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    check(code)
+}
 fn set_enabled_at(
     target_path: &str,
     backup_path: &str,
@@ -813,10 +938,15 @@ fn set_enabled_at(
     let Some(backup) = backup else {
         return Ok(());
     };
-    let target = Key::open(target_path, true)?.expect("created registry key");
     let existing_owner = backup.get("AtlasCommand")?.is_some();
+    if !enabled && !existing_owner {
+        return Ok(());
+    }
+    let target = Key::open(target_path, true)?.expect("created registry key");
     let is_owner = existing_owner && owned(&target, &backup)?;
-    if !enabled && existing_owner && !is_owner {
+    if !enabled && !is_owner {
+        drop(target);
+        remove_empty_keys(target_path);
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "Shell command was changed by another application; its command was preserved",
@@ -840,9 +970,12 @@ fn set_enabled_at(
             target.set("", old_command.as_ref())?;
             target.set(DELEGATE, old_delegate.as_ref())?;
             backup.set("AtlasCommand", old_owner.as_ref())?;
+            // An antivirus can refuse the command and let the key be made.
+            drop(target);
+            remove_empty_keys(target_path);
             return Err(error);
         }
-    } else if existing_owner {
+    } else {
         let old_command = original(&backup, "Command")?;
         let old_delegate = original(&backup, "Delegate")?;
         let installed = target.get("")?;
@@ -853,13 +986,10 @@ fn set_enabled_at(
         }
         // Close the target handle before optionally removing the empty key so
         // an empty HKCU\...\command key does not shadow HKLM defaults.
-        let remove_empty_target = old_command.is_none() && old_delegate.is_none();
         drop(target);
-        if remove_empty_target {
-            let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide(target_path).as_ptr()) };
-        }
+        remove_empty_keys(target_path);
         // Only remove our private backup after both original values are restored.
-        check(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(backup_path).as_ptr()) })?;
+        remove_key(backup_path)?;
     }
     Ok(())
 }
@@ -963,13 +1093,10 @@ mod tests {
     }
 
     #[test]
-    fn recorded_helper_executable_round_trips_through_value_text() {
+    fn recorded_helper_executable_round_trips() {
         let exe = Path::new(r"C:\Atlas Test\atlas.exe");
         let value = executable_value(exe).unwrap();
-        assert_eq!(
-            value_text(&value).as_deref(),
-            Some(r"C:\Atlas Test\atlas.exe")
-        );
+        assert_eq!(value.as_text(), r"C:\Atlas Test\atlas.exe");
     }
 
     #[test]
@@ -1053,5 +1180,36 @@ mod tests {
         set_enabled_at(&target_path, &backup_path, exe, Some("\"%1\""), false).unwrap();
         assert!(Key::open(&target_path, false).unwrap().is_none());
         assert!(Key::open(&backup_path, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_verb_of_folders_comes_back_as_it_was() {
+        let root = format!(r"Software\Atlas\Tests\Verb-{}", std::process::id());
+        let (shell, backup) = (format!(r"{root}\shell"), format!(r"{root}\backup"));
+        let verb = || {
+            let key = Key::open(&shell, false).unwrap();
+            key.and_then(|key| key.get("").unwrap())
+        };
+        let (open, other) = (Value::text("open"), Value::text("openinfiles"));
+        // Nothing there, as in Windows; twice, as a person can.
+        set_verb_at(&shell, &backup, true).unwrap();
+        set_verb_at(&shell, &backup, true).unwrap();
+        assert_eq!(verb(), Some(open.clone()));
+        set_verb_at(&shell, &backup, false).unwrap();
+        assert!(Key::open(&shell, false).unwrap().is_none());
+        assert!(Key::open(&backup, false).unwrap().is_none());
+        // Another program's verb comes back, and stays when it took the place again.
+        let shell_key = Key::open(&shell, true).unwrap().unwrap();
+        shell_key.set("", Some(&other)).unwrap();
+        set_verb_at(&shell, &backup, true).unwrap();
+        assert_eq!(verb(), Some(open));
+        set_verb_at(&shell, &backup, false).unwrap();
+        assert_eq!(verb(), Some(other.clone()));
+        set_verb_at(&shell, &backup, true).unwrap();
+        shell_key.set("", Some(&other)).unwrap();
+        set_verb_at(&shell, &backup, false).unwrap();
+        assert_eq!(verb(), Some(other));
+        drop(shell_key);
+        remove_key(&root).unwrap();
     }
 }

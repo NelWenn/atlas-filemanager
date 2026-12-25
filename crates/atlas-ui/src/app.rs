@@ -417,6 +417,9 @@ pub struct App {
     /// Unpackaged Windows: double-clicking folders opens them in Atlas.
     #[cfg(windows)]
     pub(crate) default_folder_enabled: bool,
+    /// The right-click menu of folders in Windows offers Atlas.
+    #[cfg(windows)]
+    pub(crate) folder_menu_enabled: bool,
     /// User-facing order for Details metadata columns. Name stays fixed first.
     pub(crate) details_column_order: [DetailsColumn; 3],
     /// Active column-resize drag state (cleared on mouse-up).

@@ -49,6 +49,7 @@ pub mod palette;
 pub mod palette_host;
 pub(crate) mod pane_header;
 pub mod pane_panel;
+pub(crate) mod personalize;
 pub(crate) mod preview_content;
 pub(crate) mod preview_delay;
 pub(crate) mod preview_image;

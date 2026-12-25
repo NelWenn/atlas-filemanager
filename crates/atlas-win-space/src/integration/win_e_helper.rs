@@ -58,7 +58,7 @@ use windows_sys::Win32::{
     },
 };
 
-pub(super) const HELPER_ARG: &str = "--atlas-win-e-helper";
+pub(crate) const HELPER_ARG: &str = "--atlas-win-e-helper";
 /// Passed when Atlas explicitly spawns the helper for the current session so it
 /// does not race a momentarily stale `StartupTask::State()` right after enabling.
 pub(super) const SESSION_ARG: &str = "--atlas-win-e-session";
@@ -183,6 +183,11 @@ pub(super) fn helper_executable(hwnd: HWND) -> Option<std::path::PathBuf> {
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
     }
+    process_image(pid)
+}
+
+/// Full path of the program a process runs.
+pub(crate) fn process_image(pid: u32) -> Option<std::path::PathBuf> {
     if pid == 0 {
         return None;
     }
@@ -210,7 +215,7 @@ pub(super) fn helper_executable(hwnd: HWND) -> Option<std::path::PathBuf> {
 /// inherit administrator rights, and an unelevated Atlas could not close it.
 /// Accounts without a split token (UAC off) report `TokenElevationTypeDefault`.
 /// Errors when the token cannot be queried; callers then do not start a helper.
-pub(super) fn running_elevated_split_token() -> io::Result<bool> {
+pub(crate) fn running_elevated_split_token() -> io::Result<bool> {
     use windows_sys::Win32::{
         Security::{GetTokenInformation, TokenElevationType, TokenElevationTypeFull, TOKEN_QUERY},
         System::Threading::{GetCurrentProcess, OpenProcessToken},

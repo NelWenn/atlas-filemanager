@@ -2,12 +2,12 @@
 
 use crate::app::App;
 use crate::input::action::Action;
-use crate::ui::{kit, rem_px};
+use crate::ui::{kit, personalize};
 use gpui::prelude::*;
-use gpui::{div, AnyElement, Context, Div, Entity, FocusHandle, Focusable, Window};
+use gpui::{AnyElement, Context, Div, Entity, FocusHandle, Focusable, Window};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::InputState;
-use gpui_component::{ActiveTheme as _, Disableable as _};
+use gpui_component::Disableable as _;
 
 impl App {
     /// Ensure the rename input exists (seeded with the active profile name) and
@@ -63,21 +63,11 @@ impl App {
     ) -> AnyElement {
         let input = self.rename_profile_input(window, cx);
         // The round face the sidebar gives to a profile, following what is typed.
-        let initial = input.read(cx).value().chars().find(|c| c.is_alphanumeric());
-        let theme = cx.theme();
-        let color = self.profile_color();
-        let face = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(rem_px(40.0))
-            .rounded_full()
-            .bg(color.unwrap_or(theme.accent))
-            .text_color(color.map_or(theme.accent_foreground, |_| gpui::white()))
-            .text_size(rem_px(18.0))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .children(initial.map(|initial| initial.to_uppercase().to_string()));
+        let index = self.renaming_profile_idx;
+        let (_, color, picture) =
+            self.profile_face(index.unwrap_or(self.state.profiles.active_idx));
+        let name = input.read(cx).value();
+        let face = personalize::avatar(&name, color, picture, 40.0, window, cx);
         let title = rust_i18n::t!("profile_rename_title").to_string();
         self.rename_dialog(
             kit::dialog_header(face, title, "", cx),

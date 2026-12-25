@@ -375,7 +375,8 @@ impl App {
         // user is in another field of the sheet, leave them there.
         let own = ui.drill.as_ref().and_then(|drill| drill.input.as_ref());
         let hex = ui.color.as_ref().map(|color| &color.input);
-        let handles = [own, Some(&search), hex]
+        let name = ui.name_input();
+        let handles = [own, Some(&search), hex, name]
             .map(|input| input.map(|input| input.read(cx).focus_handle(cx)));
         let focused = handles
             .iter()

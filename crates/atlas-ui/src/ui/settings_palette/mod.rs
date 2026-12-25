@@ -9,16 +9,18 @@ pub(crate) use render::{
     accent_if, centred, footer, line, push_button, ring, scroll_page, section, window_art,
 };
 
-use crate::app::theme::paired_theme;
+use crate::app::theme::has_two_looks;
 use crate::app::App;
+use crate::app_icon;
 use crate::input::action::Action;
 use crate::ui::icons::AtlasIcon;
 use crate::ui::kit::hue;
 use crate::ui::palette::ShortcutCommand;
-use crate::ui::theme_editor::ColorField;
+use crate::ui::personalize::{HUES, LOOKS};
+use crate::ui::theme_editor::{ColorField, ColorTarget};
 use atlas_model::file_entry::{SortColumn, SortDir};
-use atlas_model::profiles::DEFAULT_THEME;
-use atlas_model::settings::{Appearance, CharacterKeyAction, IconStyle, Settings, ViewMode};
+use atlas_model::profiles::{ProfileColorFeature, ProfilePictureFeature, DEFAULT_THEME};
+use atlas_model::settings::{CharacterKeyAction, IconStyle, Settings, ViewMode};
 use gpui::{Entity, ScrollHandle, SharedString, Subscription, Task};
 use gpui_component::input::InputState;
 use std::sync::LazyLock;
@@ -26,6 +28,7 @@ use std::sync::LazyLock;
 /// The pages, as listed on the left of the sheet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum Category {
+    Profile,
     #[default]
     General,
     Appearance,
@@ -36,7 +39,8 @@ pub(crate) enum Category {
 }
 
 impl Category {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Profile,
         Self::General,
         Self::Appearance,
         Self::Files,
@@ -47,6 +51,7 @@ impl Category {
 
     pub(crate) fn title(self) -> SharedString {
         t(match self {
+            Self::Profile => "sp_cat_profile",
             Self::General => "sp_cat_general",
             Self::Appearance => "sp_cat_appearance",
             Self::Files => "sp_cat_files",
@@ -58,6 +63,7 @@ impl Category {
 
     const fn tile(self) -> (AtlasIcon, u32) {
         match self {
+            Self::Profile => (AtlasIcon::UserSwitch, hue::BLUE),
             Self::General => (AtlasIcon::Gear, hue::GRAY),
             Self::Appearance => (AtlasIcon::Palette, hue::INDIGO),
             Self::Files => (AtlasIcon::Folder, hue::BLUE),
@@ -143,8 +149,10 @@ pub(crate) enum Look {
     Bar,
     /// Light, dark or both, as small windows.
     Windows,
-    /// The accent colours, as dots.
+    /// Colours, as dots.
     Colors,
+    /// The icons Atlas can wear.
+    Icons,
 }
 
 pub(crate) enum Control {
@@ -183,6 +191,10 @@ pub(crate) enum Control {
     },
     /// A page of its own (theme editor, shortcuts).
     Page,
+    /// The name of the profile, in a field.
+    Name,
+    /// Where the picture of the profile comes from, as buttons.
+    Picture,
 }
 
 pub(crate) struct SettingDef {
@@ -304,7 +316,7 @@ pub(crate) fn value_label(
         Control::Segmented { labels, get, .. } => labels().get(get(app)).cloned(),
         Control::Choice { label, .. } => Some(label(app)),
         Control::Info { value } => Some(value(app)),
-        Control::Action { .. } | Control::Page => None,
+        Control::Action { .. } | Control::Page | Control::Name | Control::Picture => None,
     }
 }
 
@@ -336,12 +348,23 @@ pub(crate) struct SettingsUi {
     drag: Option<(&'static str, Option<f32>)>,
     /// Value to restore for previews without their own slot (language, font family).
     preview_before: Option<String>,
-    /// The accent is being mixed by hand, even if it equals one of the presets.
-    pub custom_accent: bool,
+    /// The colour being mixed by hand, even if it equals one of the presets.
+    pub mixing: Option<ColorTarget>,
     pub color: Option<ColorField>,
+    /// The field with the name of the profile, and what was typed there but not kept yet.
+    name: Option<(Entity<InputState>, Subscription)>,
+    typed_name: Option<String>,
+    /// Which button the arrows reached on a line of several.
+    button: usize,
     scroll: ScrollHandle,
     pub page_scroll: ScrollHandle,
     list_scroll: gpui::UniformListScrollHandle,
+}
+
+impl SettingsUi {
+    pub(crate) fn name_input(&self) -> Option<&Entity<InputState>> {
+        self.name.as_ref().map(|(input, _)| input)
+    }
 }
 
 /// An open pop-up list, or the sub-page that slid in.
@@ -394,34 +417,48 @@ pub(crate) const LANGUAGES: &[(&str, &str)] = &[
     ("zh-TW", "繁體中文"),
 ];
 
-const APPEARANCES: [(Appearance, &str); 3] = [
-    (Appearance::Auto, "sp_appearance_auto"),
-    (Appearance::Light, "sp_appearance_light"),
-    (Appearance::Dark, "sp_appearance_dark"),
-];
+/// Where a colour is among the `first` ones, the hues and, last, one's own.
+fn color_index(code: Option<&str>, first: &[Option<&str>]) -> usize {
+    let own = first.iter().position(|value| *value == code);
+    let hue = || {
+        let code = code?;
+        let mut hues = HUES.iter();
+        hues.position(|(hue, _)| code.eq_ignore_ascii_case(&format!("#{hue:06X}")))
+    };
+    own.or_else(|| Some(first.len() + hue()?))
+        .unwrap_or(first.len() + HUES.len())
+}
 
-/// The accents of System Settings. The theme's own comes before them, a hand-mixed
-/// one after.
-const ACCENTS: [(u32, &str); 8] = [
-    (hue::BLUE, "sp_accent_blue"),
-    (hue::PURPLE, "sp_accent_purple"),
-    (hue::PINK, "sp_accent_pink"),
-    (hue::RED, "sp_accent_red"),
-    (hue::ORANGE, "sp_accent_orange"),
-    (hue::GREEN, "sp_accent_green"),
-    (hue::TEAL, "sp_accent_teal"),
-    (hue::GRAY, "sp_accent_graphite"),
-];
+/// The other way: the code of the colour at `index`. `None` for the mixer.
+fn color_at(index: usize, first: &[Option<&str>]) -> Option<Option<String>> {
+    if let Some(own) = first.get(index) {
+        return Some(own.map(str::to_owned));
+    }
+    let (hue, _) = HUES.get(index - first.len())?;
+    Some(Some(format!("#{hue:06X}")))
+}
+
+/// The names of the colours, in the same order.
+fn color_labels(first: &[&'static str]) -> Vec<SharedString> {
+    let hues = HUES.iter().map(|(_, key)| *key);
+    let all = first.iter().copied().chain(hues);
+    all.chain(["sp_accent_custom"]).map(t).collect()
+}
+
+const ACCENTS: [Option<&str>; 1] = [None];
+const ICON_COLORS: [Option<&str>; 2] = [None, Some(app_icon::ACCENT)];
 
 fn accent_index(app: &App) -> usize {
-    let custom = ACCENTS.len() + 1;
-    match app.state.settings.accent_override.as_deref() {
-        _ if app.settings_ui.custom_accent => custom,
-        None => 0,
-        Some(hex) => ACCENTS
-            .iter()
-            .position(|(hue, _)| hex.eq_ignore_ascii_case(&format!("#{hue:06X}")))
-            .map_or(custom, |index| index + 1),
+    match app.settings_ui.mixing {
+        Some(ColorTarget::Accent) => ACCENTS.len() + HUES.len(),
+        _ => color_index(app.state.settings.accent_override.as_deref(), &ACCENTS),
+    }
+}
+
+fn icon_color_index(app: &App) -> usize {
+    match app.settings_ui.mixing {
+        Some(ColorTarget::Icon) => ICON_COLORS.len() + HUES.len(),
+        _ => color_index(app.state.settings.app_icon_color.as_deref(), &ICON_COLORS),
     }
 }
 
@@ -619,6 +656,8 @@ fn open_url(url: &'static str) {
 pub(crate) fn theme_label(name: &str) -> SharedString {
     let name = name.strip_prefix("Atlas ").unwrap_or(name);
     let words = name.split(' ').enumerate().map(|word| match word {
+        (0, "Day") => t("theme_day"),
+        (0, "Night") => t("theme_night"),
         (0, "Light") => t("sp_appearance_light"),
         (0, "Dark") => t("sp_appearance_dark"),
         (_, "Light") => t("theme_light"),
@@ -693,6 +732,53 @@ macro_rules! ring_action {
 
 pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
     let list = vec![
+        // ── Profile ───────────────────────────────────────────────────────────────
+        SettingDef {
+            id: "profile-name",
+            category: Category::Profile,
+            group: "",
+            icon: AtlasIcon::UserSwitch,
+            title: "sp_profile_name",
+            desc: None,
+            keywords: "profile perfil profil name nombre nom rename renombrar renommer account cuenta compte",
+            control: Control::Name,
+        },
+        SettingDef {
+            id: "profile-picture",
+            category: Category::Profile,
+            group: "",
+            icon: AtlasIcon::Image,
+            title: "sp_profile_picture",
+            desc: None,
+            keywords: "profile perfil profil picture photo foto image imagen avatar portrait retrato face account cuenta compte",
+            control: Control::Picture,
+        },
+        SettingDef {
+            id: "profile-color",
+            category: Category::Profile,
+            group: "",
+            icon: AtlasIcon::Palette,
+            title: "sp_profile_color",
+            desc: None,
+            keywords: "profile perfil profil color colour couleur avatar",
+            control: Control::Segmented {
+                look: Look::Colors,
+                labels: || HUES.iter().map(|(_, key)| t(key)).collect(),
+                icons: &[],
+                get: |app| {
+                    let color = app.state.profiles.active().scoped::<ProfileColorFeature>();
+                    let mut hues = HUES.iter();
+                    // None until one is chosen: the avatar has the accent.
+                    hues.position(|(hue, _)| Some(*hue) == color).unwrap_or(HUES.len())
+                },
+                set: |app, idx| {
+                    if let Some((hue, _)) = HUES.get(idx) {
+                        app.set_profile_color(*hue);
+                    }
+                },
+                default: None,
+            },
+        },
         // ── General ───────────────────────────────────────────────────────────────
         SettingDef {
             id: "language",
@@ -738,81 +824,6 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                 default: None,
             },
         },
-        #[cfg(windows)]
-        SettingDef {
-            id: "win-e",
-            category: Category::General,
-            group: "",
-            icon: AtlasIcon::Keyboard,
-            title: "settings_win_e",
-            desc: Some("sp_win_e_desc"),
-            keywords: "win+e explorer explorador default predeterminado windows file manager explorateur defaut raccourci",
-            control: Control::Toggle {
-                get: |app| app.win_e_enabled,
-                set: |app, on| {
-                    if app.win_e_enabled == on {
-                        return;
-                    }
-                    match atlas_win_space::integration::set_win_e_enabled(on) {
-                        Ok(()) => app.win_e_enabled = on,
-                        Err(error) => app.toast_error(
-                            rust_i18n::t!("settings_win_e_error", error = error.to_string())
-                                .into_owned(),
-                        ),
-                    }
-                },
-                default: None,
-            },
-        },
-        #[cfg(windows)]
-        SettingDef {
-            id: "default-folder-handler",
-            category: Category::General,
-            group: "",
-            icon: AtlasIcon::Folder,
-            title: "settings_default_folder_handler",
-            desc: Some("sp_default_folder_handler_desc"),
-            keywords: "default file manager folders open predeterminado carpetas explorer explorador windows defaut gestionnaire fichiers explorateur ouvrir dossiers",
-            control: Control::Toggle {
-                get: |app| app.default_folder_enabled,
-                set: |app, on| {
-                    if app.default_folder_enabled == on {
-                        return;
-                    }
-                    match atlas_win_space::integration::set_default_folder_handler_enabled(
-                        on,
-                    ) {
-                        Ok(()) => app.default_folder_enabled = on,
-                        Err(error) => app.toast_error(
-                            rust_i18n::t!(
-                                "settings_default_folder_handler_error",
-                                error = error.to_string()
-                            )
-                            .into_owned(),
-                        ),
-                    }
-                },
-                default: None,
-            },
-        },
-        #[cfg(windows)]
-        SettingDef {
-            id: "system-tray",
-            category: Category::General,
-            group: "",
-            icon: AtlasIcon::AppWindow,
-            title: "settings_system_tray",
-            desc: Some("sp_system_tray_desc"),
-            keywords: "tray notification area background close taskbar bandeja sistema segundo plano barra tareas cerrar zone notification arriere-plan fermer barre taches",
-            control: Control::Toggle {
-                get: |app| app.state.settings.run_in_system_tray,
-                set: |app, on| {
-                    app.state.settings.run_in_system_tray = on;
-                    atlas_win_space::tray::set_enabled(on);
-                },
-                default: Some(|s| s.run_in_system_tray),
-            },
-        },
         #[cfg(target_os = "linux")]
         SettingDef {
             id: "default-file-manager",
@@ -851,6 +862,110 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                 get: |app| app.state.settings.autosave_session,
                 set: |app, on| app.state.settings.autosave_session = on,
                 default: Some(|s| s.autosave_session),
+            },
+        },
+        #[cfg(windows)]
+        SettingDef {
+            id: "default-folder-handler",
+            category: Category::General,
+            group: "sp_group_windows",
+            icon: AtlasIcon::Folder,
+            title: "settings_default_folder_handler",
+            desc: Some("sp_default_folder_handler_desc"),
+            keywords: "default file manager folders open predeterminado carpetas explorer explorador windows defaut gestionnaire fichiers explorateur ouvrir dossiers",
+            control: Control::Toggle {
+                get: |app| app.default_folder_enabled,
+                set: |app, on| {
+                    if app.default_folder_enabled == on {
+                        return;
+                    }
+                    match atlas_win_space::integration::set_default_folder_handler_enabled(
+                        on,
+                    ) {
+                        Ok(()) => app.default_folder_enabled = on,
+                        Err(error) => app.toast_error(
+                            rust_i18n::t!(
+                                "settings_default_folder_handler_error",
+                                error = error.to_string()
+                            )
+                            .into_owned(),
+                        ),
+                    }
+                },
+                default: None,
+            },
+        },
+        #[cfg(windows)]
+        SettingDef {
+            id: "folder-menu",
+            category: Category::General,
+            group: "sp_group_windows",
+            icon: AtlasIcon::CursorClick,
+            title: "setup_folder_menu",
+            desc: Some("setup_folder_menu_text"),
+            keywords: "right click context menu folder open with clic derecho menu contextual carpeta abrir con clic droit dossier ouvrir avec",
+            control: Control::Toggle {
+                get: |app| app.folder_menu_enabled,
+                set: |app, on| {
+                    if app.folder_menu_enabled == on {
+                        return;
+                    }
+                    let text = t("setup_folder_menu_entry");
+                    let icon = app_icon::last_worn();
+                    let entry = on.then_some((text.as_ref(), icon.as_deref()));
+                    match atlas_win_space::install::set_folder_menu(entry) {
+                        Ok(()) => app.folder_menu_enabled = on,
+                        Err(error) => app.toast_error(
+                            rust_i18n::t!("settings_folder_menu_error", error = error.to_string())
+                                .into_owned(),
+                        ),
+                    }
+                },
+                default: None,
+            },
+        },
+        #[cfg(windows)]
+        SettingDef {
+            id: "win-e",
+            category: Category::General,
+            group: "sp_group_windows",
+            icon: AtlasIcon::Keyboard,
+            title: "settings_win_e",
+            desc: Some("sp_win_e_desc"),
+            keywords: "win+e explorer explorador default predeterminado windows file manager explorateur defaut raccourci",
+            control: Control::Toggle {
+                get: |app| app.win_e_enabled,
+                set: |app, on| {
+                    if app.win_e_enabled == on {
+                        return;
+                    }
+                    match atlas_win_space::integration::set_win_e_enabled(on) {
+                        Ok(()) => app.win_e_enabled = on,
+                        Err(error) => app.toast_error(
+                            rust_i18n::t!("settings_win_e_error", error = error.to_string())
+                                .into_owned(),
+                        ),
+                    }
+                },
+                default: None,
+            },
+        },
+        #[cfg(windows)]
+        SettingDef {
+            id: "system-tray",
+            category: Category::General,
+            group: "sp_group_windows",
+            icon: AtlasIcon::AppWindow,
+            title: "settings_system_tray",
+            desc: Some("sp_system_tray_desc"),
+            keywords: "tray notification area background close taskbar bandeja sistema segundo plano barra tareas cerrar zone notification arriere-plan fermer barre taches",
+            control: Control::Toggle {
+                get: |app| app.state.settings.run_in_system_tray,
+                set: |app, on| {
+                    app.state.settings.run_in_system_tray = on;
+                    atlas_win_space::tray::set_enabled(on);
+                },
+                default: Some(|s| s.run_in_system_tray),
             },
         },
         SettingDef {
@@ -914,18 +1029,15 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             keywords: "appearance apariencia dark light oscuro claro sombre clair auto system mode apparence fonce nuit jour",
             control: Control::Segmented {
                 look: Look::Windows,
-                labels: || APPEARANCES.iter().map(|(_, key)| t(key)).collect(),
+                labels: || LOOKS.iter().map(|(_, key)| t(key)).collect(),
                 icons: &[],
                 // A theme without a counterpart has one look: none of the three applies.
                 get: |app| match app.theme_has_one_look() {
-                    true => APPEARANCES.len(),
-                    false => position(&APPEARANCES, &app.state.settings.appearance),
+                    true => LOOKS.len(),
+                    false => position(&LOOKS, &app.state.settings.appearance),
                 },
                 set: |app, idx| {
-                    if let Some((appearance, _)) = APPEARANCES.get(idx) {
-                        if app.theme_has_one_look() {
-                            app.state.profiles.active_mut().theme = DEFAULT_THEME.into();
-                        }
+                    if let Some((appearance, _)) = LOOKS.get(idx) {
                         app.set_appearance(*appearance);
                     }
                 },
@@ -942,24 +1054,11 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             keywords: "accent color colour couleur color acento highlight tint teinte surbrillance",
             control: Control::Segmented {
                 look: Look::Colors,
-                labels: || {
-                    std::iter::once("sp_accent_theme")
-                        .chain(ACCENTS.iter().map(|(_, key)| *key))
-                        .chain(std::iter::once("sp_accent_custom"))
-                        .map(t)
-                        .collect()
-                },
+                labels: || color_labels(&["sp_accent_theme"]),
                 icons: &[],
                 get: accent_index,
                 set: |app, idx| {
-                    app.settings_ui.custom_accent = idx > ACCENTS.len();
-                    if !app.settings_ui.custom_accent {
-                        app.state.settings.accent_override = idx
-                            .checked_sub(1)
-                            .and_then(|i| ACCENTS.get(i))
-                            .map(|(hue, _)| format!("#{hue:06X}"));
-                        app.theme_dirty = true;
-                    }
+                    app.mix_or_paint(ColorTarget::Accent, color_at(idx, &ACCENTS));
                 },
                 default: None,
             },
@@ -1027,6 +1126,48 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                     app.toast_info(t("sp_themes_folder_opened").to_string());
                 },
                 external: false,
+            },
+        },
+        SettingDef {
+            id: "app-icon",
+            category: Category::Appearance,
+            group: "app-icon",
+            icon: AtlasIcon::AppWindow,
+            title: "sp_app_icon",
+            desc: None,
+            keywords: "icon logo icono icone taskbar barra tareas barre taches desktop escritorio bureau folder carpeta dossier",
+            control: Control::Segmented {
+                look: Look::Icons,
+                labels: || app_icon::ICONS.iter().map(|icon| t(icon.label)).collect(),
+                icons: &[],
+                get: |app| app_icon::position(&app.state.settings.app_icon),
+                set: |app, idx| {
+                    if let Some(icon) = app_icon::ICONS.get(idx) {
+                        app.state.settings.app_icon = icon.id.into();
+                        // The icon is put on with the theme, whose accent it may follow.
+                        app.theme_dirty = true;
+                    }
+                },
+                default: Some(|s| app_icon::position(&s.app_icon)),
+            },
+        },
+        SettingDef {
+            id: "app-icon-color",
+            category: Category::Appearance,
+            group: "app-icon",
+            icon: AtlasIcon::Drop,
+            title: "sp_app_icon_color",
+            desc: None,
+            keywords: "icon logo icono icone color colour couleur yellow amarillo jaune folder carpeta dossier teinte",
+            control: Control::Segmented {
+                look: Look::Colors,
+                labels: || color_labels(&["app_icon_natural", "app_icon_accent"]),
+                icons: &[],
+                get: icon_color_index,
+                set: |app, idx| {
+                    app.mix_or_paint(ColorTarget::Icon, color_at(idx, &ICON_COLORS));
+                },
+                default: Some(|_| 0),
             },
         },
         SettingDef {
@@ -1759,6 +1900,7 @@ impl App {
     pub(crate) fn close_settings_state(&mut self) {
         self.settings_cancel_drill();
         self.cancel_command_shortcut_capture();
+        self.keep_profile_name();
         self.commit_settings();
         self.state.overlay.show_settings = false;
         self.settings_ui = SettingsUi::default();
@@ -1787,14 +1929,64 @@ impl App {
             .filter(|_| ui.drill.as_ref().is_some_and(|d| d.setting == setting))
     }
 
-    pub(crate) fn accent_is_custom(&self) -> bool {
-        accent_index(self) > ACCENTS.len()
+    /// The colour the mixer is for: the one asked for, else one that no dot shows.
+    pub(crate) fn color_to_mix(&self) -> Option<ColorTarget> {
+        let mixed = |target: &ColorTarget| match target {
+            ColorTarget::Accent => accent_index(self) == ACCENTS.len() + HUES.len(),
+            ColorTarget::Icon => {
+                app_icon::takes_color(&self.state.settings.app_icon)
+                    && icon_color_index(self) == ICON_COLORS.len() + HUES.len()
+            }
+            ColorTarget::Theme(_) => false,
+        };
+        let asked = self.settings_ui.mixing.into_iter();
+        let mut targets = asked.chain([ColorTarget::Accent, ColorTarget::Icon]);
+        targets.find(mixed)
+    }
+
+    /// Give that colour the value of a dot, or open the mixer on it for the last one.
+    fn mix_or_paint(&mut self, target: ColorTarget, color: Option<Option<String>>) {
+        let Some(color) = color else {
+            self.settings_ui.mixing = Some(target);
+            self.settings_ui.selected = target.setting();
+            self.settings_ui.reveal = true;
+            return;
+        };
+        if self.settings_ui.mixing == Some(target) {
+            self.settings_ui.mixing = None;
+        }
+        match target {
+            ColorTarget::Icon => self.state.settings.app_icon_color = color,
+            _ => self.state.settings.accent_override = color,
+        }
+        self.theme_dirty = true;
+    }
+
+    /// Whether a setting has something to act on now.
+    fn setting_applies(&self, def: &SettingDef) -> bool {
+        match def.id {
+            "app-icon-color" => app_icon::takes_color(&self.state.settings.app_icon),
+            // A picture leaves nothing of the colour to be seen.
+            "profile-color" => {
+                let profile = self.state.profiles.active();
+                profile.scoped::<ProfilePictureFeature>().is_none()
+            }
+            _ => true,
+        }
+    }
+
+    /// Keep the name typed on the page of the profile.
+    fn keep_profile_name(&mut self) {
+        let typed = self.settings_ui.typed_name.take();
+        let name = &self.state.profiles.active().name;
+        if let Some(typed) = typed.filter(|typed| typed.trim() != name) {
+            self.rename_active_profile(typed);
+        }
     }
 
     /// The theme in use has no light or dark counterpart.
     fn theme_has_one_look(&self) -> bool {
-        let name = committed_theme(self);
-        paired_theme(name, true) == paired_theme(name, false)
+        !has_two_looks(committed_theme(self))
     }
 }
 
@@ -1835,7 +2027,8 @@ mod tests {
                     known(def.group);
                 }
             }
-            for (_, key) in ACCENTS {
+            let icons = app_icon::ICONS.iter().map(|icon| icon.label);
+            for key in HUES.iter().map(|(_, key)| *key).chain(icons) {
                 known(key);
             }
             for (key, _) in DEFAULT_SORTS {
@@ -1853,11 +2046,32 @@ mod tests {
             ("vignettes", "thumbnail-size"),
             ("agrandir", "zoom"),
             ("foncé", "appearance"),
+            ("icône", "app-icon"),
+            ("app icon", "app-icon"),
+            ("barre des tâches", "app-icon"),
+            ("couleur icône", "app-icon-color"),
+            ("photo", "profile-picture"),
+            ("avatar", "profile-picture"),
+            ("profile picture", "profile-picture"),
+            ("renommer profil", "profile-name"),
         ] {
             assert!(find(id).unwrap().words_match(query), "{query}");
         }
         rust_i18n::set_locale("en");
         assert_eq!(Unit::Percent.text(0.45), "45%");
+    }
+
+    #[test]
+    fn every_dot_gives_back_its_colour() {
+        for first in [&ACCENTS[..], &ICON_COLORS[..]] {
+            for index in 0..first.len() + HUES.len() {
+                let color = color_at(index, first).unwrap();
+                assert_eq!(color_index(color.as_deref(), first), index);
+            }
+            let own = first.len() + HUES.len();
+            assert_eq!(color_index(Some("#123456"), first), own);
+            assert_eq!(color_at(own, first), None, "the mixer");
+        }
     }
 
     #[test]

@@ -94,7 +94,7 @@ impl RenderOnce for Caption {
             .absolute()
             .inset_0()
             .children((shown && self.strip).then(|| drag_region(height)))
-            .children(shown.then(|| window_controls(window, cx)))
+            .children(shown.then(|| window_controls(&Control::ALL, window, cx)))
     }
 }
 
@@ -121,10 +121,14 @@ pub(crate) fn divider(clearance: Pixels, zoom: f32, cx: &gpui::App) -> impl Into
 }
 
 #[derive(Clone, Copy)]
-enum Control {
+pub(crate) enum Control {
     Minimize,
     Maximize,
     Close,
+}
+
+impl Control {
+    pub(crate) const ALL: [Self; 3] = [Self::Minimize, Self::Maximize, Self::Close];
 }
 
 /// A real caption hitbox, separate from tabs and window buttons. Windows handles
@@ -163,14 +167,15 @@ pub(crate) fn drag_region(height: Pixels) -> impl IntoElement {
         })
 }
 
-/// Minimize, maximize and close, where Windows has them and drawn as the other buttons of the
-/// toolbar. Each answers in all the room around it, up to the edges of the window, so that the
-/// very corner still closes it.
-pub(crate) fn window_controls(window: &Window, cx: &gpui::App) -> AnyElement {
+/// The buttons of the window, where Windows has them and drawn as the others of the toolbar.
+/// Each answers in all the room around it, up to the edges of the window, so that the very
+/// corner still closes it.
+pub(crate) fn window_controls(controls: &[Control], window: &Window, cx: &gpui::App) -> AnyElement {
     let ink = kit::ink(cx);
     let danger = cx.theme().danger;
     let maximized = window.is_maximized();
-    let control = |action: Control| {
+    let control = |action: &Control| {
+        let action = *action;
         let (id, area, label, glyph) = match action {
             Control::Minimize => (
                 "wc-min",
@@ -270,9 +275,12 @@ pub(crate) fn window_controls(window: &Window, cx: &gpui::App) -> AnyElement {
         .h(height)
         .flex()
         .block_mouse_except_scroll()
-        .child(control(Control::Minimize))
-        .child(control(Control::Maximize))
-        .child(control(Control::Close))
+        .children(controls.iter().map(control))
+        // Where there is no Close, its place stays: the others are where the hand knows them.
+        .when(!matches!(controls.last(), Some(Control::Close)), |row| {
+            let close = rem_px(CONTROL_GAP / 2.0 + TOOL_SIZE + CONTROL_SIDE);
+            row.pr(px(GUTTER) + close.to_pixels(window.rem_size()))
+        })
         .into_any_element()
 }
 

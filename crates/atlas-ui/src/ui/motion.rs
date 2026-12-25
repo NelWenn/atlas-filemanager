@@ -13,6 +13,18 @@ pub const PANE_MS: u64 = 90;
 pub const SPLIT_OPEN_MS: u64 = 240;
 pub const SPLIT_CLOSE_MS: u64 = 140;
 
+/// Whether the person asked the system for no animations.
+pub(crate) fn system_still() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::UI::ViewManagement::UISettings;
+        let animated = UISettings::new().and_then(|system| system.AnimationsEnabled());
+        animated.is_ok_and(|on| !on)
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 pub fn ease_out_quart(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(4)

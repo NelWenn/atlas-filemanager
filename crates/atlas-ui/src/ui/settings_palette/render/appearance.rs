@@ -1,21 +1,23 @@
 //! What the Appearance page draws: windows in miniature, accent dots, theme cards.
 
-use super::super::{committed_theme, t, SettingDef, ACCENTS};
+use super::super::{committed_theme, t, SettingDef};
 use super::{empty_results, scroll_page};
 use crate::app::theme::paired_theme;
 use crate::app::App;
-use crate::ui::icons::{icon, AtlasIcon};
+use crate::app_icon;
 use crate::ui::kit::{self, hue, Ink};
+use crate::ui::personalize::{self, Dot, HUES};
 use crate::ui::rem_px;
 use atlas_model::profiles::DEFAULT_THEME;
 use gpui::prelude::*;
 use gpui::ColorExt as _;
 use gpui::{
     canvas, div, fill, linear_color_stop, linear_gradient, point, px, size, AnyElement, Bounds,
-    Canvas, Context, Corners, Div, ElementId, Hsla, MouseButton, PathBuilder, Pixels, Role,
-    SharedString, Stateful, Window,
+    Canvas, Context, Corners, Div, ElementId, Hsla, MouseButton, Pixels, Role, SharedString,
+    Stateful, Window,
 };
 use gpui_component::{ActiveTheme as _, Colorize, ThemeConfig, ThemeRegistry};
+use std::rc::Rc;
 
 /// Theme cards on a row.
 const CARDS: usize = 4;
@@ -203,30 +205,6 @@ pub(super) fn gradient_track(stops: Vec<Hsla>, outline: Hsla) -> Canvas<()> {
     .h(rem_px(6.0))
 }
 
-/// Every hue in a circle: the sign for a colour of one's own.
-fn hue_wheel() -> Canvas<()> {
-    const SLICES: u8 = 36;
-    canvas(
-        |_, _, _| {},
-        |area, (), window, _| {
-            let (center, radius) = (area.center(), area.size.width / 2.0);
-            let rim = |slice: f32| {
-                let angle = slice / f32::from(SLICES) * std::f32::consts::TAU;
-                center + point(radius * angle.cos(), radius * angle.sin())
-            };
-            for slice in 0..SLICES {
-                let at = f32::from(slice);
-                let mut path = PathBuilder::fill();
-                // A hair wider than its share, so no seam shows.
-                path.add_polygon(&[center, rim(at - 0.1), rim(at + 1.1)], true);
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, gpui::hsla(at / f32::from(SLICES), 0.9, 0.6, 1.0));
-                }
-            }
-        },
-    )
-}
-
 /// Ring around the chosen one of a few pictures, a little apart from it.
 pub(crate) fn ring(id: impl Into<ElementId>, color: Hsla, corner: f32) -> Stateful<Div> {
     div()
@@ -338,69 +316,40 @@ impl App {
             .into_any_element()
     }
 
-    /// The accent colours as dots: the theme's own, the presets, one's own.
-    pub(super) fn settings_accents(
+    /// Colours as dots: what they follow or come with, the presets, one's own.
+    pub(super) fn settings_dots(
         &self,
         def: &'static SettingDef,
-        labels: &[SharedString],
+        labels: Vec<SharedString>,
         picked: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ink = kit::ink(cx);
-        let (own, on_own) = Self::window_colors(committed_theme(self), cx)
-            .map_or((ink.accent, gpui::white()), |colors| {
-                (colors.accent, colors.on_accent)
-            });
-        let dots = labels.iter().enumerate().map(|(index, label)| {
-            let disc = div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(rem_px(16.0))
-                .rounded_full();
-            let preset = index.checked_sub(1).and_then(|index| ACCENTS.get(index));
-            let disc = match preset {
-                Some((hue, _)) => disc.bg(gpui::rgb(*hue)),
-                None if index == 0 => disc.bg(own).child(icon(AtlasIcon::Palette, 11.0, on_own)),
-                None => disc
-                    .child(hue_wheel().size_full())
-                    .when(index == picked, |disc| {
-                        disc.relative().child(
-                            div()
-                                .absolute()
-                                .inset(rem_px(3.5))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(gpui::white())
-                                .bg(ink.accent),
-                        )
-                    }),
-            };
-            let id = SharedString::from(format!("sp-row-{}-{index}", def.id));
-            let name = label.clone();
-            ring(id.clone(), accent_if(index == picked, ink), 8.0)
-                .rounded_full()
-                .accessibility_id(id)
-                .role(Role::RadioButton)
-                .aria_label(label.clone())
-                .aria_selected(index == picked)
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(name.clone()).build(window, cx)
-                })
-                .child(disc)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |app, _, _, cx| {
-                        cx.stop_propagation();
-                        app.settings_choose(def, index, cx);
-                    }),
-                )
-        });
-        div()
-            .flex()
-            .gap(rem_px(1.0))
+        let hues = HUES.map(|(hue, _)| Dot::Plain(kit::rgb(hue)));
+        let mut dots: Vec<Dot> = match def.id {
+            "accent" => {
+                let own = Self::window_colors(committed_theme(self), cx);
+                let own = own.map_or((ink.accent, gpui::white()), |own| {
+                    (own.accent, own.on_accent)
+                });
+                vec![Dot::Linked(own.0, own.1)]
+            }
+            "app-icon-color" => personalize::icon_dots(cx).map(|(_, dot, _)| dot).into(),
+            _ => Vec::new(),
+        };
+        let mixed = match def.id {
+            "app-icon-color" => app_icon::color(&self.state.settings, ink.accent),
+            _ => Some(ink.accent),
+        };
+        dots.extend(hues);
+        dots.push(Dot::Mixed(mixed.unwrap_or(ink.accent)));
+        // The profile has no colour of one's own: as many dots as there are names.
+        let dots = dots.into_iter().zip(labels).collect();
+        let pick = cx.processor(move |app, index, _, cx| app.settings_choose(def, index, cx));
+        let id = format!("sp-row-{}", def.id);
+        personalize::dots(&id, dots, picked, Rc::new(pick), cx)
+            // The last colour, not its ring, ends where the other controls do.
             .mr(rem_px(-4.0))
-            .children(dots)
             .into_any_element()
     }
 

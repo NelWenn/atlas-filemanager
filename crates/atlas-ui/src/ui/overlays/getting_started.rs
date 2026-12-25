@@ -1,82 +1,40 @@
 //! First-run welcome: a sheet over the real window, one idea per step. Every choice
 //! applies at once to the window behind it, and none of them is mandatory.
 
-use super::mini_window::{mini_card, mini_pair, mini_window, Look};
-use crate::app::theme::paired_theme;
+use super::mini_window::{mini_card, mini_window, Look};
 use crate::app::App;
+use crate::app_icon;
 use crate::input::action::Action;
-use crate::ui::kit::hue;
+use crate::ui::personalize::{self, heading, HUES, LOOKS};
 use crate::ui::{kit, rem_px};
-use atlas_model::profiles::{ProfileColorFeature, DEFAULT_THEME};
+use atlas_model::profiles::ProfileColorFeature;
 use atlas_model::settings::{Appearance, ViewMode};
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, ColorExt as _, Context, Div, Entity, FocusHandle, Focusable as _, Hsla,
-    KeyDownEvent, MouseButton, SharedString, Stateful, Window,
+    div, px, AnyElement, ColorExt as _, Context, Div, Entity, FocusHandle, Focusable as _,
+    KeyDownEvent, Window,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::InputState;
-use gpui_component::{h_flex, v_flex, Colorize as _};
+use gpui_component::{h_flex, v_flex};
+use std::rc::Rc;
 
 const WIDTH: f32 = 640.0;
 /// What the first profile is called until someone names it: it says nothing to anyone.
 const FACTORY_PROFILE: &str = "Default";
 pub(crate) const SETUP_PROFILE_STEP: usize = 1;
 const LOOK_STEP: usize = 2;
-const VIEW_STEP: usize = 3;
-const READY_STEP: usize = 4;
+const ICON_STEP: usize = 3;
+const VIEW_STEP: usize = 4;
+const READY_STEP: usize = 5;
 
 /// The position of a choice is its digit key.
-const LOOKS: [(Appearance, &str); 3] = [
-    (Appearance::Auto, "welcome_look_auto"),
-    (Appearance::Light, "welcome_look_light"),
-    (Appearance::Dark, "welcome_look_dark"),
-];
 const VIEWS: [(ViewMode, &str); 4] = [
     (ViewMode::Grid, "view_grid"),
     (ViewMode::Details, "view_details"),
     (ViewMode::Miller, "view_columns"),
     (ViewMode::List, "view_list"),
 ];
-/// Offered for the profile, then for the accent, where the theme's own replaces the first.
-const COLORS: [u32; 8] = [
-    hue::BLUE,
-    hue::PURPLE,
-    hue::PINK,
-    hue::RED,
-    hue::ORANGE,
-    hue::GREEN,
-    hue::TEAL,
-    hue::GRAY,
-];
-
-/// First letter of a name, for avatars.
-fn initial(name: &str) -> String {
-    name.chars()
-        .find(|c| c.is_alphanumeric())
-        .map_or_else(|| "A".into(), |c| c.to_uppercase().collect())
-}
-
-fn rgb(hex: u32) -> Hsla {
-    gpui::rgb_to_hsla(gpui::rgb(hex))
-}
-
-/// Title and a line or two of text, centred.
-fn heading(title: &str, text: &str, cx: &gpui::App) -> Div {
-    v_flex()
-        .flex_none()
-        .items_center()
-        .gap(rem_px(6.0))
-        .text_center()
-        .child(
-            div()
-                .text_size(rem_px(22.0))
-                .line_height(rem_px(28.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(rust_i18n::t!(title).to_string()),
-        )
-        .child(kit::dialog_text(rust_i18n::t!(text).to_string(), cx).max_w(rem_px(420.0)))
-}
 
 /// How much of its full width the sheet has in this window: its pictures shrink with it.
 fn fit(window: &Window) -> f32 {
@@ -103,9 +61,9 @@ fn question(choice: impl IntoElement, title: &str, text: &str, cx: &gpui::App) -
         .w_full()
         .min_h(gpui::relative(1.0))
         .items_center()
-        .pt(rem_px(40.0))
+        .pt(rem_px(28.0))
         .pb(rem_px(8.0))
-        .gap(rem_px(20.0))
+        .gap(rem_px(16.0))
         .child(heading(title, text, cx))
         .child(
             v_flex()
@@ -153,7 +111,7 @@ impl App {
             .role(gpui::Role::Dialog)
             .aria_modal(true)
             .aria_label(rust_i18n::t!("cmd_sys_getting_started_title").to_string())
-            .h(rem_px(520.0))
+            .h(rem_px(528.0))
             .p_0()
             .gap_0()
             .track_focus(&focus)
@@ -180,18 +138,7 @@ impl App {
     fn setup_page(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
         match page {
             0 => cover(
-                div()
-                    .relative()
-                    .size(rem_px(128.0))
-                    // The picture keeps an empty edge around its rounded square.
-                    .child(
-                        div()
-                            .absolute()
-                            .inset(rem_px(6.0))
-                            .rounded(rem_px(28.0))
-                            .shadow(kit::card_shadow(kit::ink(cx).dark)),
-                    )
-                    .child(gpui::img("icons/atlas-app-icon.png").size_full()),
+                app_icon::logo(&self.state.settings, 128.0, window, cx),
                 "welcome_title",
                 "welcome_text",
                 cx,
@@ -203,9 +150,15 @@ impl App {
                 cx,
             ),
             LOOK_STEP => question(
-                self.setup_look(160.0 * fit(window), cx),
+                self.setup_look(fit(window), cx),
                 "welcome_look_title",
                 "welcome_look_text",
+                cx,
+            ),
+            ICON_STEP => question(
+                self.setup_icon(window, cx),
+                "welcome_icon_title",
+                "welcome_icon_text",
                 cx,
             ),
             VIEW_STEP => question(
@@ -227,31 +180,22 @@ impl App {
     fn setup_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let input = self.getting_started_profile_input(window, cx);
         let color = self.setup_profile_color();
-        let dots = COLORS.into_iter().enumerate().map(|(ix, choice)| {
-            let id = format!("setup-profile-color-{ix}");
-            kit::swatch(SharedString::from(id), rgb(choice), choice == color, cx)
-                .aria_label(rust_i18n::t!("welcome_profile_color").to_string())
-                .aria_position_in_set(ix + 1)
-                .aria_size_of_set(COLORS.len())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_profile_color(choice);
-                    cx.notify();
-                }))
+        let name = self.setup_profile_name(cx);
+        let (_, _, picture) = self.profile_face(self.state.profiles.active_idx);
+        let covered = picture.is_some();
+        let pictures = personalize::picture_choices(covered, window, cx);
+        let pick_color = cx.processor(|this, color, _, cx| {
+            this.set_profile_color(color);
+            cx.notify();
         });
+        let pick_picture = cx.processor(|this, from, _, cx| this.change_profile_picture(from, cx));
+        let face = personalize::avatar(&name, Some(kit::rgb(color)), picture, 88.0, window, cx);
         v_flex()
             .items_center()
+            .child(face)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(rem_px(88.0))
-                    .rounded_full()
-                    .bg(rgb(color))
-                    .text_size(rem_px(38.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(gpui::white())
-                    .child(initial(&self.setup_profile_name(cx))),
+                personalize::picture_buttons(pictures, None, Rc::new(pick_picture), cx)
+                    .mt(rem_px(12.0)),
             )
             .child(
                 div()
@@ -259,114 +203,99 @@ impl App {
                     .w(rem_px(260.0))
                     .child(crate::ui::text_input::bordered(&input)),
             )
-            .child(h_flex().mt(rem_px(16.0)).gap(rem_px(6.0)).children(dots))
+            .child(
+                personalize::profile_colors(Some(color), Rc::new(pick_color), cx)
+                    .mt(rem_px(16.0))
+                    // A picture leaves nothing of the colour to be seen.
+                    .when(covered, |colors| colors.invisible()),
+            )
     }
 
-    fn setup_look(&self, width: f32, cx: &mut Context<Self>) -> Div {
-        let accent = self.setup_accent();
-        // A theme without a counterpart cannot follow the system: the default pair stands in.
-        let name = self.setup_paired_theme().unwrap_or(DEFAULT_THEME);
-        let look = |dark: bool| Look::of(paired_theme(name, dark), accent, cx);
-        let (light, dark) = (look(false), look(true));
-        let active = paired_theme(&self.state.profiles.active().theme, kit::ink(cx).dark);
-        let own = Look::of(active, None, cx).accent();
-        let current = self.setup_choice(cx);
-        let windows = LOOKS.iter().enumerate().map(|(ix, (appearance, label))| {
-            let art = match appearance {
-                Appearance::Auto => mini_pair(light, dark, &ViewMode::Grid, width),
-                Appearance::Light => mini_window(light, &ViewMode::Grid, width),
-                Appearance::Dark => mini_window(dark, &ViewMode::Grid, width),
-            };
-            self.setup_thumbnail(ix, LOOKS.len(), art, label, 14.0, ix == current, cx)
+    /// Light or dark, the theme, the accent; `fit` is how much of their full size they have.
+    fn setup_look(&self, fit: f32, cx: &mut Context<Self>) -> Div {
+        let theme = &self.state.profiles.active().theme;
+        let settings = &self.state.settings;
+        let pick_look = cx.processor(|this, appearance, _, cx| {
+            this.setup_set_look(appearance, cx);
         });
-        let chosen = self.state.settings.accent_override.as_deref();
-        let dots = COLORS.into_iter().enumerate().map(|(ix, choice)| {
-            // The first one is the theme's own. A colour from Settings may match none.
-            let hex = (ix > 0).then(|| format!("#{choice:06X}"));
-            let on = match (&hex, chosen) {
-                (Some(hex), Some(chosen)) => hex.eq_ignore_ascii_case(chosen),
-                (hex, chosen) => hex.is_none() && chosen.is_none(),
-            };
-            let color = if ix > 0 { rgb(choice) } else { own };
-            let id = SharedString::from(format!("setup-accent-{ix}"));
-            kit::swatch(id, color, on, cx)
-                .aria_label(rust_i18n::t!("welcome_look_accent").to_string())
-                .aria_position_in_set(ix + 1)
-                .aria_size_of_set(COLORS.len())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.settings.accent_override = hex.clone();
-                    this.theme_dirty = true;
-                    this.save();
-                    this.notify_all_panes(cx);
-                    cx.notify();
-                }))
+        let pick_theme = cx.processor(|this, theme, _, cx| {
+            this.process_actions([Action::SetTheme(theme)]);
+            this.notify_all_panes(cx);
+            cx.notify();
         });
+        let pick_accent = cx.processor(|this, accent, _, cx| {
+            this.state.settings.accent_override = accent;
+            this.theme_dirty = true;
+            this.save();
+            this.notify_all_panes(cx);
+            cx.notify();
+        });
+        let looks = personalize::looks(theme, settings, 112.0 * fit, Rc::new(pick_look), cx);
+        let themes = personalize::themes(theme, settings, 72.0 * fit, 5, Rc::new(pick_theme), cx);
         v_flex()
             .items_center()
-            .child(h_flex().gap(rem_px(14.0)).children(windows))
-            .child(
-                h_flex()
-                    .mt(rem_px(28.0))
-                    .gap(rem_px(12.0))
-                    .child(kit::field_label(
-                        rust_i18n::t!("welcome_look_accent").to_string(),
-                        cx,
-                    ))
-                    .child(h_flex().gap(rem_px(6.0)).children(dots)),
-            )
+            .gap(rem_px(16.0))
+            .child(looks)
+            .child(themes)
+            .child(personalize::accents(
+                theme,
+                settings,
+                Rc::new(pick_accent),
+                cx,
+            ))
+    }
+
+    fn setup_icon(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let settings = &self.state.settings;
+        let pick_icon = cx.processor(|this, id: &str, _, cx| this.setup_set_icon(id, cx));
+        let pick_color = cx.processor(|this, color, _, cx| {
+            this.state.settings.app_icon_color = color;
+            this.setup_icon_changed(cx);
+        });
+        let icons = personalize::icons(settings, 64.0, Some(4), Rc::new(pick_icon), window, cx);
+        let colors = personalize::icon_colors(settings, Rc::new(pick_color), cx);
+        // Its place is kept, so that nothing moves from one icon to the next.
+        let colored = app_icon::takes_color(&settings.app_icon);
+        v_flex()
+            .items_center()
+            .gap(rem_px(20.0))
+            .child(icons)
+            .child(colors.when(!colored, |colors| colors.invisible()))
+    }
+
+    fn setup_set_icon(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.state.settings.app_icon = id.into();
+        self.setup_icon_changed(cx);
+    }
+
+    fn setup_icon_changed(&mut self, cx: &mut Context<Self>) {
+        self.theme_dirty = true;
+        self.save();
+        cx.notify();
     }
 
     fn setup_view(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let look = Look::current(cx);
         let current = self.setup_choice(cx);
-        h_flex()
-            .gap(rem_px(10.0))
-            .children(VIEWS.iter().enumerate().map(|(ix, (mode, label))| {
-                let art = mini_card(look, mode, width, width * 0.86);
-                self.setup_thumbnail(ix, VIEWS.len(), art, label, 13.0, ix == current, cx)
-            }))
-    }
-
-    /// One choice of the open step: its picture, ringed when chosen, and its name.
-    #[allow(clippy::too_many_arguments)] // reason: one call site per step, nothing to group
-    fn setup_thumbnail(
-        &self,
-        ix: usize,
-        count: usize,
-        art: Div,
-        label: &str,
-        radius: f32,
-        on: bool,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let label = rust_i18n::t!(label).to_string();
-        v_flex()
-            .id(SharedString::from(format!("setup-choice-{label}")))
-            .role(gpui::Role::RadioButton)
-            .aria_label(label.clone())
-            .aria_selected(on)
-            .aria_position_in_set(ix + 1)
-            .aria_size_of_set(count)
-            .items_center()
-            .gap(rem_px(8.0))
-            .child(kit::ring("ring", on, cx).rounded(rem_px(radius)).child(art))
-            .child(
-                div()
-                    .line_height(rem_px(18.0))
-                    .font_weight(if on {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::NORMAL
-                    })
-                    .child(label),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.setup_pick(ix, cx);
-                    cx.notify();
-                }),
-            )
+        let cards = VIEWS.map(|(mode, label)| {
+            let art = mini_card(look, &mode, width, width * 0.86);
+            (art, rust_i18n::t!(label).to_string().into())
+        });
+        let pick = cx.processor(|this, index, _, cx| {
+            this.setup_pick(index, cx);
+            cx.notify();
+        });
+        let chosen = Some(current);
+        personalize::pictures(
+            "view",
+            cards.into(),
+            13.0,
+            chosen,
+            VIEWS.len(),
+            Rc::new(pick),
+            cx,
+        )
+        .gap(rem_px(10.0))
     }
 
     fn setup_footer(
@@ -461,12 +390,14 @@ impl App {
             !self.any_text_input_focused(window, cx) && !self.overlay_focus(cx).is_focused(window);
         let choices = match step {
             LOOK_STEP => LOOKS.len(),
+            ICON_STEP => app_icon::ICONS.len(),
             VIEW_STEP => VIEWS.len(),
             _ => 0,
         };
         match keys.key.as_str() {
             "escape" => self.finish_setup(false, cx),
-            "enter" if on_button => return false,
+            // The arrows, to the colour or the picture it is on.
+            "enter" | "left" | "right" | "up" | "down" if on_button => return false,
             "enter" if step >= READY_STEP => self.finish_setup(false, cx),
             "enter" => self.setup_go(step + 1, window, cx),
             "right" if !typing => self.setup_go(step + 1, window, cx),
@@ -527,35 +458,32 @@ impl App {
 
     /// Which of the open step's choices is the current one.
     fn setup_choice(&self, cx: &gpui::App) -> usize {
-        if self.state.overlay.getting_started_step == VIEW_STEP {
-            let mode = self.setup_view_mode();
-            return VIEWS
-                .iter()
-                .position(|(v, _)| *v == mode)
-                .unwrap_or(VIEWS.len());
+        let settings = &self.state.settings;
+        match self.state.overlay.getting_started_step {
+            VIEW_STEP => {
+                let mode = self.setup_view_mode();
+                let current = VIEWS.iter().position(|(view, _)| *view == mode);
+                current.unwrap_or(VIEWS.len())
+            }
+            ICON_STEP => app_icon::position(&settings.app_icon),
+            _ => personalize::look_position(&self.state.profiles.active().theme, settings, cx),
         }
-        let appearance = match (self.setup_paired_theme(), kit::ink(cx).dark) {
-            (Some(_), _) => self.state.settings.appearance,
-            (None, true) => Appearance::Dark,
-            (None, false) => Appearance::Light,
-        };
-        LOOKS
-            .iter()
-            .position(|(a, _)| *a == appearance)
-            .unwrap_or(0)
     }
 
     /// Apply the `ix`th choice of the open step to the window behind.
     fn setup_pick(&mut self, ix: usize, cx: &mut Context<Self>) {
         match self.state.overlay.getting_started_step {
             LOOK_STEP => {
-                let Some((appearance, _)) = LOOKS.get(ix) else {
-                    return;
-                };
-                if self.setup_paired_theme().is_none() {
-                    self.process_actions([Action::SetTheme(DEFAULT_THEME.into())]);
+                if let Some((appearance, _)) = LOOKS.get(ix) {
+                    self.setup_set_look(*appearance, cx);
                 }
-                self.process_actions([Action::SetAppearance(*appearance)]);
+                return;
+            }
+            ICON_STEP => {
+                if let Some(icon) = app_icon::ICONS.get(ix) {
+                    self.setup_set_icon(icon.id, cx);
+                }
+                return;
             }
             VIEW_STEP => {
                 let Some((mode, _)) = VIEWS.get(ix) else {
@@ -570,15 +498,10 @@ impl App {
         self.notify_all_panes(cx);
     }
 
-    /// The active theme, if it exists in both light and dark.
-    pub(super) fn setup_paired_theme(&self) -> Option<&str> {
-        let name = self.state.profiles.active().theme.as_str();
-        (paired_theme(name, true) != paired_theme(name, false)).then_some(name)
-    }
-
-    pub(super) fn setup_accent(&self) -> Option<Hsla> {
-        let hex = self.state.settings.accent_override.as_deref()?;
-        Hsla::parse_hex(hex).ok()
+    fn setup_set_look(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
+        self.process_actions([Action::SetAppearance(appearance)]);
+        self.notify_all_panes(cx);
+        cx.notify();
     }
 
     fn setup_view_mode(&self) -> ViewMode {
@@ -588,30 +511,12 @@ impl App {
         )
     }
 
-    /// Colour the active profile was given, for its avatars; none until it is chosen.
-    pub(crate) fn profile_color(&self) -> Option<Hsla> {
-        let color = self
-            .state
-            .profiles
-            .active()
-            .scoped::<ProfileColorFeature>()?;
-        Some(rgb(color))
-    }
-
     fn setup_profile_color(&self) -> u32 {
         self.state
             .profiles
             .active()
             .scoped::<ProfileColorFeature>()
-            .unwrap_or(COLORS[0])
-    }
-
-    fn set_profile_color(&mut self, color: u32) {
-        let profile = self.state.profiles.active_mut();
-        if profile.scoped::<ProfileColorFeature>() != Some(color) {
-            profile.set_scoped::<ProfileColorFeature>(&Some(color));
-            atlas_core::util::config::save_profiles(&self.state.profiles);
-        }
+            .unwrap_or(HUES[0].0)
     }
 
     fn submit_getting_started_profile(&mut self, cx: &mut Context<Self>) {
@@ -660,17 +565,5 @@ impl App {
         self.getting_started_profile_input(window, cx)
             .read(cx)
             .focus_handle(cx)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::initial;
-
-    #[test]
-    fn avatar_initial_skips_symbols_and_uppercases() {
-        assert_eq!(initial("work"), "W");
-        assert_eq!(initial("  #ñandú"), "Ñ");
-        assert_eq!(initial("—"), "A");
     }
 }

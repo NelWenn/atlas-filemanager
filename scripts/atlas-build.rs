@@ -1,6 +1,8 @@
 // Build script for the `atlas` package only. The library crates share
 // winfsp-build.rs directly; this one adds the resources that belong to the
 // atlas.exe binary itself.
+#[path = "version-resource.rs"]
+mod version;
 #[path = "winfsp-build.rs"]
 mod winfsp;
 
@@ -21,4 +23,5 @@ fn embed_windows_resources() {
     {
         panic!("failed to embed Windows resources: {err}");
     }
+    version::embed("Atlas");
 }

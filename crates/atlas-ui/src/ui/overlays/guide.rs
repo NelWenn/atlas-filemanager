@@ -6,13 +6,13 @@
 //! menus and clicks all count. Subjects tried to the end are remembered in settings.
 
 use super::mini_window::{mini_card, mini_window, Look};
-use crate::app::theme::paired_theme;
+use crate::app::theme::{has_two_looks, paired_theme};
 use crate::app::App;
 use crate::input::action::Action;
 use crate::ui::icons::{file_type_icon, icon, AtlasIcon};
 use crate::ui::kit::hue;
 use crate::ui::overlay_focus::OverlayClaim;
-use crate::ui::{kit, rem_px, BASE_PX};
+use crate::ui::{kit, personalize, rem_px, BASE_PX};
 use atlas_model::file_entry::FileKind;
 use atlas_model::overlay::GuideCoach;
 use atlas_model::profiles::DEFAULT_THEME;
@@ -1115,11 +1115,17 @@ impl App {
                 )
                 .into_any_element(),
             "themes" => {
-                let name = self.setup_paired_theme().unwrap_or(DEFAULT_THEME);
+                let theme = self.state.profiles.active().theme.as_str();
+                let name = if has_two_looks(theme) {
+                    theme
+                } else {
+                    DEFAULT_THEME
+                };
+                let accent = personalize::accent(&self.state.settings);
                 h_flex()
                     .gap(rem_px(20.0))
                     .children([false, true].map(|dark| {
-                        let look = Look::of(paired_theme(name, dark), self.setup_accent(), cx);
+                        let look = Look::of(paired_theme(name, dark), accent, cx);
                         mini_window(look, &ViewMode::Grid, 188.0 * fit)
                             .shadow(kit::card_shadow(ink.dark))
                     }))

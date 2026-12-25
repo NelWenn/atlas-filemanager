@@ -4,17 +4,16 @@
 use crate::app::App as AtlasApp;
 use crate::input::action::Action;
 use crate::ui::icons::{icon, AtlasIcon};
-use crate::ui::kit;
-use crate::ui::rem_px;
 use crate::ui::sidebar::act;
 use crate::ui::sidebar_rows::SIDE;
+use crate::ui::{kit, personalize, rem_px};
 use gpui::prelude::*;
 use gpui::{div, App, Context, Entity, FontWeight, MouseButton, Window};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::kbd::Kbd;
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{h_flex, ActiveTheme, Icon};
+use gpui_component::{h_flex, Icon};
 
 const HEIGHT: f32 = 44.0;
 
@@ -24,29 +23,13 @@ pub(crate) fn footer(
     cx: &mut App,
 ) -> impl IntoElement {
     let ink = kit::ink(cx);
-    let profile = app.read(cx).state.profiles.active().name.clone();
-    let color = app.read(cx).profile_color();
-    let initial = profile
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .map_or_else(|| "A".to_string(), |c| c.to_uppercase().collect());
+    let state = app.read(cx);
+    let (profile, color, picture) = state.profile_face(state.state.profiles.active_idx);
+    let face = personalize::avatar(&profile, color, picture, 22.0, window, cx);
     let label = h_flex()
         .w_full()
         .gap(rem_px(8.0))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .size(rem_px(22.0))
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .bg(color.unwrap_or(ink.accent))
-                .text_size(rem_px(11.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(color.map_or(cx.theme().accent_foreground, |_| gpui::white()))
-                .child(initial),
-        )
+        .child(face)
         .child(
             div()
                 .min_w_0()

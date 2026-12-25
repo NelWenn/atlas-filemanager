@@ -39,12 +39,43 @@ macro_rules! eprint {
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
+/// Installs or removes Atlas, and says whether it went well. No crash handler here: it would
+/// leave folders on a computer that is not to be touched before the person says so.
+fn setup(uninstall: bool, quiet: bool) -> bool {
+    tracing_subscriber::fmt().init();
+    #[cfg(windows)]
+    if uninstall {
+        match atlas_win_space::install::uninstall_from_copy() {
+            Ok(true) => return true,
+            Ok(false) => {}
+            // The uninstaller then says that it cannot remove the program it runs from.
+            Err(error) => tracing::error!("no temporary copy: {error}"),
+        }
+    }
+    let done = atlas_ui::run_setup(uninstall, quiet);
+    #[cfg(windows)]
+    if uninstall {
+        atlas_win_space::install::remove_copy();
+    }
+    done
+}
+
 fn main() {
     #[cfg(windows)]
     if atlas_win_space::mft_space::helper::try_run()
         || atlas_win_space::integration::try_run_helper()
     {
         return;
+    }
+    let mut args = std::env::args_os().skip(1);
+    let uninstall = args.next().and_then(|arg| match arg.to_str() {
+        Some("--setup") => Some(false),
+        Some("--uninstall") => Some(true),
+        _ => None,
+    });
+    if let Some(uninstall) = uninstall {
+        let done = setup(uninstall, args.any(|arg| arg == "--quiet"));
+        std::process::exit(i32::from(!done));
     }
     let version = option_env!("ATLAS_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
     // Package smoke tests must verify the ELF and version without opening a window.

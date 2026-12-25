@@ -58,7 +58,6 @@ macro_rules! filetype_icons {
 /// What [`app_icon`] resolves: art in its own colours.
 const APP_ICON_PATHS: &[&str] = &[
     "icons/atlas-logo.png",
-    "icons/atlas-app-icon.png",
     "icons/brands/google-drive.svg",
     "icons/brands/onedrive.svg",
     "icons/brands/dropbox.svg",
@@ -67,7 +66,6 @@ const APP_ICON_PATHS: &[&str] = &[
 fn app_icon(path: &str) -> Option<&'static [u8]> {
     match path {
         "icons/atlas-logo.png" => Some(include_bytes!("../assets/icons/atlas-logo.png")),
-        "icons/atlas-app-icon.png" => Some(include_bytes!("../assets/icons/atlas-app-icon.png")),
         "icons/brands/google-drive.svg" => {
             Some(include_bytes!("../assets/icons/brands/google-drive.svg"))
         }

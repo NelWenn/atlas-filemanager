@@ -502,6 +502,21 @@ pub(crate) mod hue {
     pub(crate) const GRAY: u32 = 0x8e8e93;
 }
 
+/// The colour of a `0xRRGGBB` code.
+pub(crate) fn rgb(hex: u32) -> Hsla {
+    gpui::rgb_to_hsla(gpui::rgb(hex))
+}
+
+/// The `0xRRGGBB` code of a colour, however translucent it is.
+pub(crate) fn hex(color: Hsla) -> u32 {
+    let color = gpui::hsla_to_rgba(color);
+    [color.red, color.green, color.blue]
+        .into_iter()
+        .fold(0, |hex, channel| {
+            hex << 8 | (channel.clamp(0.0, 1.0) * 255.0).round() as u32
+        })
+}
+
 /// White glyph on a coloured rounded square, as beside each System Settings page.
 pub(crate) fn glyph_tile(glyph: AtlasIcon, hue: u32, size: f32) -> Div {
     div()

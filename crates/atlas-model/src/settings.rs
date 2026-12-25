@@ -194,6 +194,11 @@ pub struct Settings {
     /// instantly from the tray (#74).
     #[serde(default)]
     pub run_in_system_tray: bool,
+    /// The icon Atlas wears, by id. An id this version does not know shows the original one.
+    pub app_icon: String,
+    /// Colour of that icon: `None` is its own yellow, `"accent"` follows the accent colour,
+    /// `#RRGGBB` is a colour of one's own.
+    pub app_icon_color: Option<String>,
 }
 
 /// Convert / Actions ring preferences. Unknown action ids (from a newer or
@@ -394,6 +399,8 @@ impl Default for Settings {
             ring: RingPrefs::default(),
             custom_folder_icons: std::collections::BTreeMap::new(),
             run_in_system_tray: false,
+            app_icon: "atlas".to_string(),
+            app_icon_color: None,
         }
     }
 }

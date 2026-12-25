@@ -205,7 +205,7 @@ mod ext_prompt;
 mod getting_started;
 mod guide;
 pub(crate) mod legal;
-mod mini_window;
+pub(crate) mod mini_window;
 mod properties;
 pub(crate) mod quick_look;
 mod rename_profile;

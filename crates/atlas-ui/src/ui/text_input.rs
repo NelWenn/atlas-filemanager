@@ -7,15 +7,14 @@
 //! production input, so every field gets real editing + clipboard (ctrl/cmd a,c,v,x)
 //! for free, cross-platform, with one code path.
 
-use crate::app::App;
-use gpui::{AppContext, Context, Entity, SharedString, Window};
+use gpui::{AppContext, Entity, SharedString, Window};
 use gpui_component::input::{Input, InputState};
 
-/// Create a fresh single-line input, optionally pre-filled. Bound to `App`'s context
-/// so the caller can hold the returned `Entity` on `App` and read `.value()` each frame.
+/// Create a fresh single-line input, optionally pre-filled. The caller holds the returned
+/// `Entity` and reads `.value()` each frame.
 pub fn single_line(
     window: &mut Window,
-    cx: &mut Context<App>,
+    cx: &mut gpui::App,
     placeholder: impl Into<String>,
     initial: impl Into<String>,
 ) -> Entity<InputState> {
@@ -34,7 +33,7 @@ pub fn single_line(
 /// (for address-bar / Ctrl+L flows where the user may copy or overwrite immediately).
 pub fn single_line_selected(
     window: &mut Window,
-    cx: &mut Context<App>,
+    cx: &mut gpui::App,
     placeholder: impl Into<String>,
     initial: impl Into<String>,
 ) -> Entity<InputState> {

@@ -13,9 +13,10 @@ use super::{
     as_typed, current_font, find, t, Category, Control, Drill, Look, SettingDef, SETTINGS,
 };
 use crate::app::App;
+use crate::app_icon;
 use crate::ui::icons::{icon, AtlasIcon};
 use crate::ui::kit::{self, Ink};
-use crate::ui::{rem_px, text_input, theme_editor};
+use crate::ui::{personalize, rem_px, text_input, theme_editor};
 use atlas_core::search::fuzzy::FuzzyScorer;
 use atlas_model::settings::Settings;
 use gpui::prelude::*;
@@ -407,7 +408,7 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_leave_hex(window, cx);
+        self.settings_leave_field(window, cx);
         self.settings_clear_search(window, cx);
         self.settings_drop_drill(cx);
         let ui = &mut self.settings_ui;
@@ -574,6 +575,7 @@ impl App {
             .position(|category| *category == self.settings_ui.category)
             .unwrap_or_default();
         let pill = kit::glide("settings-pill", at as f32, kit::GLIDE, instant, window, cx);
+        let mut face = Some(self.settings_face(20.0, window, cx).1);
         div()
             .flex()
             .flex_col()
@@ -635,10 +637,16 @@ impl App {
                                     .when(searching || index != at, |row| {
                                         row.hover(move |row| row.bg(ink.hover))
                                     })
-                                    // Outlined there, or a blue one would sink into a blue accent.
-                                    .child(kit::glyph_tile(glyph, hue, 20.0).when(on, |tile| {
-                                        tile.border_1().border_color(on_accent.opacity(0.35))
-                                    }))
+                                    // The first one, the profile, has a face. Outlined there, or a
+                                    // blue one would sink into a blue accent.
+                                    .child(
+                                        face.take()
+                                            .unwrap_or_else(|| kit::glyph_tile(glyph, hue, 20.0))
+                                            .when(on, |tile| {
+                                                let edge = on_accent.opacity(0.35);
+                                                tile.border_1().border_color(edge)
+                                            }),
+                                    )
                                     .when(!narrow, |row| {
                                         row.child(
                                             div()
@@ -723,7 +731,7 @@ impl App {
                             .aria_label(t("sp_back"))
                             .on_click(cx.listener(
                                 |app, _, window, cx| {
-                                    app.settings_leave_hex(window, cx);
+                                    app.settings_leave_field(window, cx);
                                     app.settings_back(cx);
                                 },
                             )),
@@ -765,7 +773,7 @@ impl App {
         if ui.query.is_empty() {
             let on_page = SETTINGS
                 .iter()
-                .filter(|def| def.category == ui.category)
+                .filter(|def| def.category == ui.category && self.setting_applies(def))
                 // The version is told in the header of its page.
                 .filter(|def| !matches!(def.control, Control::Info { .. }))
                 .collect::<Vec<_>>();
@@ -806,7 +814,8 @@ impl App {
             .collect();
         // Stable: equal scores keep the order of the pages.
         hits.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-        hits.into_iter().map(|(_, def)| def).collect()
+        let hits = hits.into_iter().map(|(_, def)| def);
+        hits.filter(|def| self.setting_applies(def)).collect()
     }
 
     fn settings_rows_page(
@@ -817,12 +826,12 @@ impl App {
     ) -> AnyElement {
         let defaults = Settings::default();
         let tiles = self.settings_tiles();
-        let mixing = self.settings_ui.color.is_some();
         self.settings_ui.rows = tiles
             .iter()
             .flat_map(|(_, tile)| tile)
             .flat_map(|def| {
-                let mixer: &[&str] = if def.id == "accent" && mixing {
+                let color = self.settings_ui.color.as_ref();
+                let mixer: &[&str] = if color.is_some_and(|color| color.is_under(def.id)) {
                     &theme_editor::MIXER
                 } else {
                     &[]
@@ -833,18 +842,27 @@ impl App {
         if tiles.is_empty() {
             return empty_results(&self.settings_ui.query, cx);
         }
-        let about =
-            self.settings_ui.query.is_empty() && self.settings_ui.category == Category::About;
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .gap(rem_px(20.0))
-            .when(about, |content| content.child(about_header(cx)));
+        let header = match self.settings_ui.category {
+            _ if !self.settings_ui.query.is_empty() => None,
+            Category::About => {
+                let logo = app_icon::logo(&self.state.settings, 72.0, window, cx);
+                let version = atlas_core::update::APP_VERSION;
+                let version = format!("{} {version}", t("sp_version"));
+                Some(page_header(logo, "Atlas".into(), version.into(), cx))
+            }
+            Category::Profile => {
+                let (name, face) = self.settings_face(72.0, window, cx);
+                Some(page_header(face, name, t("welcome_profile_text"), cx))
+            }
+            _ => None,
+        };
+        let mut content = div().flex().flex_col().gap(rem_px(20.0)).children(header);
         for (heading, tile) in tiles {
             let mut rows = Vec::with_capacity(tile.len());
             for def in tile {
                 rows.push(self.settings_row(def, &defaults, instant, window, cx));
-                if def.id == "accent" && mixing {
+                let color = self.settings_ui.color.as_ref();
+                if color.is_some_and(|color| color.is_under(def.id)) {
                     rows.extend(self.settings_mixer(cx));
                 }
             }
@@ -873,9 +891,9 @@ impl App {
             || matches!(def.control, Control::Action { .. }) && def.category == Category::About;
         let control = self.settings_control(def, instant, window, cx);
         let note = match &def.control {
-            // Dots do not tell their names.
+            // Dots and pictures do not tell their names.
             Control::Segmented {
-                look: Look::Colors,
+                look: Look::Colors | Look::Icons,
                 labels,
                 get,
                 ..
@@ -910,7 +928,14 @@ impl App {
                     .on_click(cx.listener(move |app, _, _, cx| app.settings_reset(def, cx))),
             )
         })
-        .child(div().relative().flex().flex_none().child(control))
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_none()
+                .max_w_full()
+                .child(control),
+        )
         .when(pressable, |row| {
             row.accessibility_id(SharedString::from(format!("sp-row-{}", def.id)))
                 .role(Role::Button)
@@ -965,7 +990,16 @@ impl App {
                 labels,
                 get,
                 ..
-            } => self.settings_accents(def, &labels(), get(self), cx),
+            } => self.settings_dots(def, labels(), get(self), cx),
+            Control::Segmented {
+                look: Look::Icons, ..
+            } => {
+                let pick = cx.processor(move |app, id: &str, _, cx| {
+                    app.settings_choose(def, app_icon::position(id), cx);
+                });
+                personalize::icons(&self.state.settings, 48.0, None, Rc::new(pick), window, cx)
+                    .into_any_element()
+            }
             Control::Segmented {
                 labels, icons, get, ..
             } => {
@@ -1064,7 +1098,93 @@ impl App {
                 .text_color(ink.muted)
                 .child(value(self))
                 .into_any_element(),
+            Control::Name => {
+                let input = self.settings_name_input(window, cx);
+                div()
+                    .w(rem_px(220.0))
+                    .child(text_input::bordered(&input).small())
+                    .into_any_element()
+            }
+            Control::Picture => {
+                let choices = self.settings_pictures(window, cx);
+                let reached = self.settings_current() == Some(def.id);
+                let reached = reached.then_some(self.settings_ui.button);
+                let pick = cx.processor(|app, from, _, cx| app.change_profile_picture(from, cx));
+                personalize::picture_buttons(choices, reached, Rc::new(pick), cx).into_any_element()
+            }
         }
+    }
+
+    // ── profile ─────────────────────────────────────────────────────────────
+
+    /// The name and the face of the profile, following what is being typed.
+    fn settings_face(
+        &self,
+        size: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (SharedString, Div) {
+        let (name, color, picture) = self.profile_face(self.state.profiles.active_idx);
+        let typed = self.settings_ui.typed_name.as_deref().map(str::trim);
+        let name = typed.filter(|typed| !typed.is_empty()).unwrap_or(&name);
+        let face = personalize::avatar(name, color, picture, size, window, cx);
+        (name.to_owned().into(), face)
+    }
+
+    fn settings_pictures(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<(personalize::Picture, &'static str)> {
+        let (_, _, picture) = self.profile_face(self.state.profiles.active_idx);
+        personalize::picture_choices(picture.is_some(), window, cx)
+    }
+
+    fn settings_name_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some((input, _)) = &self.settings_ui.name {
+            return input.clone();
+        }
+        let name = self.state.profiles.active().name.clone();
+        let input = text_input::single_line(window, cx, t("sp_profile_name"), name);
+        let typed = cx.subscribe_in(
+            &input,
+            window,
+            |app, input, event, window, cx| match event {
+                InputEvent::Change => {
+                    app.settings_ui.typed_name = Some(input.read(cx).value().to_string());
+                    app.settings_refresh(cx);
+                }
+                InputEvent::Blur => app.settings_read_name(window, cx),
+                _ => {}
+            },
+        );
+        self.settings_ui.name = Some((input.clone(), typed));
+        input
+    }
+
+    /// Keep the name in the field, which then shows the one in use: an empty one is not kept.
+    fn settings_read_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.settings_ui.name_input().cloned() else {
+            return;
+        };
+        self.settings_ui.typed_name = Some(input.read(cx).value().to_string());
+        self.keep_profile_name();
+        let name = self.state.profiles.active().name.clone();
+        input.update(cx, |input, cx| input.set_value(name, window, cx));
+        cx.notify();
+    }
+
+    /// Whether the keyboard is in a field of the page: a code, a name.
+    pub(crate) fn settings_in_field(&self, window: &Window, cx: &gpui::App) -> bool {
+        let ui = &self.settings_ui;
+        let name = ui.name_input();
+        let code = ui.color.as_ref().map(|color| &color.input);
+        let mut fields = name.into_iter().chain(code);
+        fields.any(|input| input.read(cx).focus_handle(cx).is_focused(window))
     }
 
     /// A slider and its value. `stops` colour the track itself, for mixing a colour.
@@ -1283,7 +1403,7 @@ impl App {
     // ── keyboard ────────────────────────────────────────────────────────────
 
     fn settings_vertical(&mut self, dir: isize, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_leave_hex(window, cx);
+        self.settings_leave_field(window, cx);
         match self.settings_ui.drill.as_ref().map(|drill| drill.setting) {
             None | Some("theme-editor") => {}
             Some("theme") => return self.settings_step_theme(0, dir, cx),
@@ -1330,7 +1450,7 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.settings_hex_focused(window, cx) {
+        if self.settings_in_field(window, cx) {
             return false;
         }
         match self.settings_ui.drill.as_ref() {
@@ -1407,6 +1527,19 @@ impl App {
                 self.settings_open(def, window, cx);
                 return true;
             }
+            Control::Name if dir > 0 => {
+                self.settings_activate(def, window, cx);
+                return true;
+            }
+            Control::Picture => {
+                let last = self.settings_pictures(window, cx).len().saturating_sub(1);
+                let at = self.settings_ui.button.min(last);
+                let next = at.saturating_add_signed(dir as isize).min(last);
+                self.settings_ui.button = next;
+                self.settings_refresh(cx);
+                // Before the first one is the list of pages.
+                return next != at || dir > 0;
+            }
             _ => return false,
         }
         self.settings_after_change(cx);
@@ -1420,15 +1553,17 @@ impl App {
         }
     }
 
-    /// Out of the hex field, back to the one that searches.
-    pub(crate) fn settings_leave_hex(
+    /// Out of a field of the page, back to the one that searches. What was typed is kept as
+    /// the keyboard leaves.
+    pub(crate) fn settings_leave_field(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let leaving = self.settings_hex_focused(window, cx);
+        let leaving = self.settings_in_field(window, cx);
         if leaving {
             self.settings_read_code(true, window, cx);
+            self.settings_read_name(window, cx);
             let search = self.settings_search_input(window, cx);
             search.update(cx, |input, cx| input.focus(window, cx));
             self.settings_refresh(cx);
@@ -1457,7 +1592,7 @@ impl App {
             self.settings_refresh(cx);
             return;
         }
-        self.settings_leave_hex(window, cx);
+        self.settings_leave_field(window, cx);
         let ui = &mut self.settings_ui;
         ui.selected = match ui.selected {
             Some(_) => None,
@@ -1468,7 +1603,7 @@ impl App {
     }
 
     fn settings_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_leave_hex(window, cx) {
+        if self.settings_leave_field(window, cx) {
             return;
         }
         match self.settings_ui.drill.as_ref() {
@@ -1498,7 +1633,7 @@ impl App {
     /// Space acts on the row the arrows reached, and is a space everywhere else.
     fn settings_space(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let ui = &self.settings_ui;
-        if ui.drill.is_some() || !ui.query.is_empty() || self.settings_hex_focused(window, cx) {
+        if ui.drill.is_some() || !ui.query.is_empty() || self.settings_in_field(window, cx) {
             return false;
         }
         let Some(def) = ui.selected.and_then(find) else {
@@ -1509,7 +1644,7 @@ impl App {
     }
 
     fn settings_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_leave_hex(window, cx) {
+        if self.settings_leave_field(window, cx) {
             return;
         }
         if self.settings_ui.drill.is_some() {
@@ -1522,7 +1657,7 @@ impl App {
     }
 
     fn settings_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_leave_hex(window, cx);
+        self.settings_leave_field(window, cx);
         self.close_settings_state();
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -1576,6 +1711,23 @@ impl App {
                     self.focus_handle.focus(window, cx);
                 }
             }
+            Control::Name => {
+                let input = self.settings_name_input(window, cx);
+                let length = input.read(cx).value().chars().count() as u32;
+                input.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.select_leading(length, cx);
+                });
+                return self.settings_refresh(cx);
+            }
+            Control::Picture => {
+                let choices = self.settings_pictures(window, cx);
+                let at = self.settings_ui.button.min(choices.len().saturating_sub(1));
+                if let Some((from, _)) = choices.into_iter().nth(at) {
+                    self.change_profile_picture(from, cx);
+                }
+                return;
+            }
             Control::Slider(_) | Control::Info { .. } => return,
         }
         self.settings_after_change(cx);
@@ -1588,7 +1740,7 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_leave_hex(window, cx);
+        self.settings_leave_field(window, cx);
         let options = match &def.control {
             Control::Choice { options, .. } => options(self, cx),
             _ => Vec::new(),
@@ -1850,35 +2002,29 @@ fn empty_results(query: &str, cx: &gpui::App) -> AnyElement {
         .into_any_element()
 }
 
-fn about_header(cx: &gpui::App) -> Div {
-    let ink = kit::ink(cx);
+/// What a page is about: its picture, its name and a line under it.
+fn page_header(art: Div, name: SharedString, note: SharedString, cx: &gpui::App) -> Div {
     div()
         .flex()
         .flex_col()
         .items_center()
         .pb(rem_px(4.0))
-        .child(
-            gpui::img("icons/atlas-app-icon.png")
-                .size(rem_px(72.0))
-                .mb(rem_px(8.0)),
-        )
+        .child(art.mb(rem_px(8.0)))
         .child(
             div()
+                .max_w_full()
+                .truncate()
                 .text_size(rem_px(20.0))
                 .line_height(rem_px(26.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child("Atlas"),
+                .child(name),
         )
         .child(
             div()
                 .text_size(rem_px(12.0))
                 .line_height(rem_px(16.0))
-                .text_color(ink.muted)
-                .child(format!(
-                    "{} {}",
-                    t("sp_version"),
-                    atlas_core::update::APP_VERSION
-                )),
+                .text_color(kit::ink(cx).muted)
+                .child(note),
         )
 }
 

@@ -13,13 +13,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
-    IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, LoadIconW, LoadImageW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    TrackPopupMenu, TranslateMessage, IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE, MF_SEPARATOR,
+    MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
     WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
@@ -57,6 +59,8 @@ struct TrayState {
 static STATE: OnceLock<Mutex<Option<TrayState>>> = OnceLock::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+/// The person's own icon, 0 for the one in the exe.
+static ICON: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn state_lock() -> &'static Mutex<Option<TrayState>> {
@@ -103,6 +107,32 @@ pub fn set_enabled(enabled: bool) {
     }
 }
 
+/// The icon file to show from now on, `None` for the one in the exe. Works before the tray
+/// icon is there, and Explorer gets it back when it restarts.
+pub fn set_icon(path: Option<&std::path::Path>) {
+    let icon = path.map_or(0, |path| {
+        let path = crate::wide(path.as_os_str());
+        // SAFETY: the path ends with a zero and outlives the call.
+        unsafe {
+            let (width, height) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+            LoadImageW(0, path.as_ptr(), IMAGE_ICON, width, height, LR_LOADFROMFILE)
+        }
+    });
+    if path.is_some() && icon == 0 {
+        tracing::warn!("tray icon: {}", std::io::Error::last_os_error());
+        return;
+    }
+    // The one before is not destroyed: the tray thread may be showing it.
+    ICON.store(icon, Ordering::Release);
+    let hwnd = TRAY_HWND.load(Ordering::Acquire) as HWND;
+    if hwnd != 0 {
+        // SAFETY: the structure is complete, and a window gone meanwhile only fails the call.
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &make_nid(hwnd));
+        }
+    }
+}
+
 /// Remove the tray icon cleanly before process exit.
 pub fn shutdown() {
     set_enabled(false);
@@ -130,7 +160,10 @@ fn current_labels() -> Option<TrayLabels> {
 unsafe fn make_nid(hwnd: HWND) -> NOTIFYICONDATAW {
     let hinstance = GetModuleHandleW(null());
     // Resource ID 1 is the application icon embedded by `winres` / `build.rs`.
-    let mut hicon = LoadIconW(hinstance, 1usize as *const u16);
+    let mut hicon = ICON.load(Ordering::Acquire);
+    if hicon == 0 {
+        hicon = LoadIconW(hinstance, 1usize as *const u16);
+    }
     if hicon == 0 {
         hicon = LoadIconW(0, IDI_APPLICATION);
     }

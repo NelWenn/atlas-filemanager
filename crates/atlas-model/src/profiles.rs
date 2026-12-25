@@ -235,6 +235,15 @@ impl ProfileScoped for ProfileColorFeature {
     type State = Option<u32>;
 }
 
+/// Marker for [`ProfileScoped`]: picture of the profile's avatar, by its file name in the
+/// `avatars` folder of the configuration.
+pub struct ProfilePictureFeature;
+
+impl ProfileScoped for ProfilePictureFeature {
+    const KEY: &'static str = "picture";
+    type State = Option<String>;
+}
+
 /// Name of the theme applied to new profiles. Must match a theme registered in
 /// `ThemeRegistry` (see `crates/atlas-ui/assets/themes/atlas-themes.json`).
 pub const DEFAULT_THEME: &str = "Atlas Day";

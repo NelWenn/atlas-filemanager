@@ -1,6 +1,9 @@
 use crate::app::App;
+use crate::ui::{kit, personalize};
 use atlas_model::layout_tree::{Tile, Tree};
 use atlas_model::pane::TabData;
+use atlas_model::profiles::{ProfileColorFeature, ProfilePictureFeature};
+use gpui::{AppContext as _, Context, Hsla};
 use std::path::PathBuf;
 
 impl App {
@@ -350,7 +353,8 @@ impl App {
             }
         }
 
-        self.state.profiles.profiles.remove(del_idx);
+        let gone = self.state.profiles.profiles.remove(del_idx);
+        self.forget_picture(gone.scoped::<ProfilePictureFeature>());
         if del_idx < self.state.profiles.active_idx {
             self.state.profiles.active_idx -= 1;
         } else if self.state.profiles.active_idx >= self.state.profiles.profiles.len() {
@@ -370,6 +374,89 @@ impl App {
             atlas_core::util::config::save_settings(&self.state.settings);
         } else {
             self.layout_revision += 1;
+        }
+    }
+}
+
+impl App {
+    /// Name, colour and picture of a profile, for its avatars. No colour until one is chosen.
+    pub(crate) fn profile_face(&self, index: usize) -> (String, Option<Hsla>, Option<PathBuf>) {
+        let Some(profile) = self.state.profiles.profiles.get(index) else {
+            return Default::default();
+        };
+        let picture = profile.scoped::<ProfilePictureFeature>();
+        (
+            profile.name.clone(),
+            profile.scoped::<ProfileColorFeature>().map(kit::rgb),
+            picture.and_then(|name| personalize::picture_path(&name)),
+        )
+    }
+
+    pub(crate) fn set_profile_color(&mut self, color: u32) {
+        let profile = self.state.profiles.active_mut();
+        if profile.scoped::<ProfileColorFeature>() != Some(color) {
+            profile.set_scoped::<ProfileColorFeature>(&Some(color));
+            atlas_core::util::config::save_profiles(&self.state.profiles);
+        }
+    }
+
+    /// Give the active profile a picture from there, or take its own away.
+    pub(crate) fn change_profile_picture(
+        &mut self,
+        from: personalize::Picture,
+        cx: &mut Context<Self>,
+    ) {
+        let profile = self.state.profiles.active().id.clone();
+        cx.spawn(async move |app, cx| {
+            let path = match from {
+                personalize::Picture::Ask => personalize::ask_picture().await,
+                personalize::Picture::File(path) => Some(path),
+                personalize::Picture::None => {
+                    let _ = app.update(cx, |app, cx| app.set_profile_picture(&profile, None, cx));
+                    return;
+                }
+            };
+            let Some(path) = path else {
+                return;
+            };
+            let copy = cx.background_spawn(async move { personalize::import_picture(&path) });
+            let picture = copy.await;
+            let _ = app.update(cx, |app, cx| {
+                if picture.is_some() {
+                    app.set_profile_picture(&profile, picture, cx);
+                } else {
+                    app.toast_error(rust_i18n::t!("profile_picture_failed").to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn set_profile_picture(&mut self, id: &str, picture: Option<String>, cx: &mut Context<Self>) {
+        let mut profiles = self.state.profiles.profiles.iter_mut();
+        let Some(profile) = profiles.find(|profile| profile.id == id) else {
+            return self.forget_picture(picture);
+        };
+        let old = profile.scoped::<ProfilePictureFeature>();
+        profile.set_scoped::<ProfilePictureFeature>(&picture);
+        atlas_core::util::config::save_profiles(&self.state.profiles);
+        self.forget_picture(old);
+        if let Some(sidebar) = &self.sidebar_panel {
+            sidebar.update(cx, |_, cx| cx.notify());
+        }
+        self.settings_refresh(cx);
+        cx.notify();
+    }
+
+    /// Delete a picture no profile shows any more. A duplicated profile shares the one it had.
+    fn forget_picture(&self, name: Option<String>) {
+        let mut profiles = self.state.profiles.profiles.iter();
+        if name.is_none() || profiles.any(|other| other.scoped::<ProfilePictureFeature>() == name) {
+            return;
+        }
+        if let Some(path) = name.and_then(|name| personalize::picture_path(&name)) {
+            self.rt.spawn(tokio::fs::remove_file(path));
         }
     }
 }

@@ -16,6 +16,8 @@ mod zip_docx;
 mod compat;
 #[path = "preview_lab/marketing.rs"]
 mod marketing;
+#[path = "preview_lab/setup_shots.rs"]
+mod setup_shots;
 #[path = "preview_lab/shots.rs"]
 pub mod shots;
 
